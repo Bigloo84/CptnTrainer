@@ -57,7 +57,7 @@ CptnTrainer is a standalone injector that loads a trainer DLL into a running `.e
 - No game folder touched.
 - No traditional installation required.
 - Settings, saved positions and logs stored separately.
-- Full menu in **English, French, Spanish, Simplified Chinese and Traditional Chinese**.
+- Full menu in **English, French, Spanish, Turkish, Simplified Chinese and Traditional Chinese**.
 
 ---
 
