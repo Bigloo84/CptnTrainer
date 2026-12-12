@@ -121,7 +121,7 @@ Built-in tools:
 - **Three layouts** — the classic list, the icon-rail style made for the pad, and the PC panel (columns, sliders, mouse-first).
 - **Deep customization** — colour themes, menu size, row density, opacity, banner, toggle style, and a picture-size slider (50–300%) with a live preview.
 - **High-definition pictures** — vehicles, weapons, NPC portraits and animals rendered from full-resolution sources, sharp even at large sizes.
-- **Five languages** — the entire menu (pages, buttons, toggles, help texts, choice values) in English, French, Spanish, Simplified Chinese and Traditional Chinese. Icons never change with the language.
+- **Six languages** — the entire menu (pages, buttons, toggles, help texts, choice values) in English, French, Spanish, Simplified Chinese and Traditional Chinese. Icons never change with the language.
 - While the menu is open, only the menu's inputs are captured — clicks and keys meant for other applications keep working.
 
 ### Player
