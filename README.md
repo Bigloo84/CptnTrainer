@@ -1,5 +1,7 @@
 <div align="center">
 
+[🇬🇧 English](README.md) | [🇹🇷 Türkçe](README.tr.md)
+
 # CptnTrainer
 
 **A standalone in-game trainer for Windows.**
