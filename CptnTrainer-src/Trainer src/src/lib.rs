@@ -61,7 +61,27 @@ pub unsafe extern "system" fn DllMain(
         let _ = std::thread::Builder::new()
             .name("CptnTrainer-trainer".into())
             .spawn(|| {
+                // One trainer per process: the mods-folder load and a manual
+                // inject would otherwise both live in the same game — the
+                // first copy holds the mutex, every later one bows out. The
+                // handle is deliberately never closed: it is the guard.
+                use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+                use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+                let name: Vec<u16> = format!("Local\\CptnTrainer-running-{}\0", unsafe {
+                    GetCurrentProcessId()
+                })
+                .encode_utf16()
+                .collect();
+                let held = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+                if held.is_null() || unsafe { GetLastError() } == 183 {
+                    return;
+                }
                 overlay::run();
+                // Freed on the way out so an uninject followed by a fresh
+                // inject in the same session finds no stale guard.
+                unsafe {
+                    CloseHandle(held);
+                }
             });
     }
     1

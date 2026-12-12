@@ -380,9 +380,88 @@ struct Overlay {
     pointer: Surface,
 }
 
+/// The boot deferral's default, seconds — long enough for the port's own
+/// start, its pipeline compilation included, to be behind it.
+const BOOT_DEFER_DEFAULT: u64 = 10;
+
+/// A mods-folder load puts the trainer inside the runner at the process's
+/// birth, long before the game: everything created here — the layered
+/// windows, the input hooks — would live through the port's own boot,
+/// whose pipeline-compilation overlay does not survive the company. A
+/// classic injection never sees any of that: it always lands in a
+/// process minutes old. The same shape is reproduced by waiting the
+/// process's youth out — an injection into an already-old process starts
+/// at once, so the classic flow is unchanged.
+fn defer_boot() {
+    let wait = boot_defer_secs();
+    if process_age_secs() >= wait {
+        return;
+    }
+    log(&format!(
+        "boot deferral: the process is younger than {wait}s — the trainer sleeps"
+    ));
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if process_age_secs() >= wait {
+            log("boot deferral over — the trainer starts");
+            return;
+        }
+    }
+}
+
+/// The deferral's length: `boot-delay.txt` in the trainer's folder when
+/// the player wants it shorter or longer (0 starts at once), the default
+/// otherwise.
+fn boot_defer_secs() -> u64 {
+    let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+        return BOOT_DEFER_DEFAULT;
+    };
+    let path = std::path::PathBuf::from(dir)
+        .join("victory")
+        .join("CptnTrainer")
+        .join("boot-delay.txt");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(BOOT_DEFER_DEFAULT)
+}
+
+/// The current process's age, seconds. `u64::MAX` when the times cannot
+/// be read — failing open keeps the classic injection's immediacy.
+fn process_age_secs() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) == 0
+        {
+            return u64::MAX;
+        }
+        let created =
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        // The FILETIME epoch is 1601, the Unix one 1970 — 11644473600 s apart.
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now = (unix + 11_644_473_600) * 10_000_000;
+        now.saturating_sub(created) / 10_000_000
+    }
+}
+
 /// The trainer starts here (the DLL's thread): the menu's own threads, the
 /// input hooks, the window loop.
 pub fn run() {
+    defer_boot();
     unsafe {
         timeBeginPeriod(1);
         register_class();

@@ -43,7 +43,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -73,7 +73,52 @@ mod logs;
 #[cfg(windows)]
 mod gui;
 
+/// The crash trap: an access violation leaves its code, address and the
+/// thread's backtrace in `injector-crash.txt` beside the log before the
+/// process dies — the heap-corruption hunt needs the true site.
+#[cfg(windows)]
+unsafe extern "system" fn crash_trap(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    let (mut code, mut addr) = (0i32, 0usize);
+    if !info.is_null() {
+        let rec = (*info).ExceptionRecord;
+        if !rec.is_null() {
+            code = (*rec).ExceptionCode;
+            addr = (*rec).ExceptionAddress as usize;
+        }
+    }
+    // First-chance noise (the RPC runtime throws and catches its own
+    // exceptions in normal operation) — only fatal status codes matter.
+    if (code as u32) & 0xC000_0000 != 0xC000_0000 {
+        return 0;
+    }
+    let bt = std::backtrace::Backtrace::force_capture();
+    let mut path = log_path()
+        .parent()
+        .map(|dir| dir.join("injector-crash.txt"))
+        .unwrap_or_else(|| PathBuf::from("injector-crash.txt"));
+    if path.as_os_str().is_empty() {
+        path = PathBuf::from("injector-crash.txt");
+    }
+    let mut prev = std::fs::read_to_string(&path).unwrap_or_default();
+    let base = unsafe { GetModuleHandleW(std::ptr::null_mut()) } as usize;
+    prev.push_str(&format!(
+        "=== crash code {code:#x} at {addr:#x} base {base:#x} rva {:#x}\n{bt}\n",
+        addr.wrapping_sub(base)
+    ));
+    let _ = std::fs::write(&path, prev);
+    0 // the search goes on — the process still dies, but the site is written
+}
+
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
+            1,
+            Some(crash_trap),
+        );
+    }
     // `trainer.exe logs`: the coloured, filterable tail of CptnTrainer.log
     // — it leaves on Q, no "press Enter" after.
     if std::env::args().nth(1).is_some_and(|a| a == "logs") {
@@ -222,6 +267,13 @@ fn log_line(line: &str) {
     }
 }
 
+/// The trainer dll, embedded into this exe at build time — the injector
+/// is a single file, nothing needs to sit beside it. `include_bytes`
+/// makes cargo rebuild when the dll changes, so BUILD scripts only need
+/// to compile the trainer before the injector.
+static EMBEDDED_DLL: &[u8] =
+    include_bytes!("../../Trainer src/target/release/CptnTrainer.dll");
+
 /// The DLL to inject: a `CptnTrainer.dll` beside this exe wins —
 /// whatever is there is what gets loaded, no staging copy. Without
 /// one, the embedded bytes are written next to the log and that
@@ -230,8 +282,6 @@ fn log_line(line: &str) {
 /// without writing, and when they differ the DLL goes under a free
 /// `CptnTrainer-N.dll` name — LoadLibraryW takes any path.
 fn stage_dll() -> std::io::Result<PathBuf> {
-    // A plain injector: the DLL must sit beside this exe, wherever the
-    // two are kept — nothing is embedded, nothing is staged elsewhere.
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "the exe has no folder")
@@ -240,9 +290,45 @@ fn stage_dll() -> std::io::Result<PathBuf> {
     if local.is_file() {
         return Ok(local);
     }
+    // The embedded bytes stage next to the log — injection and install
+    // both need a real file for LoadLibraryW / the mods copy.
+    let Some(logs) = log_path().parent().map(|p| p.to_path_buf()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the log has no folder",
+        ));
+    };
+    std::fs::create_dir_all(&logs)?;
+    let staged = logs.join("CptnTrainer.dll");
+    // A copy already staged with the same bytes is reused without a
+    // write — the file may be locked by a running game right now.
+    let same = std::fs::read(&staged)
+        .map(|bytes| bytes == EMBEDDED_DLL)
+        .unwrap_or(false);
+    if same {
+        return Ok(staged);
+    }
+    if std::fs::write(&staged, EMBEDDED_DLL).is_ok() {
+        return Ok(staged);
+    }
+    // The staged copy is locked (a game is running with it mapped): a
+    // free numbered name carries this round instead.
+    for n in 1..100u32 {
+        let alt = logs.join(format!("CptnTrainer-{n}.dll"));
+        let alt_same = std::fs::read(&alt)
+            .map(|bytes| bytes == EMBEDDED_DLL)
+            .unwrap_or(false);
+        if alt_same {
+            return Ok(alt);
+        }
+        if !alt.exists() {
+            std::fs::write(&alt, EMBEDDED_DLL)?;
+            return Ok(alt);
+        }
+    }
     Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!("CptnTrainer.dll is missing beside the exe ({})", dir.display()),
+        std::io::ErrorKind::Other,
+        "no free CptnTrainer-N.dll name left to stage the embedded dll",
     ))
 }
 
@@ -848,5 +934,266 @@ fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
 /// `text` as a null-terminated UTF-16 string.
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// -------------------------------------------------------------------
+/// The Install: the proxy carried into the title's folder.
+///
+/// The runners of the port ecosystem (LarpCity and its forks — vodka,
+/// CNF, …) load every `.dll`/`.asi` dropped in a `mods` folder beside
+/// their exe, before the game starts. The trainer rides that native
+/// convention: Install copies the dll as-is, no proxy and nothing
+/// injected into foreign files. The byte marker `LARP_MODS_DIR` inside
+/// a runner's exe is the sign the support is compiled in.
+/// -------------------------------------------------------------------
+
+/// The trainer's name inside the runner's mods folder.
+const TRAINER_NAME: &str = "CptnTrainer.dll";
+/// The byte markers proving a runner exe carries the mods loader. The
+/// newest versions expose `LARP_MODS_DIR`, but the eldest carry only the
+/// kill-switch and the log line — any of the three is proof enough.
+const MODS_MARKERS: [&[u8]; 3] = [b"LARP_MODS_DIR", b"LARP_NO_MODS", b"mod loaded"];
+/// The mods folder's name, beside the runner's exe.
+const MODS_DIR: &str = "mods";
+
+/// Where the picked folder is remembered — next to the trainer's own
+/// settings and log, `%LOCALAPPDATA%\victory\CptnTrainer\`.
+fn install_state_path() -> PathBuf {
+    log_path()
+        .parent()
+        .map(|dir| dir.join("injector-install.txt"))
+        .unwrap_or_else(|| PathBuf::from("injector-install.txt"))
+}
+
+/// The folder the Install last wrote, if the note still points at an
+/// existing folder.
+fn installed_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::fs::read_to_string(install_state_path()).ok()?.trim());
+    dir.is_dir().then_some(dir)
+}
+
+/// Whether `dir` currently carries the install — the trainer sitting in
+/// its mods folder.
+fn installed_in(dir: &Path) -> bool {
+    dir.join(MODS_DIR).join(TRAINER_NAME).is_file()
+}
+
+/// The runner exes in `dir` whose bytes carry the mods loader — the
+/// marker is a plain string in the binary, so scanning is enough. One
+/// shot at install time, the big exes are read whole.
+fn mods_carrying_exes(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")) != Some(true) {
+            continue;
+        }
+        if std::fs::read(&path)
+            .map(|bytes| MODS_MARKERS.iter().any(|m| {
+                bytes.windows(m.len()).any(|w| w == *m)
+            }))
+            .unwrap_or(false)
+        {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The folder pick: the modern common item dialog in its folders mode —
+/// the real Explorer window with the "Select Folder" button, not the
+/// legacy tree. windows-sys carries none of the COM interfaces, so the
+/// two vtables are laid out by hand: every entry up to the ones called,
+/// in the interface's own order, transmuted at the call site.
+fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    use windows_sys::core::GUID;
+
+    // CLSID_FileOpenDialog / IID_IFileOpenDialog — the interface ids are
+    // fixed parts of the contract, windows-sys does not name them.
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xDC1C5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    const IID_IFILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xD57C7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
+
+    /// IUnknown + IModalWindow + IFileDialog + IFileOpenDialog, in order —
+    /// only the slots up to GetResult are ever read.
+    #[repr(C)]
+    struct FileOpenDialogVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: usize,
+        show: usize,
+        set_file_types: usize,
+        set_file_type_index: usize,
+        get_file_type_index: usize,
+        advise: usize,
+        unadvise: usize,
+        set_options: usize,
+        get_options: usize,
+        set_default_folder: usize,
+        set_folder: usize,
+        get_folder: usize,
+        get_current_selection: usize,
+        set_file_name: usize,
+        get_file_name: usize,
+        set_title: usize,
+        set_ok_button_label: usize,
+        set_file_name_label: usize,
+        get_result: usize,
+    }
+
+    /// IUnknown + IShellItem, in order — only GetDisplayName is read.
+    #[repr(C)]
+    struct ShellItemVtbl {
+        query_interface: usize,
+        add_ref: usize,
+        release: usize,
+        bind_to_handler: usize,
+        get_parent: usize,
+        get_display_name: usize,
+    }
+
+    unsafe {
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut dialog: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_OPEN_DIALOG,
+            &mut dialog,
+        );
+        if hr < 0 || dialog.is_null() {
+            CoUninitialize();
+            return None;
+        }
+        let vtbl = *(dialog as *const *const FileOpenDialogVtbl);
+        let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+            std::mem::transmute((*vtbl).release);
+
+        // Folders mode — the dialog becomes the Explorer folder picker.
+        let get_options: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32 =
+            std::mem::transmute((*vtbl).get_options);
+        let set_options: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> i32 =
+            std::mem::transmute((*vtbl).set_options);
+        let mut options = 0u32;
+        if get_options(dialog, &mut options) == 0 {
+            set_options(dialog, options | FOS_PICKFOLDERS);
+        }
+        let set_title: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32 =
+            std::mem::transmute((*vtbl).set_title);
+        let title = wide("Pick the runner's folder — the one holding vodka.exe / larp.exe");
+        set_title(dialog, title.as_ptr());
+
+        let show: unsafe extern "system" fn(*mut core::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32 =
+            std::mem::transmute((*vtbl).show);
+        let mut out = None;
+        if show(dialog, hwnd) >= 0 {
+            let get_result: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut *mut core::ffi::c_void,
+            ) -> i32 = std::mem::transmute((*vtbl).get_result);
+            let mut item: *mut core::ffi::c_void = std::ptr::null_mut();
+            if get_result(dialog, &mut item) >= 0 && !item.is_null() {
+                let ivtbl = *(item as *const *const ShellItemVtbl);
+                let get_display_name: unsafe extern "system" fn(
+                    *mut core::ffi::c_void,
+                    i32,
+                    *mut *mut u16,
+                ) -> i32 = std::mem::transmute((*ivtbl).get_display_name);
+                let mut name: *mut u16 = std::ptr::null_mut();
+                if get_display_name(item, SIGDN_FILESYSPATH, &mut name) >= 0 && !name.is_null() {
+                    let mut len = 0;
+                    while *name.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(name, len);
+                    out = Some(PathBuf::from(String::from_utf16_lossy(slice)));
+                    CoTaskMemFree(name.cast());
+                }
+                let item_release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                    std::mem::transmute((*ivtbl).release);
+                item_release(item);
+            }
+        } else {
+        }
+        release(dialog);
+        out
+    }
+}
+
+/// The install itself: the picked folder must hold at least one exe —
+/// the runner — then the trainer lands in its `mods` folder as-is and
+/// the folder is remembered. Whether a runner there actually carries
+/// the mods loader shapes the verdict line but never blocks: a fork may
+/// support it without the marker.
+fn install_in(dir: &Path) -> Result<String, String> {
+    let has_exe = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().any(|e| {
+            e.path().extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("exe")) == Some(true)
+        }))
+        .unwrap_or(false);
+    if !has_exe {
+        return Err("no runner exe in that folder".to_string());
+    }
+    let trainer_src = stage_dll().map_err(|e| e.to_string())?;
+    let mods = dir.join(MODS_DIR);
+    std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the mods folder: {e}"))?;
+    std::fs::copy(&trainer_src, mods.join(TRAINER_NAME))
+        .map_err(|e| format!("cannot copy {TRAINER_NAME}: {e}"))?;
+    if let Some(parent) = install_state_path().parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(install_state_path(), dir.to_string_lossy().as_bytes());
+    let carriers = mods_carrying_exes(dir);
+    log_line(&format!(
+        "install: trainer copied into {} — mods carriers: {}",
+        mods.display(),
+        if carriers.is_empty() { "none detected".to_string() } else { carriers.join(", ") }
+    ));
+    Ok(if carriers.is_empty() {
+        "Installed — but no runner here advertises mods support, it may not load".to_string()
+    } else {
+        format!("Installed — {} will load it at start", carriers.join(", "))
+    })
+}
+
+/// The uninstall: only the trainer's own file leaves the mods folder —
+/// other mods and the folder itself stay — then the note goes.
+fn uninstall() -> Result<String, String> {
+    let dir = installed_dir().ok_or_else(|| "nothing is installed".to_string())?;
+    let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
+    let mut gone = false;
+    if trainer_path.is_file() {
+        std::fs::remove_file(&trainer_path)
+            .map_err(|e| format!("cannot remove {TRAINER_NAME}: {e}"))?;
+        gone = true;
+    }
+    let _ = std::fs::remove_file(install_state_path());
+    log_line(&format!("uninstall: {} {}", if gone { "trainer removed from" } else { "nothing to remove in" }, dir.display()));
+    Ok(if gone {
+        format!("Removed {TRAINER_NAME} from the mods folder")
+    } else {
+        "Nothing to remove there — forgotten".to_string()
+    })
 }
 

@@ -61,6 +61,9 @@ struct App {
     status: String,
     tone: Tone,
     busy: bool,
+    /// The exe the injection succeeded into — the Inject button greys
+    /// out for good: the trainer is in, nothing left to do here.
+    injected: Option<String>,
     /// The running injection's result, drained on the next timer tick.
     rx: Option<std::sync::mpsc::Receiver<(String, Result<(), String>)>>,
     /// While set and fresh, `refresh` leaves the status line alone —
@@ -104,7 +107,7 @@ pub fn run() {
         if RegisterClassW(&wc) == 0 {
             return;
         }
-        let mut state = Box::new(App {
+        let state = Box::new(App {
             hwnd: null_mut(),
             scale,
             shown: Vec::new(),
@@ -114,10 +117,13 @@ pub fn run() {
             status: "Looking for open applications…".into(),
             tone: Tone::Neutral,
             busy: false,
+            injected: None,
             rx: None,
             status_hold: None,
         });
-        let raw = &mut *state as *mut App;
+        // Ownership moves into the window: WM_DESTROY reclaims the box
+        // through GWLP_USERDATA — anything else drops nothing.
+        let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -133,10 +139,12 @@ pub fn run() {
             raw.cast(),
         );
         if hwnd.is_null() {
+            drop(Box::from_raw(raw));
             return;
         }
+        let state = &mut *raw;
         state.hwnd = hwnd;
-        refresh(&mut state);
+        refresh(state);
         SetTimer(hwnd, 1, 5_000, None);
         // The injection's answer lands fast — polling it on the 5 s
         // refresh timer made a quick inject look like it took seconds.
@@ -154,7 +162,7 @@ pub fn run() {
 /// Picks up a finished injection's answer, if one is waiting: the UI
 /// never blocks on the remote thread's wait. Answers whether the
 /// status changed (a redraw is due).
-fn drain_result(hwnd: HWND, app: &mut App) -> bool {
+fn drain_result(_hwnd: HWND, app: &mut App) -> bool {
     let Some(rx) = &app.rx else { return false };
     let Ok((exe, result)) = rx.try_recv() else { return false };
     app.rx = None;
@@ -163,13 +171,11 @@ fn drain_result(hwnd: HWND, app: &mut App) -> bool {
     match result {
         Ok(()) => {
             app.status = format!(
-                "Injected into {exe} · press F5 in the game to open the trainer."
+                "Injected into {exe} — everything is in place; you can close this window."
             );
             app.tone = Tone::Ok;
+            app.injected = Some(exe);
             log_line("injector: CptnTrainer.dll injected");
-            // Done: close on our own after a short beat so the success
-            // stays readable.
-            unsafe { SetTimer(hwnd, 2, 1_200, None) };
         }
         Err(e) => {
             app.status = format!("Injection into {exe} failed: {e}");
@@ -194,11 +200,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             draw(hwnd, app);
-            0
-        }
-        WM_TIMER if wp == 2 => {
-            // The post-injection goodbye: the window closes itself.
-            DestroyWindow(hwnd);
             0
         }
         WM_TIMER if wp == 3 => {
@@ -229,6 +230,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let client_width = (client.right as f32 / app.scale) as i32;
                 if (client_width - 190..=client_width - 20).contains(&x) {
                     inject_selected(app);
+                } else if (20..=190).contains(&x) {
+                    open_install_window();
                 }
             }
             InvalidateRect(hwnd, null_mut(), 0);
@@ -340,6 +343,13 @@ fn inject_selected(app: &mut App) {
     if app.busy {
         return;
     }
+    if let Some(exe) = &app.injected {
+        app.status = format!(
+            "Already injected into {exe} — close this window, or restart it for another round."
+        );
+        app.tone = Tone::Neutral;
+        return;
+    }
     let Some(proc) = app.shown.get(app.selected) else {
         app.status = "Select an application from the list first.".into();
         app.tone = Tone::Err;
@@ -404,8 +414,9 @@ unsafe fn draw(hwnd: HWND, app: &App) {
         11,
         ACCENT,
     );
-    let end = (app.scroll + ROWS_SHOWN).min(app.shown.len());
-    for (visible_i, i) in (app.scroll..end).enumerate() {
+    {
+        let end = (app.scroll + ROWS_SHOWN).min(app.shown.len());
+        for (visible_i, i) in (app.scroll..end).enumerate() {
         let p = &app.shown[i];
         let y = LIST_TOP + visible_i as i32 * ROW_H;
         let rect = RECT {
@@ -466,15 +477,16 @@ unsafe fn draw(hwnd: HWND, app: &App) {
             MUTED,
         );
     }
-    if app.shown.is_empty() {
-        text(
-            dc,
-            px(s, 28),
-            px(s, LIST_TOP + 23),
-            "No window detected yet.",
-            px(s, 17),
-            MUTED,
-        );
+        if app.shown.is_empty() {
+            text(
+                dc,
+                px(s, 28),
+                px(s, LIST_TOP + 23),
+                "No window detected yet.",
+                px(s, 17),
+                MUTED,
+            );
+        }
     }
     let top = RECT {
         left: px(s, 20),
@@ -512,11 +524,323 @@ unsafe fn draw(hwnd: HWND, app: &App) {
         360,
         170,
         40,
-        if app.busy { "Injecting…" } else { "Inject" },
-        true,
+        if app.injected.is_some() {
+            "Injected ✓"
+        } else if app.busy {
+            "Injecting…"
+        } else {
+            "Inject"
+        },
+        app.injected.is_none(),
     );
+    button(dc, s, 20, 360, 170, 40, "Installation", false);
     SelectObject(dc, old);
     EndPaint(hwnd, &ps);
+}
+
+// ---------------------------------------------------------------------
+// The Installation window — detached from the injector so the mechanism
+// can be explained properly: what it does, what you do, where it stands.
+// ---------------------------------------------------------------------
+
+/// Logical size of the Installation window.
+const IW: i32 = 620;
+const IH: i32 = 600;
+/// The button row of the Installation window.
+const IBTN_Y: i32 = 478;
+const IBTN_H: i32 = 42;
+
+/// The Installation window's handle while open — zero when closed. The
+/// injector's one UI thread is the only accessor.
+static INSTALL_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InstallApp {
+    scale: f32,
+    /// The folder the Install last wrote, from the note beside the log.
+    dir: Option<std::path::PathBuf>,
+    /// The runner exes carrying the mods loader in `dir`, scanned on
+    /// open and after each action — reading exes is too slow for paint.
+    carriers: Vec<String>,
+    /// The outcome of the last action, shown under the buttons' row.
+    status: String,
+    tone: Tone,
+}
+
+impl InstallApp {
+    /// Reads the world again: the remembered folder, whether the files
+    /// are really there, and which runners inside it load mods.
+    fn reload(&mut self) {
+        self.dir = installed_dir();
+        self.carriers = self
+            .dir
+            .as_ref()
+            .filter(|dir| installed_in(dir))
+            .map(|dir| mods_carrying_exes(dir))
+            .unwrap_or_default();
+    }
+}
+
+/// Opens the Installation window, or brings it back to the front when
+/// it already exists.
+fn open_install_window() {
+    use std::sync::atomic::Ordering;
+    unsafe {
+        let existing = INSTALL_HWND.load(Ordering::Relaxed);
+        if existing != 0 {
+            SetForegroundWindow(existing as HWND);
+            return;
+        }
+        let instance = GetModuleHandleW(null_mut());
+        let class = wide("CptnTrainerInstallWindow");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(install_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: LoadIconW(instance, 1usize as *const u16),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null_mut(),
+            lpszClassName: class.as_ptr(),
+        };
+        // Already registered when the window was opened once before —
+        // a failure there is not fatal.
+        RegisterClassW(&wc);
+        let scale = screen_scale();
+        let mut state = Box::new(InstallApp {
+            scale,
+            dir: None,
+            carriers: Vec::new(),
+            status: String::new(),
+            tone: Tone::Neutral,
+        });
+        state.reload();
+        // Same ownership transfer as the main window — the box lives as
+        // long as the window does, WM_DESTROY is its only graveyard.
+        let raw = Box::into_raw(state);
+        let title = wide("CptnTrainer — Installation");
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW & !(WS_MAXIMIZEBOX | WS_THICKFRAME),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            (IW as f32 * scale).round() as i32,
+            (IH as f32 * scale).round() as i32,
+            null_mut(),
+            null_mut(),
+            instance,
+            raw.cast(),
+        );
+        if hwnd.is_null() {
+            drop(Box::from_raw(raw));
+            return;
+        }
+        INSTALL_HWND.store(hwnd as usize, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn install_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InstallApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            draw_install_window(hwnd, app);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = ((lp as i16) as f32 / app.scale) as i32;
+            let y = (((lp >> 16) as i16) as f32 / app.scale) as i32;
+            if (IBTN_Y..=IBTN_Y + IBTN_H).contains(&y) {
+                if (20..=200).contains(&x) {
+                    match pick_folder(hwnd) {
+                        Some(dir) => match install_in(&dir) {
+                            Ok(msg) => {
+                                app.status = msg;
+                                app.tone = Tone::Ok;
+                            }
+                            Err(e) => {
+                                app.status = e;
+                                app.tone = Tone::Err;
+                            }
+                        },
+                        None => {
+                            app.status = "No folder picked.".into();
+                            app.tone = Tone::Neutral;
+                        }
+                    }
+                    app.reload();
+                } else if (220..=400).contains(&x) {
+                    match uninstall() {
+                        Ok(msg) => {
+                            app.status = msg;
+                            app.tone = Tone::Ok;
+                        }
+                        Err(e) => {
+                            app.status = e;
+                            app.tone = Tone::Err;
+                        }
+                    }
+                    app.reload();
+                } else if (420..=600).contains(&x) {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            }
+            InvalidateRect(hwnd, null_mut(), 0);
+            0
+        }
+        WM_KEYDOWN => {
+            if wp as u32 == 0x1B {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            INSTALL_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The Installation window's paint: three explained sections, the live
+/// status, then the actions.
+unsafe fn draw_install_window(hwnd: HWND, app: &InstallApp) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    fill(dc, &client, BG);
+    let font = GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ;
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let s = app.scale;
+
+    text_scaled(dc, s, 20, 14, "Installation", 22, WHITE);
+    text_scaled(
+        dc,
+        s,
+        20,
+        44,
+        "The trainer rides with every launch — nothing to open, ever.",
+        13,
+        MUTED,
+    );
+
+    // HOW IT WORKS
+    panel(dc, s, &client, 76, 200);
+    text_scaled(dc, s, 34, 88, "HOW IT WORKS", 11, ACCENT);
+    let how = [
+        "CptnTrainer.dll is copied into the runner's mods folder, beside its exe.",
+        "Port runners of the LarpCity family (vodka, CNF, forks…) natively load",
+        "every dll in that folder before the game starts — the trainer simply",
+        "rides along, whichever port you use. Nothing of the game is modified.",
+    ];
+    for (i, line) in how.iter().enumerate() {
+        text_scaled(dc, s, 34, 112 + i as i32 * 21, line, 13, MUTED);
+    }
+
+    // WHAT YOU DO
+    panel(dc, s, &client, 214, 336);
+    text_scaled(dc, s, 34, 226, "WHAT YOU DO", 11, ACCENT);
+    let steps = [
+        ("1.", "Press Install and pick the runner's folder — the one holding"),
+        ("", "vodka.exe or larp.exe — NOT the game's own folder."),
+        ("2.", "Launch the game as usual. The trainer comes up by itself."),
+        ("3.", "Uninstall deletes the copied file — nothing else is touched."),
+    ];
+    for (i, (num, line)) in steps.iter().enumerate() {
+        let y = 250 + i as i32 * 21;
+        text_scaled(dc, s, 34, y, num, 13, WARM);
+        text_scaled(dc, s, 56, y, line, 13, MUTED);
+    }
+
+    // STATUS
+    panel(dc, s, &client, 350, 462);
+    text_scaled(dc, s, 34, 362, "STATUS", 11, ACCENT);
+    match &app.dir {
+        Some(dir) if installed_in(dir) => {
+            text_scaled(dc, s, 34, 386, "Installed — the trainer loads with every launch.", 13, GREEN);
+            text_scaled(dc, s, 34, 409, &shorten(&dir.to_string_lossy(), 66), 13, WHITE);
+            if app.carriers.is_empty() {
+                text_scaled(
+                    dc, s, 34, 432,
+                    "No runner here advertises mods support — it may not load.",
+                    13, WARM,
+                );
+            } else {
+                text_scaled(
+                    dc, s, 34, 432,
+                    &shorten(&format!("Mods loaders detected there: {}", app.carriers.join(", ")), 66),
+                    13, GREEN,
+                );
+            }
+        }
+        Some(dir) => {
+            text_scaled(dc, s, 34, 386, "Folder remembered, but the files are missing:", 13, WARM);
+            text_scaled(dc, s, 34, 409, &shorten(&dir.to_string_lossy(), 66), 13, MUTED);
+            text_scaled(dc, s, 34, 432, "Press Install to place them again.", 13, MUTED);
+        }
+        None => {
+            text_scaled(dc, s, 34, 386, "Not installed — press Install to set it up.", 13, MUTED);
+        }
+    }
+
+    // ACTIONS
+    button(dc, s, 20, IBTN_Y, 180, IBTN_H, "Install", true);
+    button(dc, s, 220, IBTN_Y, 180, IBTN_H, "Uninstall", false);
+    button(dc, s, 420, IBTN_Y, 180, IBTN_H, "Close", false);
+    if !app.status.is_empty() {
+        text_scaled(
+            dc,
+            s,
+            20,
+            IBTN_Y + IBTN_H + 12,
+            &shorten(&app.status, 74),
+            12,
+            match app.tone {
+                Tone::Ok => GREEN,
+                Tone::Err => rgb(242, 123, 123),
+                Tone::Neutral => MUTED,
+            },
+        );
+    }
+
+    SelectObject(dc, old);
+    EndPaint(hwnd, &ps);
+}
+
+/// One of the Installation window's section panels.
+unsafe fn panel(
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    s: f32,
+    client: &RECT,
+    top: i32,
+    bottom: i32,
+) {
+    let rect = RECT {
+        left: px(s, 20),
+        top: px(s, top),
+        right: client.right - px(s, 20),
+        bottom: px(s, bottom),
+    };
+    fill(dc, &rect, PANEL);
 }
 
 unsafe fn fill(dc: windows_sys::Win32::Graphics::Gdi::HDC, rect: &RECT, color: COLORREF) {

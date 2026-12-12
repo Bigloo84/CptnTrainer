@@ -7,12 +7,10 @@ rem See the LICENSE file at the repository root. This notice must not be
 rem removed.
 
 @echo off
-rem Build the trainer DLL and the injector from scratch every run, then
-rem drop both binaries in E:\GTA 6\Trainer Injector under their release
-rem names. Old binaries are deleted first so no stale copy survives.
-rem Cargo skips unchanged crates, so every .rs timestamp is bumped first
-rem (via PowerShell) to force a real recompile of the local crates;
-rem third-party deps stay cached.
+rem Build the trainer DLL and the injector, then drop both binaries in
+rem the release folder. Each binary is copied only after its own build
+rem succeeds. Every .rs timestamp is bumped first (via PowerShell) so
+rem cargo really recompiles the local crates; third-party deps stay cached.
 rem Paths are relative to this script's own folder.
 setlocal
 set "ROOT=%~dp0"
@@ -25,15 +23,21 @@ call cargo build --release
 if errorlevel 1 goto :fail
 popd
 
-rem Remove previous binaries so only the fresh build remains.
-del /q "%OUT%\CptnTrainer.dll" "%OUT%\CptnTrainer-Injector.exe" 2>nul
-
-copy /y "%ROOT%DLL Injector\target\release\CptnTrainer-Injector.exe" "%OUT%\CptnTrainer-Injector.exe" >nul
-if errorlevel 1 goto :fail
-if errorlevel 1 goto :fail
+del /q "%OUT%\CptnTrainer.dll" 2>nul
 copy /y "%ROOT%Trainer src\target\release\CptnTrainer.dll" "%OUT%\CptnTrainer.dll" >nul
 if errorlevel 1 goto :fail
+
+echo === CptnTrainer-Injector.exe ===
+powershell -NoProfile -Command "Get-ChildItem -Recurse -Filter *.rs '%ROOT%DLL Injector' | ForEach-Object { $_.LastWriteTime = Get-Date }"
+pushd "%ROOT%DLL Injector"
+call cargo build --release
 if errorlevel 1 goto :fail
+popd
+
+del /q "%OUT%\CptnTrainer-Injector.exe" 2>nul
+copy /y "%ROOT%DLL Injector\target\release\CptnTrainer-Injector.exe" "%OUT%\CptnTrainer-Injector.exe" >nul
+if errorlevel 1 goto :fail
+copy /y "%ROOT%DLL Injector\target\release\CptnTrainer_Injector.pdb" "%OUT%\CptnTrainer_Injector.pdb" >nul 2>nul
 
 echo.
 echo Done: CptnTrainer.dll -^> %OUT%

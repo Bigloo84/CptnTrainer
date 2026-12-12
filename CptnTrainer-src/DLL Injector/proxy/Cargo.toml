@@ -1,0 +1,33 @@
+# CptnTrainer - a standalone in-game trainer
+# Copyright (C) 2025-2026 CptnMath
+#
+# License: GNU Affero General Public License v3 with additional terms
+# (attribution is mandatory in any reuse, including AI-generated output).
+# See the LICENSE file at the repository root. This notice must not be
+# removed.
+
+[package]
+name = "CptnTrainer-proxy"
+description = "The MFReadWrite.dll the injector's Install drops beside the title: forwards the seven names and carries the trainer in."
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone project: not part of the parent workspace.
+[workspace]
+
+[lib]
+name = "mfproxy"
+crate-type = ["cdylib"]
+
+[dependencies]
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
