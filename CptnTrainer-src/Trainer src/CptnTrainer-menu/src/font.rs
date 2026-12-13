@@ -57,11 +57,19 @@ pub struct Glyph {
 }
 
 /// The characters past ASCII the menu's texts use (the dashes, the
-/// middle dot, the arrow, typographic quotes, the favourite's star):
-/// rasterised after 32..=126, in this order.
-pub const EXTRA: [char; 15] = [
+/// middle dot, the arrow, typographic quotes, the favourite's star, and
+/// the accented letters the French, Spanish and Turkish lines carry —
+/// the euro sign among them): rasterised after 32..=126, in this order.
+/// The letters' real shapes beat the `Atlas::latin` base-letter
+/// fallback; keep the list in step with the language tables — their
+/// test fails on any letter missing here.
+pub const EXTRA: [char; 41] = [
     '\u{2014}', '\u{2013}', '\u{b7}', '\u{2192}', '\u{2019}', '\u{2018}', '\u{201c}', '\u{201d}',
     '\u{2026}', '\u{2605}', '\u{d7}', '\u{b0}', '\u{e9}', '\u{2190}', '\u{2690}',
+    '\u{c7}', '\u{c9}', '\u{d6}', '\u{dc}', '\u{e0}', '\u{e1}', '\u{e2}', '\u{e7}',
+    '\u{e8}', '\u{ea}', '\u{ed}', '\u{ee}', '\u{f1}', '\u{f3}', '\u{f4}', '\u{f6}',
+    '\u{f9}', '\u{fa}', '\u{fc}', '\u{11e}', '\u{11f}', '\u{130}', '\u{131}', '\u{15e}',
+    '\u{15f}', '\u{20ac}',
 ];
 
 /// The Chinese characters the simplified and traditional tables use, in
@@ -221,12 +229,18 @@ impl Atlas {
                 .filter(|&i| i < 95)
                 .and_then(|i| self.glyphs.get(i as usize))
         };
-        let c = Self::latin(c);
-        at(c as u32).or_else(|| {
+        let extra = |c: char| {
             EXTRA
                 .iter()
                 .position(|&e| e == c)
                 .and_then(|k| self.glyphs.get(95 + k))
+        };
+        // The exact character first — the accented letters have glyph
+        // slots of their own now — then the Latin fallback for whatever
+        // is still without one: a base letter beats a fallback box.
+        at(c as u32).or_else(|| extra(c)).or_else(|| {
+            let c = Self::latin(c);
+            at(c as u32).or_else(|| extra(c))
         })
     }
 

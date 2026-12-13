@@ -6,10 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
-//! The launcher's languages — the same five the trainer's menu speaks:
-//! English, French, Spanish, Simplified and Traditional Chinese, with
-//! the same settings keys so a pick feels familiar everywhere. The
-//! default follows Windows' own UI language.
+//! The launcher's languages — the same six the trainer's menu speaks:
+//! English, French, Spanish, Turkish, Simplified and Traditional
+//! Chinese, with the same settings keys so a pick feels familiar
+//! everywhere. English unless the user picks otherwise.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,19 +22,21 @@ pub enum Lang {
     En = 0,
     Fr = 1,
     Es = 2,
-    Zh = 3,
-    ZhHant = 4,
+    Tr = 3,
+    Zh = 4,
+    ZhHant = 5,
 }
 
 /// The languages' count — the dropdown's rows.
-pub const COUNT: usize = 5;
+pub const COUNT: usize = 6;
 
 /// Each language's name in its own tongue, in the dropdown's order.
-pub const NAMES: [&str; COUNT] = ["English", "Français", "Español", "简体中文", "繁體中文"];
+pub const NAMES: [&str; COUNT] =
+    ["English", "Français", "Español", "Türkçe", "简体中文", "繁體中文"];
 
 /// The persistence keys — the trainer menu's own, so the two files
 /// could even be merged one day without a migration.
-const KEYS: [&str; COUNT] = ["en", "fr", "es", "zh", "zh-tw"];
+const KEYS: [&str; COUNT] = ["en", "fr", "es", "tr", "zh", "zh-tw"];
 
 static LANG: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -51,8 +53,9 @@ pub fn at(index: usize) -> Lang {
     match index {
         1 => Lang::Fr,
         2 => Lang::Es,
-        3 => Lang::Zh,
-        4 => Lang::ZhHant,
+        3 => Lang::Tr,
+        4 => Lang::Zh,
+        5 => Lang::ZhHant,
         _ => Lang::En,
     }
 }
@@ -252,6 +255,65 @@ pub const FR: Tr = Tr {
     pick_folder_title: "Choisis le dossier du runner — celui qui contient vodka.exe / larp.exe",
 };
 
+/// Türkçe — aynı kapsam, yerli yerinde. Düğme adları öteki dillerle
+/// aynı tutulur: INSTALL / UNINSTALL her dilde İngilizce kalır.
+pub const TR_TR: Tr = Tr {
+    tab_inject: "Enjeksiyon",
+    tab_install: "Kurulum",
+    tagline: "trainer başlatıcısı",
+    inject_explainer: "Oyunun işlemini seç — trainer onun içine yerleşir.",
+    no_processes: "Henüz pencere algılanmadı.",
+    inject_btn: "ENJEKTE ET",
+    injecting_btn: "ENJEKTE EDİLİYOR…",
+    injected_btn: "ENJEKTE EDİLDİ ✓",
+    inject_hint: "↑ ↓ seç · Enter ya da tıkla Enjekte Et",
+    inject_failed_fmt: "{c} içine enjeksiyon başarısız: {e}",
+    injecting_fmt: "{c} içine enjekte ediliyor…",
+    injected_into_fmt: "{c} içine enjekte edildi — her şey yerinde; bu pencereyi kapatabilirsin.",
+    already_injected_fmt:
+        "{c} içine zaten enjekte edildi — bu pencereyi kapat ya da yeni bir tur için yeniden başlat.",
+    already_loaded_fmt:
+        "CptnTrainer.dll zaten {c} içinde yüklü. Yeniden enjekte etmeden önce oyunu yeniden başlat.",
+    select_first: "Önce listeden bir uygulama seç.",
+    no_process_status: "İşlem algılanmadı · 5 sn içinde yeniden aranıyor",
+    process_count_fmt: "{c} işlem · otomatik yenileme: 5 sn",
+    install_how_title: "NASIL ÇALIŞIR",
+    install_how: [
+        "CptnTrainer.dll, runner'ın mods klasörüne, exe'sinin yanına kopyalanır.",
+        "LarpCity ailesinin port runner'ları (vodka, CNF, fork'lar…) o klasördeki",
+        "her dll'i oyun başlamadan önce kendiliğinden yükler — trainer da hangi",
+        "portu kullanırsan kullan onlarla birlikte gelir. Oyunda hiçbir şey değiştirilmez.",
+    ],
+    install_do_title: "YAPMAN GEREKENLER",
+    install_steps: [
+        "1.  Install'a bas ve runner'ın klasörünü seç — vodka.exe ya da larp.exe",
+        "     dosyasını içeren klasörü — oyunun kendi klasörünü DEĞİL.",
+        "2.  Oyunu her zamanki gibi başlat — trainer kendiliğinden gelir.",
+        "3.  Uninstall kopyalanan dosyayı siler — başka hiçbir şeye dokunulmaz.",
+    ],
+    install_note: [
+        "vodka ve LarpCity ailesi portlarında test edildi — ama portlar farklıdır:",
+        "seninki yüklemezse klasik yolu kullan — Enjeksiyon her zaman çalışır.",
+    ],
+    install_status_title: "DURUM",
+    install_not_installed: "Kurulu değil — kurmak için Install'a bas.",
+    installed_status: "Kurulu — trainer her açılışta yüklenir.",
+    missing_status: "Klasör hatırlanıyor ama dosyalar eksik:",
+    place_again: "Yeniden yerleştirmek için Install'a bas.",
+    loaders_fmt: "Orada algılanan mods yükleyicileri: {c}",
+    no_loaders: "Buradaki hiçbir runner mods desteğini bildirmiyor — yüklenmeyebilir.",
+    install_btn: "INSTALL",
+    uninstall_btn: "UNINSTALL",
+    installed_fmt: "Kuruldu — {c} açılışta yükleyecek",
+    installed_warn:
+        "Kuruldu — ama buradaki hiçbir runner mods desteğini bildirmiyor, yüklenmeyebilir",
+    removed_ok: "CptnTrainer.dll mods klasöründen kaldırıldı",
+    removed_none: "Orada kaldırılacak bir şey yok — unutuldu",
+    nothing_installed: "hiçbir şey kurulu değil",
+    no_runner_exe: "o klasörde runner exe'si yok",
+    pick_folder_title: "Runner'ın klasörünü seç — vodka.exe / larp.exe dosyasını içeren klasörü",
+};
+
 /// Español — la misma cobertura, en su lugar.
 pub const ES: Tr = Tr {
     tab_inject: "Inyección",
@@ -425,6 +487,7 @@ pub fn tr() -> &'static Tr {
         Lang::En => &EN,
         Lang::Fr => &FR,
         Lang::Es => &ES,
+        Lang::Tr => &TR_TR,
         Lang::Zh => &ZH,
         Lang::ZhHant => &ZH_HANT,
     }

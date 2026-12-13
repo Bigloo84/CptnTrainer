@@ -343,6 +343,23 @@ mod tests {
     }
 
     #[test]
+    fn system_fonts_give_accented_glyphs() {
+        let a = Gdi.atlas(Face::Body, 22);
+        // The accented letters of the French, Spanish and Turkish lines
+        // are their own ink now — neither the base-letter fallback nor
+        // the question mark.
+        for c in "çğıİöşüéèêàâñáíóúÇÉÖÜĞŞ€".chars() {
+            let g = a.glyph(c).unwrap();
+            assert!(g.advance > 0 && g.alpha.contains(&255), "{c}");
+        }
+        // The cedilla is not the bare letter, the dotless i is not the
+        // dotted one.
+        assert_ne!(a.glyph('ç').unwrap().alpha, a.glyph('c').unwrap().alpha);
+        assert_ne!(a.glyph('ı').unwrap().alpha, a.glyph('i').unwrap().alpha);
+        assert!(a.measure("şart") != a.measure("?art"));
+    }
+
+    #[test]
 
 fn system_fonts_give_chinese_glyphs() {
         let a = Gdi.atlas(Face::Body, 22);

@@ -33,7 +33,7 @@ pub enum Lang {
 }
 
 /// The settings row's choice labels — each language in its own tongue.
-pub const NAMES: [&str; 6] = ["English", "Francais", "Espanol", "Türkçe", "简体中文", "繁體中文"];
+pub const NAMES: [&str; 6] = ["English", "Français", "Español", "Türkçe", "简体中文", "繁體中文"];
 
 /// The settings file's keys for the languages, in the same order.
 const KEYS: [&str; 6] = ["en", "fr", "es", "tr", "zh", "zh-tw"];

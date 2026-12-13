@@ -93,11 +93,10 @@ const WARM: COLORREF = rgb(255, 174, 89);
 const BG: COLORREF = rgb(15, 17, 23);
 const PANEL: COLORREF = rgb(24, 27, 35);
 const ROW: COLORREF = rgb(29, 33, 42);
-const ROW_SELECTED: COLORREF = rgb(64, 43, 69);
+const ROW_SELECTED: COLORREF = rgb(88, 58, 32);
 const WHITE: COLORREF = rgb(240, 241, 245);
 const MUTED: COLORREF = rgb(151, 158, 171);
 const GREEN: COLORREF = rgb(102, 210, 156);
-const PURPLE: COLORREF = rgb(193, 128, 224);
 const RED: COLORREF = rgb(242, 123, 123);
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
@@ -824,6 +823,7 @@ unsafe fn draw_header(dc: HDC, width: i32, s: f32, app: &App) {
         Lang::En => "EN",
         Lang::Fr => "FR",
         Lang::Es => "ES",
+        Lang::Tr => "TR",
         Lang::Zh => "简",
         Lang::ZhHant => "繁",
     };
@@ -905,7 +905,7 @@ unsafe fn draw_inject_page(dc: HDC, client: &RECT, s: f32, app: &App) {
         let color = if favorite(&p.exe) {
             WARM
         } else if app.ports.contains(&p.pid) {
-            PURPLE
+            ACCENT
         } else {
             MUTED
         };
@@ -1213,6 +1213,33 @@ unsafe fn draw_flag(dc: HDC, s: f32, x: i32, y: i32, lang: Lang) {
                 };
                 fill(dc, &rect, *color);
             }
+        }
+        Lang::Tr => {
+            // Türkiye: a red field, the white crescent — a white disc
+            // partly covered by a red one — and the star beside it.
+            let base = RECT {
+                left: px(s, x),
+                top: px(s, y),
+                right: px(s, x) + w,
+                bottom: px(s, y) + h,
+            };
+            fill(dc, &base, rgb(227, 10, 23));
+            let cy = px(s, y) + h / 2;
+            disc(dc, px(s, x) + w / 3, cy, (h / 3).max(2), rgb(255, 255, 255));
+            disc(
+                dc,
+                px(s, x) + w / 3 + (h / 12).max(1),
+                cy,
+                (h * 5 / 18).max(1),
+                rgb(227, 10, 23),
+            );
+            star(
+                dc,
+                px(s, x) + w * 3 / 5,
+                cy,
+                (h / 6).max(1),
+                rgb(255, 255, 255),
+            );
         }
         Lang::Zh => {
             // China: a red field, the big yellow star of the canton.
