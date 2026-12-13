@@ -50,9 +50,10 @@ use windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GWL_EXSTYLE, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HC_ACTION, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
+    GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW,
     UnhookWindowsHookEx,
-    WH_MOUSE_LL, WS_EX_TRANSPARENT, WindowFromPoint,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WS_EX_TRANSPARENT, WindowFromPoint,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
@@ -200,6 +201,13 @@ static GESTURE_SWALLOW: AtomicU32 = AtomicU32::new(0);
 /// buttons' swallowing do not depend on how the title reads its mouse
 /// (raw input, DirectInput) — the messages are seen before either.
 static MOUSE_LL: AtomicUsize = AtomicUsize::new(0);
+/// The low-level keyboard hook's handle: the menu's masked keys are
+/// kept from the message path too while it is open — the port reads
+/// the keyboard by raw input, but in-process overlays (frame
+/// generation mods' menus and their like) hook the title's window and
+/// read the WM_KEYDOWN stream instead. Unmasked there, the menu's own
+/// Backspace opens a foreign menu under the player's hands.
+static KB_LL: AtomicUsize = AtomicUsize::new(0);
 static MOUSE_LL_TID: AtomicU32 = AtomicU32::new(0);
 static MOUSE_LL_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
@@ -214,6 +222,34 @@ static MOUSE_LL_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
 /// - the wheel steps the menu.
 ///
 /// Closed, or in another layout, everything passes untouched.
+/// The low-level keyboard hook: the message path's half of the input
+/// masking the import detours already do for `GetAsyncKeyState` and raw
+/// input. The swallowed set is exactly `gak_detour`'s — the typing keys
+/// while text is entered, the menu keys while the menu is open — no
+/// more: every other key still reaches the title's window, and the
+/// port's own raw input path never reads messages at all. Suppressing
+/// here does not touch the async key state, so the menu keeps reading
+/// the real keys, and it does not touch raw input, so the title's own
+/// input is unchanged. What loses the key presses is only the WndProc
+/// stream — where in-process overlays (frame generation menus and the
+/// like) listen: the trainer menu's keys are no longer theirs. Menu
+/// closed, every event passes at the cost of two atomic reads.
+#[inline(never)]
+unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: lparam is the hook's KBDLLHOOKSTRUCT.
+        let vk = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) }.vkCode as i32;
+        let swallowed = (cptn_trainer_menu::knobs::typing()
+            && matches!(vk, 0x10 | 0x11 | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0xA0..=0xA3 | 0xBD))
+            || (cptn_trainer_menu::is_open() && MASKED_VKS.contains(&vk));
+        if swallowed {
+            return 1;
+        }
+    }
+    // SAFETY: standard hook chaining; the handle may be null.
+    unsafe { CallNextHookEx(KB_LL.load(Ordering::Relaxed) as _, code, wparam, lparam) }
+}
+
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use cptn_trainer_menu::knobs;
     if code == HC_ACTION as i32 {
@@ -360,20 +396,35 @@ pub fn install_mouse_ll() {
         return;
     }
     *thread = Some(std::thread::spawn(|| unsafe {
+        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), std::ptr::null_mut(), 0);
+        if kb_hook.is_null() {
+            log("keyboard hook: SetWindowsHookExW failed");
+        } else {
+            KB_LL.store(kb_hook as usize, Ordering::Relaxed);
+        }
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), std::ptr::null_mut(), 0);
         if hook.is_null() {
             log("mouse hook: SetWindowsHookExW failed");
+        } else {
+            MOUSE_LL.store(hook as usize, Ordering::Relaxed);
+        }
+        if hook.is_null() && kb_hook.is_null() {
             return;
         }
-        MOUSE_LL.store(hook as usize, Ordering::Relaxed);
         MOUSE_LL_TID.store(
             windows_sys::Win32::System::Threading::GetCurrentThreadId(),
             Ordering::Relaxed,
         );
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
-        UnhookWindowsHookEx(hook);
+        if !hook.is_null() {
+            UnhookWindowsHookEx(hook);
+        }
+        if !kb_hook.is_null() {
+            UnhookWindowsHookEx(kb_hook);
+        }
         MOUSE_LL.store(0, Ordering::Relaxed);
+        KB_LL.store(0, Ordering::Relaxed);
         MOUSE_LL_TID.store(0, Ordering::Relaxed);
         cptn_trainer_menu::knobs::ll_gone();
     }));
