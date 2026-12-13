@@ -192,12 +192,14 @@ fn trd_in(
     en: &'static str,
     fr: &'static str,
     es: &'static str,
+    tr: &'static str,
     zh: &'static str,
     tw: &'static str,
 ) -> &'static str {
     match lang {
         crate::lang::Lang::Fr => fr,
         crate::lang::Lang::Es => es,
+        crate::lang::Lang::Tr => tr,
         crate::lang::Lang::Zh => zh,
         crate::lang::Lang::ZhHant => tw,
         crate::lang::Lang::En => en,
@@ -232,19 +234,20 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
     let details = match &snap.who {
         Some(who) => format!(
             "{}{who}",
-            trd_in(lang, "Play as: ", "Joue : ", "Juegas como: ", "扮演：", "扮演：")
+            trd_in(lang, "Play as: ", "Joue : ", "Juegas como: ", "Oynanan karakter: ", "扮演：", "扮演：")
         ),
         None if snap.in_game => {
-            trd_in(lang, "In Leonida", "À Leonida", "En Leonida", "在 Leonida", "在 Leonida").to_string()
+            trd_in(lang, "In Leonida", "À Leonida", "En Leonida", "Leonida'da", "在 Leonida", "在 Leonida").to_string()
         }
         None if snap.been_in_game => {
-            trd_in(lang, "Loading\u{2026}", "Chargement\u{2026}", "Cargando\u{2026}", "加载中\u{2026}", "載入中\u{2026}")
+            trd_in(lang, "Loading\u{2026}", "Chargement\u{2026}", "Cargando\u{2026}", "Yükleniyor\u{2026}", "加载中\u{2026}", "載入中\u{2026}")
                 .to_string()
         }
         None => trd_in(lang,
             "Joining the game",
             "Connexion au jeu",
             "Conectando al juego",
+            "Oyuna katılıyor",
             "正在加入游戏",
             "正在加入遊戲",
         )
@@ -259,25 +262,25 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
     if snap.in_game {
         if snap.cutscene {
             state.push(
-                trd_in(lang, "In a cutscene", "En cinématique", "En una cinemática", "在过场动画中", "在過場動畫中")
+                trd_in(lang, "In a cutscene", "En cinématique", "En una cinemática", "Ara sahnede", "在过场动画中", "在過場動畫中")
                     .to_string(),
             );
         } else if snap.freecam {
             state.push(
-                trd_in(lang, "In freecam", "En caméra libre", "En cámara libre", "自由镜头中", "自由鏡頭中")
+                trd_in(lang, "In freecam", "En caméra libre", "En cámara libre", "Serbest kamerada", "自由镜头中", "自由鏡頭中")
                     .to_string(),
             );
         } else if snap.wanted >= 3 {
             let movement = if snap.vehicle.is_some() {
-                trd_in(lang, "Driving", "En voiture", "Conduciendo", "驾车", "駕車")
+                trd_in(lang, "Driving", "En voiture", "Conduciendo", "Araçta", "驾车", "駕車")
             } else if snap.flying {
-                trd_in(lang, "Flying", "En vol", "Volando", "飞行", "飛行")
+                trd_in(lang, "Flying", "En vol", "Volando", "Uçuşta", "飞行", "飛行")
             } else {
-                trd_in(lang, "Running", "À pied", "Corriendo", "步行", "步行")
+                trd_in(lang, "Running", "À pied", "Corriendo", "Yaya", "步行", "步行")
             };
             state.push(format!(
                 "{} \u{d7}{} - {movement}",
-                trd_in(lang, "Wanted", "Recherché", "Buscado", "通缉", "通緝"),
+                trd_in(lang, "Wanted", "Recherché", "Buscado", "Aranıyor", "通缉", "通緝"),
                 snap.wanted
             ));
         } else {
@@ -287,13 +290,13 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
                     // fragment — "d'un" and its like belong with the
                     // name in the tongues that inflect it — the speed
                     // last, in the player's own units.
-                    let mut line = trd_in(lang, "Driving", "Au volant", "Conduciendo", "驾驶", "駕駛")
+                    let mut line = trd_in(lang, "Driving", "Au volant", "Conduciendo", "Sürüş", "驾驶", "駕駛")
                         .to_string();
                     if let Some(name) = &snap.vehicle {
                         if !name.is_empty() {
                             line.push_str(&format!(
                                 "{}{name}",
-                                trd_in(lang, " a ", " d'un ", " un ", " ", " ")
+                                trd_in(lang, " a ", " d'un ", " un ", ": ", " ", " ")
                             ));
                         }
                     }
@@ -301,7 +304,7 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
                         if mps > 1.0 {
                             line.push_str(&format!(
                                 "{}{}",
-                                trd_in(lang, " at ", " à ", " a ", "，时速 ", "，時速 "),
+                                trd_in(lang, " at ", " à ", " a ", ", ", "，时速 ", "，時速 "),
                                 speed_text(mps)
                             ));
                         }
@@ -309,13 +312,14 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
                     state.push(line);
                 }
                 None if snap.flying => state.push(
-                    trd_in(lang, "Flying", "En vol", "Volando", "飞行中", "飛行中").to_string(),
+                    trd_in(lang, "Flying", "En vol", "Volando", "Uçuşta", "飞行中", "飛行中").to_string(),
                 ),
                 None => state.push(
                     trd_in(lang,
                         "Exploring Leonida",
                         "Exploration de Leonida",
                         "Explorando Leonida",
+                        "Leonida'yı keşfediyor",
                         "探索 Leonida",
                         "探索 Leonida",
                     )
@@ -349,6 +353,7 @@ fn activity_json_in(snap: &Snapshot, lang: crate::lang::Lang) -> String {
             "Download CptnTrainer",
             "Télécharger CptnTrainer",
             "Descargar CptnTrainer",
+            "CptnTrainer'ı indir",
             "下载 CptnTrainer",
             "下載 CptnTrainer",
         )),
@@ -790,6 +795,10 @@ mod tests {
         assert!(json.contains("Juegas como: Lucia Caminos"), "{json}");
         assert!(json.contains("Conduciendo un Vapid a 132 km/h"), "{json}");
         assert!(json.contains("Descargar CptnTrainer"), "{json}");
+        let json = super::activity_json_in(&snap, Tr);
+        assert!(json.contains("Oynanan karakter: Lucia Caminos"), "{json}");
+        assert!(json.contains("Sürüş: Vapid, 132 km/h"), "{json}");
+        assert!(json.contains("CptnTrainer'ı indir"), "{json}");
         let json = super::activity_json_in(&snap, Zh);
         assert!(json.contains("扮演：Lucia Caminos"), "{json}");
         assert!(json.contains("驾驶 Vapid，时速 132 km/h"), "{json}");
@@ -807,18 +816,24 @@ mod tests {
         assert!(json.contains("Wanted ×4 - Running"), "{json}");
         let json = super::activity_json_in(&chased, Fr);
         assert!(json.contains("Recherché ×4 - À pied"), "{json}");
+        let json = super::activity_json_in(&chased, Tr);
+        assert!(json.contains("Aranıyor ×4 - Yaya"), "{json}");
         let json = super::activity_json_in(&chased, Zh);
         assert!(json.contains("通缉 ×4 - 步行"), "{json}");
 
         // Joining and loading.
         let json = super::activity_json_in(&super::Snapshot::default(), Fr);
         assert!(json.contains("Connexion au jeu"), "{json}");
+        let json = super::activity_json_in(&super::Snapshot::default(), Tr);
+        assert!(json.contains("Oyuna katılıyor"), "{json}");
         let loading = super::Snapshot {
             been_in_game: true,
             ..Default::default()
         };
         let json = super::activity_json_in(&loading, Fr);
         assert!(json.contains("Chargement"), "{json}");
+        let json = super::activity_json_in(&loading, Tr);
+        assert!(json.contains("Yükleniyor"), "{json}");
     }
 
 
