@@ -1,5 +1,7 @@
 <div align="center">
 
+**English** | [Türkçe](README.tr.md)
+
 # CptnTrainer
 
 **A standalone in-game trainer for Windows.**
@@ -57,7 +59,7 @@ CptnTrainer is a standalone injector that loads a trainer DLL into a running `.e
 - No game folder touched.
 - No traditional installation required.
 - Settings, saved positions and logs stored separately.
-- Full menu in **English, French, Spanish, Simplified Chinese and Traditional Chinese**.
+- Full menu in **English, French, Spanish, Turkish, Simplified Chinese and Traditional Chinese**.
 
 ---
 
@@ -121,7 +123,7 @@ Built-in tools:
 - **Three layouts** — the classic list, the icon-rail style made for the pad, and the PC panel (columns, sliders, mouse-first).
 - **Deep customization** — colour themes, menu size, row density, opacity, banner, toggle style, and a picture-size slider (50–300%) with a live preview.
 - **High-definition pictures** — vehicles, weapons, NPC portraits and animals rendered from full-resolution sources, sharp even at large sizes.
-- **Five languages** — the entire menu (pages, buttons, toggles, help texts, choice values) in English, French, Spanish, Simplified Chinese and Traditional Chinese. Icons never change with the language.
+- **Six languages** — the entire menu (pages, buttons, toggles, help texts, choice values) in English, French, Spanish, Turkish, Simplified Chinese and Traditional Chinese. Icons never change with the language.
 - While the menu is open, only the menu's inputs are captured — clicks and keys meant for other applications keep working.
 
 ### Player

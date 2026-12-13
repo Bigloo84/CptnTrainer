@@ -1,0 +1,320 @@
+<div align="center">
+
+[English](README.md) | **Türkçe**
+
+# CptnTrainer
+
+**Windows için bağımsız bir oyun içi trainer.**
+
+Enjekte edin, `F4`, `INSERT` veya kumandada `RB + A` tuşlarına basın ve oyunu tam bir oyun içi menüden kontrol edin.
+
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Stars](https://img.shields.io/github/stars/CptnMathh/CptnTrainer?style=flat-square)
+![Issues](https://img.shields.io/github/issues/CptnMathh/CptnTrainer?style=flat-square)
+
+Bu proje işinize yarıyorsa lütfen bir yıldız bırakmayı düşünün. Çalışmanın devam etmesini sağlıyor.
+
+Discord : [https://discord.gg/YJQW9bHbxh](https://discord.gg/3skm5dxXZq)
+
+# DEMO
+
+**[▶ Trainer'ı etkileşimli çevrimiçi demoda görün](https://cptnmathh.github.io/CptnTrainer/)**
+
+Menünün tamamını burada önizleyebilirsiniz; gerçek hayatta para vermediği için kusura bakmayın... WIP
+
+</div>
+
+# PROJE ARTIK AÇIK KAYNAK, BİRLİKTE GELİŞTİRELİM !!
+> [!WARNING]
+> Tüm birleştirme istekleri (merge request) için şunları aklınızda tutun:
+> Optimize edilmiş, çökmelere karşı güvenli, tüm portlarda çalışan olmalı; menü gezinmesi düzenli kalmalı ve şu mantık korunmalı: yararlı olanlar üstte, yararsız olanlar altta (gerekirse [WIP] etiketini eklemeyi ve tüm dillere çevirmeyi unutmayın).
+> Birleştirme isteğinizde neyin nasıl yapıldığını açıklayın; ne yaptığınızı hızlıca anlamam için daha kolay olur.
+---
+
+## İçindekiler
+
+- [Genel Bakış](#genel-bakış)
+- [Kullanım](#kullanım)
+- [Kumanda desteği](#kumanda-desteği)
+- [Özellikler](#özellikler)
+  - [Menü](#menü)
+  - [Oyuncu](#oyuncu)
+  - [NPC](#npc)
+  - [Silah](#silah)
+  - [Araç](#araç)
+  - [Işınlanma](#işınlanma)
+  - [Dünya](#dünya)
+  - [Overlay panelleri](#overlay-panelleri)
+  - [Injector](#injector)
+- [Durum](#durum)
+- [Geri bildirim](#geri-bildirim)
+
+---
+
+## Genel Bakış
+
+CptnTrainer, çalışan bir `.exe` içine trainer DLL'i yükleyen ve oyunun içinde doğrudan tam bir menü açan bağımsız bir injector'dır.
+
+- Değiştirilecek oyun dosyası yok.
+- Oyun klasörüne dokunulmaz.
+- Geleneksel bir kurulum gerekmez.
+- Ayarlar, kayıtlı konumlar ve günlükler ayrı saklanır.
+- Tam menü **İngilizce, Fransızca, İspanyolca, Türkçe, Basitleştirilmiş Çince ve Geleneksel Çince** dillerinde.
+
+---
+
+## Kullanım
+
+0. `CptnTrainer-Injector.exe` ve `CptnTrainer.dll` dosyalarını aynı klasöre koyun — herhangi bir klasör olabilir, yeter ki birlikte dursunlar. Injector sade bir injector'dır: yanındaki DLL'i okur, içinde hiçbir şey gömülü değildir.
+1. `CptnTrainer-Injector.exe` dosyasını çalıştırın.
+2. Ok tuşlarıyla çalışan oyun işlemini seçin.
+3. `CptnTrainer.dll` dosyasını enjekte etmek için `Enter` tuşuna basın.
+4. Oyun içi menüyü açın:
+
+| Aygıt | Giriş |
+|---|---|
+| Klavye | `F4` veya `Insert` |
+| Kumanda | `RB + A` |
+
+> [!NOTE]
+> Trainer'ın yazdığı tüm dosyalar (ayarlar, kayıtlı konumlar, günlükler) şurada saklanır:
+>
+> `%LOCALAPPDATA%\victory\CptnTrainer\`
+>
+> Ayarlar `CptnTrainer-Setting.toml` dosyasında tutulur — türlü değerleri ve bölümleri olan, elle düzenlenebilir, yapılandırılmış bir TOML dosyasıdır. Yazma işlemleri atomiktir (kayıt sırasında yaşanan bir çökme dosyayı asla kesip bozamaz), bozulmuş bir dosya kaybolmak yerine yedek olarak kenara alınır ve eski sürümlerin düz `key=value` dosyaları ilk açılışta otomatik olarak taşınır — hiçbir şey kaybolmaz.
+
+---
+
+## Kumanda desteği
+
+**Otomatik** (varsayılan): ilk giriş karar verir. Bir XInput kumandası — Xbox kumandaları ve onları taklit eden her şey (Steam Input, DS4Windows) — oyunu XInput üzerinde tutar; XInput'un göremediği bir kumanda — Bluetooth veya USB ile bağlı PlayStation **DualSense**, DualShock 4, Switch Pro, **Steam Input veya DS4Windows gerekmeden** — ilk dokunuşta algılanır ve arka uç değişikliği oturumlar arasında hatırlanır. Klavye ve fare oyuncuları algılamanın bedelini ödemez: hiçbir kumanda yanıt vermezken saniyede yalnızca bir tarama yapılır.
+
+`Ayarlar → Kumanda girdisi` yine de bir arka ucu zorlayabilir; anında, yeniden enjekte etmeye gerek kalmadan:
+
+| Seçenek | Ne yapar |
+|---|---|
+| **Otomatik** | Yukarıdaki algılama. |
+| **DualSens Controller** | İki arka uç birleştirilir: XInput kumandaları doğru XInput eşlemesini korur, diğer HID kumandalar Windows.Gaming.Input üzerinden yanıt verir. |
+| **Xbox Kumandası** | Yalnızca XInput. |
+
+- Menünün içinde her şey kumandayla çalışır: gezinme, açıp kapatmak için `RB + A`, favorileri yıldızlamak için sağ çubuğa tıklama, uygun ölü bölgelerle çubukla kaydırma.
+- Kumandayı enjeksiyondan sonra takmakta sakınca yok — kumandalar sürekli olarak yeniden algılanır.
+
+---
+
+## Özellikler
+
+### Menü
+
+Sık kullanılan özellikler etrafında yeniden düzenlenmiş bir menü:
+
+**Favoriler → Oyuncu → Araç → NPC → Silah → Işınlanma → Dünya → Hava Durumu ve Saat → Eğlence → Diğer → Ayarlar**
+
+Gezinme, nasıl istersen öyle:
+
+- **Klavye** — ok tuşları, Enter, Backspace ve Delete.
+- **Kumanda** — D-pad ve A/B, favoriler için `Y`, açıp kapatmak için `RB + A`.
+- **Fare** — tam destek: üzerine gelme, tıklama, tekerlekle kaydırma, kaydırıcılar. Diğer pencerelerinize yönelik tıklamalar normal şekilde geçer — trainer imlecinizi asla hapsetmez.
+
+Yerleşik araçlar:
+
+- **Arama** — `Ctrl+F` her yerden tüm hileleri, araçları, silahları ve yerleri arar.
+- **Favoriler** — herhangi bir satırı `F3`, `F`, kumandanın `Y` tuşu veya fare orta tuşuyla yıldızlayın: sayfasında en başa çıkar, Favoriler sayfasına da düşer ve oturumlar arasında korunur.
+- **Üç düzen** — klasik liste, kumanda için tasarlanmış simge çubuğu stili ve PC paneli (sütunlar, kaydırıcılar, önce fare).
+- **Derin özelleştirme** — renk temaları, menü boyutu, satır yoğunluğu, opaklık, banner, anahtar stili ve canlı önizlemeli bir resim boyutu kaydırıcısı (%50–300).
+- **Yüksek çözünürlüklü resimler** — araçlar, silahlar, NPC portreleri ve hayvanlar tam çözünürlüklü kaynaklardan çizilir, büyük boyutlarda bile keskin kalır.
+- **Altı dil** — menünün tamamı (sayfalar, düğmeler, anahtarlar, yardım metinleri, seçenek değerleri) İngilizce, Fransızca, İspanyolca, Türkçe, Basitleştirilmiş Çince ve Geleneksel Çince. Simgeler dile göre değişmez.
+- Menü açıkken yalnızca menünün girdileri yakalanır — diğer uygulamalara yönelik tıklamalar ve tuşlar çalışmaya devam eder.
+
+### Oyuncu
+
+- **Ölümsüzlük** — oyuncunun hasar almasını engeller.
+- **Can ve zırh** — canı ve zırhı yeniler.
+- **Görünmez** — oyuncu modelini gizler ve NPC tepkilerini engeller.
+- **Sessiz** — NPC'lerin oyuncuyu tamamen görmezden gelmesini sağlar.
+- **Ragdoll yok** — ragdoll etkilerini engeller.
+- **Sınırsız dayanıklılık**.
+- **Aranma seviyesi** — aranma seviyesini kontrol eder.
+- **Karakter nitelikleri** — Lucia ve Jason'ın niteliklerini düzenleyin:
+  - Maks. can
+  - Maks. dayanıklılık
+  - Maks. odak
+  - Değerler 0 ile 100 arasında, 10'ar adımla.
+- **Noclip** — dünyada serbestçe dolaşın.
+  - Klavye kontrolleri.
+  - Kumanda desteği: hareket için sol çubuk, dikey hareket için sağ çubuk ve tetikler.
+
+#### Vücut şekli
+
+`Oyuncu → Karakter ve para → Vücut şekli` altında Jason ve Lucia için eksiksiz bir vücut editörü:
+
+- Altı bölge sayfasında **36 ayrı kontrol** — Göğüs, Karın ve bel, Basen ve kalça, Bacaklar, Kollar ve omuzlar, Sırt ve boyun — bölge başına yağ ve kas, ayrıca makroların ulaşamadığı şekiller (göğüs boyutu/yüksekliği/aralığı/yuvarlaklığı, basen genişliği, kalça boyutu, biseps, triseps…).
+- **Vücut yağı / Vücut kası makroları** — tek bir kaydırıcı kendi türündeki tüm kontrolleri birlikte hareket ettirir; ardından bölge sayfaları ince ayar yapar. Makro her zaman kendi türünün dürüst ortalamasını gösterir.
+- Sol/Sağ ile canlı ayar, %5'lik adımlarla **-%100'den +%150'ye** — karakterin kendi şeklinin üzerine uygulanır; bu şekil bir kez yakalanır ve bir kaydırıcı sıfıra döndüğünde bölge bölge geri yüklenir.
+- **Her şey oturumlar arasında, karakter başına korunur** — Jason'ın şekli ile Lucia'nın şekli birbirinden bağımsızdır, kaydırıcı oynar oynamaz ayar dosyasına yazılır; yeniden enjeksiyon şekillendirilmiş bir bedeni asla doğal sanmaz.
+- **Vücudu sıfırla** — her iki karakterin tüm kaydırıcıları tek basışla sıfıra döner.
+- Yalnızca Jason ve Lucia — değiştirilmiş bir model asla şekillendirilmez.
+
+#### Para yönetimi
+
+- **Nakit bakiye** — gösterilen sayı hedeftir; Enter onu oyunun kendi yerel ödül sistemi üzerinden eşitler.
+- **Banka bakiyesi** — tamamen yazılabilir, **999.999.999 $**'a kadar. Gösterilen sayı hedeftir, Enter eşitler: trainer, karakterin gerçek envanterini oyunun kendi işlevleriyle dolaşır, dokunmadan önce her para yığınını doğrular ve sonucu oyunun kendisinin yaptığı gibi geri okur. Çok yığınlı bankalar desteklenir — azaltmalar yığınlara dağıtılır, hiçbir yığın 1 $'ın altına boşaltılmaz.
+
+### NPC
+
+- **NPC olarak oyna** — Lucia ve Jason dahil, katalogdaki herhangi bir karakterin kontrolünü alın.
+- **NPC oluştur** — katalogdan dünyaya kişiler oluşturun.
+- **Doğru yapılmış beden değişimi** — bir bedeni bırakmak onu sıradan bir yayaya geri çevirir; başrol benzerleri dünyada ikiziniz gibi dolaşmak yerine temizlenir.
+- **Beden değişimini kaydet** — değiştirdiğiniz bedeni isteğe bağlı olarak sonraki oturumda geri yükler. Anahtarı kapatmak kayıtlı tüm değişimleri anında siler. Lucia ve Jason'ın kendileri asla kaydedilmez — onlar oyunun başrolleridir, gerçek bir beden değişimi değil.
+- **Korumalar** — koruma oluşturun, yönetin ve gönderin.
+- **Eğlenceli ekstralar** — Büyük Kafa modu ve daha fazlası.
+- Katalogda yüksek çözünürlüklü NPC portreleri.
+
+### Silah
+
+Oyunun tüm kataloğunu kapsayan, 14 kategoriye ayrılmış eksiksiz bir silah yönetim sistemi:
+
+| Kategori | Kategori |
+|---|---|
+| Tabancalar | Revolverler |
+| Hafif makineli tüfekler | Av tüfekleri |
+| Taarruz tüfekleri | Taktik tüfekler |
+| Keskin nişancı tüfekleri | Makineli tüfekler |
+| Fırlatıcılar | Patlayıcılar |
+| Özel | Yakın dövüş |
+| Spor | Ekipman |
+
+- Oyundaki gerçek silah adları.
+- Kataloğun çoğu için yüksek çözünürlüklü silah resimleri.
+- Mevcut bir silahı değiştirirken çakışmaları önlemek için yeni silah verilmeden önce silah yuvaları temizlenir.
+- Mühimmat seçenekleri.
+- Silah hasarı seçenekleri.
+
+### Araç
+
+#### Araç oluşturma
+
+- Arabalar
+- Motosikletler ve bisikletler
+- Tekneler
+- Hava araçları
+- Kamyonlar, minibüsler ve hizmet araçları
+- Acil durum araçları
+- Askerî araçlar
+
+Araçlar, desteklenen arabalar, bisikletler ve motosikletler için oyuncunun yaklaşık 4 metre önünde, yerde oluşur. Diğer araç türleri kendi yerel oluşma davranışını korur.
+
+#### Araç modları
+
+Aracınız için her şey tek bir alt menüde:
+
+- **Yıkılmaz araç** — hepsi bir arada koruma: etkinken araç sürekli onarılır (kaporta, parçalar), temizlenir (kir, çıkartmalar, ıslaklık), motor/gövde/benzin sağlığı tam tutulur ve her saniye yeniden yenilmez olarak işaretlenir — gerçekten fabrika çıkışı gibi kalır ve açtıktan *sonra* bindiğiniz araca bile uygulanır.
+- **Takip cihazını kaldır** — içinde veya yanında bulunduğunuz arabadan hırsızlık önleme takip cihazını söker: arabayı tutmak veya satmak size kalmış.
+- **Azami hızı aç** — basit bir AÇIK/KAPALI: açıkken aracın azami hız sınırını on katına çıkarır — fiilen sınırsız — sürekli uygulanır, yani her yeni araca sizi takip eder; kapalıyken oyunun kendi sınırını tek seferde geri yükler.
+- **Hız artışı** — gerçek seçenekli ivme çarpanı: Kapalı / x1.5 / x2 / x3 / x5, azami hız sınırından bağımsız. Dilediğiniz gibi birleştirin: etkili ama sınırlı veya roket gibi.
+- **Nitro, Emniyet kemeri, Sınırsız yakıt, Lastikler asla patlamaz**.
+- **Drift lastikleri ve Drift seviyesi** — ayarlanabilir şiddette, destekleyen araçlar için arcade drift sürüşü.
+- **En yakın aracı getir** — 60 m içindeki en yakın araç, tekerlekleri üzerinde, önünüze taşınır.
+- **Kapıları aç/kapat** — herhangi bir kapı açıksa hepsi kapanır, aksi halde hepsi açılır — kaput ve bagaj da dahil.
+
+### Işınlanma
+
+Kategoriye göre düzenlenmiş, pakete dahil koordinat listeleri:
+
+- Şehirler
+- Koleksiyon kartları
+- WAiNK tarama noktaları
+- Benzersiz araçlar
+- Vice City dükkânları
+- Paskalya yumurtaları
+
+Ek seçenekler:
+
+- **10 kayıtlı konum yuvası** — kendi noktalarınızı kaydedin, yeniden yükleyin ve yeniden adlandırın.
+- Haritadaki işaretli noktaya ışınlanma.
+- Görev hedefine ışınlanma.
+- İleri fırlama.
+- Oturumlar arasında saklanan koleksiyon ilerlemesi takibi.
+
+### Dünya
+
+- **ESP** — yaya ve araçları duvarların ardından, çeşitli modlar ve menzillerle görün.
+- **Bölgeyi temizle** — çevrenizdeki trafiği, yayaları veya her şeyi kaldırın.
+- Günün saati ve dünya hızı.
+- Hava durumu kontrolü.
+- Trafiği ve yayaları devre dışı bırakma.
+- Ay yerçekimi.
+- Haritayı aç.
+- Ek dünya seçenekleri.
+
+### Overlay panelleri
+
+`Ayarlar → Overlay` altında bulunur:
+
+| Panel | Açıklama |
+|---|---|
+| **FPS** | Oyundaki gerçek kare hızı; kare üretimi etkinken kare üretim hızı da. |
+| **CptnTrainer Ayrıntıları** | İşlemci, GPU ve RAM kullanımı, GPU 3D yükü ve VRAM, konsol ve sürüm bilgisi, upscaler, kare üretimi ve ışın izleme durumu, pencere çözünürlüğü ve panel performans maliyeti. |
+| **Hız göstergesi** | Sürüş sırasında duyarlı bir hız çubuğu. |
+| **Günlükler** | Etkinken `CptnTrainer.log` dosyasını yazar. |
+| **Ekran görüntüsünü kaydet** | Bir sonraki kareyi trainer menüsü olmadan PNG olarak yakalar. |
+
+Ayrıntılar paneli içeriğine göre otomatik olarak ayarlanır ve her zaman ana menünün altında çizilir.
+
+Trainer menüsü ve overlay panelleri, desteklenen ekran yakalama yöntemlerinin dışında tutulur.
+
+### Injector
+
+Sade ve dürüst bir injector — 350 KB, gömülü içerik yok:
+
+- `CptnTrainer.dll` dosyasını kendi klasöründen okur, o klasör nerede olursa olsun — çifti istediğiniz yere taşıyın, yeter ki birlikte kalsınlar.
+- DLL eksikse, eski bir gömülü kopyayı sessizce enjekte etmek yerine bunu söyler.
+- `↑ / ↓` ile çalışan oyun işlemini seçin, enjekte etmek için `Enter` tuşuna basın.
+- Yalnızca görünür uygulama pencereleri listelenir; sistem ve arka plan işlemleri dışarıda bırakılır.
+- Çift enjeksiyon koruması — aynı işleme iki kez veya trainer'ı zaten çalıştıran bir işlem varken ikinci bir işleme enjekte etmeyi reddeder.
+- Bir şey ters gittiğinde günlüğe hassas hata kodları (`INJ-01` ile `INJ-11` arası) yazılır.
+- Yerleşik günlük görüntüleyici: `CptnTrainer-Injector.exe logs`.
+- FoxHound ve Darner dahil farklı oyun portlarını ve yükleyicilerini destekler.
+- Oyunu yeniden başlatmadan enjeksiyonu geri alma ve yeniden enjekte etme desteği — kapatma sırası sağlamlaştırılmıştır: çalışan iş parçacıkları düzgünce birleştirilir, kancalar geri yüklenir ve DLL, çalışan kodun altından boşaltılmaktansa yüklü ama etkisiz kalmayı tercih eder.
+
+---
+
+## Durum
+
+> [!WARNING]
+> Bu proje devam eden bir çalışmadır. Bazı özellikler deneyseldir ve oyun sürümleri arasında değişebilir.
+
+- **[WIP]** ile işaretli özellikler, oyunun iç yapısına dair varsayımlara dayanır. Hiçbir etkileri olmayabilir veya nadir durumlarda oyunun çökmesine neden olabilirler.
+- Çökmelere yol açtığı bilinen özellikler gri gösterilir, ancak beklenmedik sorunlar yine de yaşanabilir.
+- Oyun, enjekte edilmiş bir trainer için gereken bilgiyi sunmadığında (örneğin sahne/çıktı çözünürlüğü veya canlı GPU sayaçları) bazı paneller `-` gösterebilir.
+- Oyun güncellemeleri mevcut özellikleri bozabilir veya uyumluluk düzeltmeleri gerektirebilir.
+- **DualSens Controller** arka ucu yeni yayınlandı — PlayStation kumandanız bu modda sessiz kalıyorsa lütfen bildirin (aşağıya bakın), her şeyden çok yardımı dokunur.
+
+---
+
+## Geri bildirim
+
+Bir şey çöküyor, yanlış çalışıyor veya hatalı görünüyorsa lütfen şunları anlatan bir [issue açın](../../issues):
+
+- O sırada ne yapıyordunuz.
+- Hangi özelliği kullanıyordunuz.
+- Ne olmasını bekliyordunuz.
+- Gerçekte ne oldu.
+
+### Günlükler
+
+Günlük dosyanızı eklemek büyük ölçüde yardımcı olur.
+
+Önce günlük kaydını şuradan etkinleştirin:
+
+`Ana menü → Ayarlar → Diğer → Günlükler`
+
+Ardından şu dosyayı issue'nuza ekleyin:
+
+```text
+%LOCALAPPDATA%\victory\CptnTrainer\CptnTrainer.log
+```
+- Oyun işlemini seçme ve enjekte etme.
+- Trainer'ı geri alma ve yeniden enjekte etme.
+
+Geri bildirimler ve hata raporları, CptnTrainer'ın ve gelecekteki oyun sürümleriyle uyumluluğunun gelişmesine yardımcı olur.
