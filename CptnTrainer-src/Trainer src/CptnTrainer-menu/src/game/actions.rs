@@ -371,6 +371,13 @@ struct Game {
 }
 
 static GAME: OnceLock<Game> = OnceLock::new();
+/// Set once the player ped is seen: the world was reached (in play, or
+/// the loading's tail end that already wires the ped). Sticky on
+/// purpose — the overlay's wake is a one-way door, and a ped briefly
+/// unreadable (a death's respawn) must never flap it. The dormant
+/// trainer keys on this alone: before it there is no window, no input
+/// hook, no interface at all.
+static WORLD_REACHED: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 /// Times the hook ran (the title's update steps), and times our deferred
 /// work ran: inside the hook's own call, and later, at the queue's point of
@@ -2138,6 +2145,20 @@ pub(super) fn quit() {
 /// Whether the shutdown was asked for.
 pub(super) fn quit_requested() -> bool {
     QUIT.load(Ordering::Relaxed)
+}
+
+/// Whether the game actions are fully in — the module found, the frame
+/// hook live, the natives scanned. `false` both while the boot search
+/// runs and when it conclusively failed, so the dormancy reads the boot
+/// status besides this.
+pub(super) fn game_on() -> bool {
+    GAME.get().is_some()
+}
+
+/// Whether the player ped was ever seen — the world reached (see
+/// [`WORLD_REACHED`]). The dormant overlay wakes on it.
+pub(super) fn world_reached() -> bool {
+    WORLD_REACHED.load(Ordering::Relaxed)
 }
 
 /// Jenkins one-at-a-time of the lower-cased name: the title's hash of
@@ -15330,6 +15351,34 @@ pub(super) unsafe fn start(base: usize, info: &Image, sites: Sites, hooked: Resu
     if GAME.set(game).is_err() {
         return;
     }
+    // The world watch: a bare memory read twice a second, nothing asked
+    // of the title — the player ped's pointer exists in the image's own
+    // memory long before any native may be called. First sighting flips
+    // the sticky flag the dormant overlay wakes on, and the watch ends.
+    // A scan that gave no player-ped place makes the watch blind for
+    // good: better a degraded wake than a trainer that sleeps forever.
+    let _ = std::thread::Builder::new()
+        .name("CptnTrainer-world-watch".into())
+        .spawn(|| {
+            loop {
+                if quit_requested() || WORLD_REACHED.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(game) = GAME.get() {
+                    if game.at(Site::PlayerPed).is_none() {
+                        log("world: no player-ped place found — the watch cannot answer, the trainer wakes blind");
+                        WORLD_REACHED.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if game.ped().is_some() {
+                        WORLD_REACHED.store(true, Ordering::Relaxed);
+                        log("world: the player ped is there — the world is reached");
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
     crate::knobs::provide_game(crate::knobs::GameHook {
         available,
         value,

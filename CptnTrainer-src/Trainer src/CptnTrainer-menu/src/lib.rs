@@ -63,9 +63,11 @@ mod vector;
 pub mod vehicles;
 
 pub use app::{
-    App, Frame, VISIBLE, enabled, frame, is_open, preview, scale_for, set_height, set_output,
-    set_trainer, start, system_fonts, trainer_enabled,
+    App, Frame, VISIBLE, enabled, frame, game_side_failed, is_open, preview, scale_for,
+    set_height, set_output, set_trainer, start, system_fonts, trainer_enabled, world_reached,
 };
+#[cfg(windows)]
+pub use app::game_side_start;
 pub use knobs::{DRAW, LUA_DRAW, SHOT, work};
 
 /// Stops every thread the trainer started and waits for them — the

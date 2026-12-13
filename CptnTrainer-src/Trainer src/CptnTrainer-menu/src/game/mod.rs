@@ -53,6 +53,31 @@ pub(crate) use actions::{
     speedo_text_colour, speedo_units, trainer_cost, trainer_cost_regions, Speedo, weapon_catalog,
 };
 
+/// The boot's outcome for the dormancy's wake: still looking, the game
+/// actions fully in, or conclusively failed (the module never appeared,
+/// or the pieces the actions need were not there). On failure the
+/// dormant overlay still wakes — a degraded trainer the player can open
+/// beats one that never answers.
+static BOOT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const BOOT_READY: u8 = 1;
+const BOOT_FAILED: u8 = 2;
+
+/// Whether the world was reached — the player ped seen at least once.
+/// The dormant trainer's wake signal: in play already, or the loading's
+/// tail end that already wires the ped (the ped is created before the
+/// fade-in hands over control, so in practice this fires in the loading,
+/// not after it).
+pub(crate) fn world_reached() -> bool {
+    actions::world_reached()
+}
+
+/// Whether the game side's boot conclusively failed — the dormancy's
+/// wake of last resort: the interface comes up degraded rather than
+/// never.
+pub(crate) fn boot_failed() -> bool {
+    BOOT.load(std::sync::atomic::Ordering::Relaxed) == BOOT_FAILED
+}
+
 /// The title module's base in this process, once the driver found it
 /// (`*-image-*.dll`, the largest: the game's own executable).
 static MODULE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -340,6 +365,9 @@ static WAIT_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
 /// `%TEMP%\CptnTrainer-actions\log.txt`.
 pub fn start() {
     if !sites::wanted() {
+        // No game side at all: there is nothing for the dormancy to
+        // wait on — the interface may come up at once.
+        BOOT.store(BOOT_FAILED, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     #[cfg(windows)]
@@ -365,6 +393,14 @@ pub fn start() {
                         // hook is in (or `start` says why not); the natives'
                         // scan only reads the image.
                         unsafe { actions::start(base, &info, found, hooked) };
+                        BOOT.store(
+                            if actions::game_on() {
+                                BOOT_READY
+                            } else {
+                                BOOT_FAILED
+                            },
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         // The money scan is not started here: it runs only on
                         // demand, when the menu first asks about the money.
                         return;
@@ -372,6 +408,7 @@ pub fn start() {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 log("the title's module was not found");
+                BOOT.store(BOOT_FAILED, std::sync::atomic::Ordering::Relaxed);
             });
         match spawned {
             Ok(thread) => {

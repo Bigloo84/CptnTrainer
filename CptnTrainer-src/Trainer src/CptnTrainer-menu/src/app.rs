@@ -206,6 +206,46 @@ pub fn scale_for(height: u32) -> f32 {
     (height.max(1) as f32 / 1080.0 * knobs::MENU_SCALE.get()).max(0.25)
 }
 
+/// Starts the game side alone (once): the module watch, the sites and
+/// the frame hook, the actions — everything invisible, none of it an
+/// overlay or an interface. The dormant trainer starts this at the
+/// process's birth and nothing else: the windows, the input hooks and
+/// the menu's own threads wait for the world. [`start`] calls it too,
+/// so either order is safe.
+#[cfg(windows)]
+pub fn game_side_start() {
+    static GAME_ONCE: Once = Once::new();
+    GAME_ONCE.call_once(crate::game::start);
+}
+
+/// Whether the player ped was seen — the world reached. The dormant
+/// overlay's wake signal. Always true off Windows: there is no game to
+/// wait for in a test.
+pub fn world_reached() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::world_reached()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Whether the game side's boot conclusively failed — the wake of last
+/// resort, so a broken build still gets an openable (greyed) menu
+/// instead of a trainer that never answers. Never true off Windows.
+pub fn game_side_failed() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::boot_failed()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Starts the menu's thread (once; nothing when disabled or off Windows).
 /// The presenter calls it when it is made.
 pub fn start() {
@@ -275,7 +315,7 @@ pub fn start() {
         crate::knobs::set_pad_backend(num("input.pad", 0));
         #[cfg(windows)]
         {
-            crate::game::start();
+            game_side_start();
             for spawned in [
                 std::thread::Builder::new()
                     .name("CptnTrainer-menu".into())
