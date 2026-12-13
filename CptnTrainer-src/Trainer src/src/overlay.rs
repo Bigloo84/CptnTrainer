@@ -382,7 +382,7 @@ struct Overlay {
 
 /// The boot deferral's default, seconds — long enough for the port's own
 /// start, its pipeline compilation included, to be behind it.
-const BOOT_DEFER_DEFAULT: u64 = 10;
+const BOOT_DEFER_DEFAULT: u64 = 20;
 
 /// A mods-folder load puts the trainer inside the runner at the process's
 /// birth, long before the game: everything created here — the layered

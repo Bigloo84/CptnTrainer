@@ -597,18 +597,28 @@ unsafe extern "system" fn raw_input_detour(
     let real: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32 =
         std::mem::transmute(REAL_RAW_INPUT.load(Ordering::Relaxed));
     let result = real(raw, command, data, size, header_size);
-    // A keyboard packet while the menu's text entry types: emptied, the
-    // title sees no key (RAWKEYBOARD: MakeCode +0, VKey +6 after the header).
+    // A keyboard packet: the port reads the keyboard through raw input
+    // (the translated image itself imports no input API at all), so this
+    // is THE keyboard channel into the title. While the menu's text
+    // entry types every packet is emptied — no walking with WASD
+    // mid-sentence; while it is merely open the navigation keys are,
+    // the same set `gak_detour` masks — arrows, Enter, Backspace,
+    // Delete — so navigating the menu never steers the game.
+    // (RAWKEYBOARD: MakeCode +0, VKey +6 after the header.)
     if command == RID_INPUT
         && !data.is_null()
         && result != u32::MAX
         && (result as usize) >= RAW_HEADER + 16
-        && cptn_trainer_menu::knobs::typing()
         && data.cast::<u32>().read_unaligned() == 1
     {
         let kb = data.cast::<u8>().add(RAW_HEADER);
-        kb.cast::<u16>().write_unaligned(0);
-        kb.add(6).cast::<u16>().write_unaligned(0xFF);
+        let vkey = kb.add(6).cast::<u16>().read_unaligned() as i32;
+        let masked = cptn_trainer_menu::knobs::typing()
+            || (cptn_trainer_menu::is_open() && MASKED_VKS.contains(&vkey));
+        if masked {
+            kb.cast::<u16>().write_unaligned(0);
+            kb.add(6).cast::<u16>().write_unaligned(0xFF);
+        }
         return result;
     }
     if command != RID_INPUT

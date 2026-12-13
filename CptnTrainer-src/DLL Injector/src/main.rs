@@ -69,6 +69,7 @@ use windows_sys::Win32::System::Console::{
     STD_OUTPUT_HANDLE,
 };
 
+mod lang;
 mod logs;
 #[cfg(windows)]
 mod gui;
@@ -1101,7 +1102,7 @@ fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
         }
         let set_title: unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32 =
             std::mem::transmute((*vtbl).set_title);
-        let title = wide("Pick the runner's folder — the one holding vodka.exe / larp.exe");
+        let title = wide(crate::lang::tr().pick_folder_title);
         set_title(dialog, title.as_ptr());
 
         let show: unsafe extern "system" fn(*mut core::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32 =
@@ -1153,7 +1154,7 @@ fn install_in(dir: &Path) -> Result<String, String> {
         }))
         .unwrap_or(false);
     if !has_exe {
-        return Err("no runner exe in that folder".to_string());
+        return Err(crate::lang::tr().no_runner_exe.to_string());
     }
     let trainer_src = stage_dll().map_err(|e| e.to_string())?;
     let mods = dir.join(MODS_DIR);
@@ -1171,16 +1172,18 @@ fn install_in(dir: &Path) -> Result<String, String> {
         if carriers.is_empty() { "none detected".to_string() } else { carriers.join(", ") }
     ));
     Ok(if carriers.is_empty() {
-        "Installed — but no runner here advertises mods support, it may not load".to_string()
+        crate::lang::tr().installed_warn.to_string()
     } else {
-        format!("Installed — {} will load it at start", carriers.join(", "))
+        crate::lang::tr()
+            .installed_fmt
+            .replace("{c}", &carriers.join(", "))
     })
 }
 
 /// The uninstall: only the trainer's own file leaves the mods folder —
 /// other mods and the folder itself stay — then the note goes.
 fn uninstall() -> Result<String, String> {
-    let dir = installed_dir().ok_or_else(|| "nothing is installed".to_string())?;
+    let dir = installed_dir().ok_or_else(|| crate::lang::tr().nothing_installed.to_string())?;
     let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
     let mut gone = false;
     if trainer_path.is_file() {
@@ -1191,9 +1194,9 @@ fn uninstall() -> Result<String, String> {
     let _ = std::fs::remove_file(install_state_path());
     log_line(&format!("uninstall: {} {}", if gone { "trainer removed from" } else { "nothing to remove in" }, dir.display()));
     Ok(if gone {
-        format!("Removed {TRAINER_NAME} from the mods folder")
+        crate::lang::tr().removed_ok.to_string()
     } else {
-        "Nothing to remove there — forgotten".to_string()
+        crate::lang::tr().removed_none.to_string()
     })
 }
 

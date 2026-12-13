@@ -12226,7 +12226,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             && let Some(owner) = self.inventory()
             && let Some(bank) = self.currency_balance(owner, 0x545AA73A)
         {
-            BANK.store(bank, Ordering::Relaxed);
+            // The title's own bank getter (0x00B7C910, disassembled)
+            // adds a second bucket — 0x3CC9BCDC — to the bank's: what
+            // the HUD shows is the sum, the write's math is done in
+            // those terms, and the menu reads the same sum so the
+            // figure never drifts by the second account's content.
+            let second = self.currency_balance(owner, 0x3CC9BCDC).unwrap_or(0);
+            BANK.store(bank + second, Ordering::Relaxed);
         }
         // Same for the cash on hand (hash 0x96F2DE61), for `player.cash`.
         if CASH_SAMPLE.swap(false, Ordering::Relaxed)
