@@ -2151,6 +2151,16 @@ pub fn pages() -> Vec<Page> {
                 "Ignition touch",
                 "People you brush against catch fire.",
             ),
+            toggle(
+                "sbx.carrain",
+                "Car rain",
+                "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that.",
+            ),
+            toggle(
+                "sbx.pedrain",
+                "Ped rain",
+                "People fall out of the sky around you — thirty kept, the oldest removed past that.",
+            ),
         ],
     };
     pages[WX_MORE] = Page {

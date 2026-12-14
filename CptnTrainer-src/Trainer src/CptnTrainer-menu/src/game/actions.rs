@@ -553,6 +553,19 @@ static SLAM_STARTED: AtomicU64 = AtomicU64::new(0);
 static SLAM_ARMED: AtomicU64 = AtomicU64::new(0);
 static SLAM_SAFE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static SLAM_SAFE_ON: AtomicBool = AtomicBool::new(false);
+/// The rains (Kerosene's sandbox): on flags, the frame the next drop
+/// may fall, what fell (kept to thirty each, the oldest deleted past
+/// it), and the drops not yet fallen — woken and sent down every frame
+/// until two metres lower, five seconds at most, because one made in
+/// the air can hang where it was made.
+static RAIN_CAR_ON: AtomicBool = AtomicBool::new(false);
+static RAIN_PED_ON: AtomicBool = AtomicBool::new(false);
+static RAIN_CAR_NEXT: AtomicU64 = AtomicU64::new(0);
+static RAIN_PED_NEXT: AtomicU64 = AtomicU64::new(0);
+static RAIN_CAR_MADE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+static RAIN_PED_MADE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+/// (entity, z it was made at, frame the waking ends).
+static RAIN_FALLING: Mutex<Vec<([u64; 2], f32, u64)>> = Mutex::new(Vec::new());
 /// The ragdoll gun's downed peds: (handle, health before, get-up frame).
 static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 /// The gun's frozen targets (freeze gun): shooting again lets go.
@@ -1051,7 +1064,15 @@ struct ObjSpawnJob {
     /// differs, the machine is the same.
     kind: u8,
 }
+
+/// A vehicle raindrop in flight: same machine as the objects', the
+/// vehicle's own task type and cells.
+struct VehSpawnJob {
+    state: SpawnState,
+    frame0: u64,
+}
 static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
+static VEH_SPAWN_JOBS: Mutex<Vec<VehSpawnJob>> = Mutex::new(Vec::new());
 /// What the spooner placed and still stands: the entity handles and
 /// the frozen flags. The last entry is the one the rows adjust.
 static SPOONED_OBJECTS: Mutex<Vec<([u64; 2], bool)>> = Mutex::new(Vec::new());
@@ -2867,6 +2888,8 @@ const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
 /// some events, the follow re-hiding watches it.
 const IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
 const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+/// SET_ENTITY_DYNAMIC: the entity given back to the physics world.
+const SET_ENTITY_DYNAMIC: u64 = 0x0993_1CBB_0403_BB8C;
 const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
 /// ENTITY::MOVE_ENTITY: the per-frame noclip move (CptnTrainer's
 /// `trainer_features`), instead of SET_ENTITY_COORDS.
@@ -3190,6 +3213,11 @@ const PED_TASK: u64 = 0x50C4_00F3_3D4A_0D55;
 /// object creation, their pull request #106), and VI_CREATE_OBJECT_ASYNC
 /// itself. The ped machine's shape serves them unchanged.
 const OBJECT_TASK: u64 = 0x5A67_CA80_1EB4_3EC7;
+/// The vehicle creation task's type token and the async create native
+/// (vicehook/docs/SPAWNING.md, as Kerosene's vspawn uses them): the
+/// machine is the object one's shape, the cells the game's own.
+const VEHICLE_TASK: u64 = 0xB160_382E_3F59_FF92;
+const CREATE_VEHICLE: u64 = 0xE964_9529_58DE_F7B3;
 const CREATE_OBJECT: u64 = 0xB5D9_3148_0F97_5EE7;
 /// ENTITY::GET_ENTITY_ROTATION / SET_ENTITY_ROTATION — the spooner's
 /// turn rows. On this build the entity rotations are radians
@@ -8049,6 +8077,33 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                         }
                                     }
                                 }
+                                5 => {
+                                    // The rain's: ragdoll allowed (they
+                                    // land as bodies, Kerosene's own)
+                                    // and the falling wake — one made
+                                    // in the air can hang there.
+                                    // SAFETY: as above.
+                                    let _ = unsafe {
+                                        self.native(SET_PED_CAN_RAGDOLL_SBX, &[ped[0], ped[1], 1])
+                                    };
+                                    RAIN_PED_MADE
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(ped);
+                                    // The falling wake starts at the
+                                    // height it actually is — the coords
+                                    // read back, the machine does not
+                                    // carry the drop point through.
+                                    if let Ok(here) = unsafe {
+                                        self.native(GET_ENTITY_COORDS, &[ped[0], ped[1], 0])
+                                    } {
+                                        let z = f32::from_bits(here[1] as u32);
+                                        RAIN_FALLING
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push((ped, z, frame + 300));
+                                    }
+                                }
                                 _ => {
                                     // SAFETY: as above.
                                     unsafe { self.setup_plain(ped) };
@@ -8330,6 +8385,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// so nothing of it runs here. The job's channel lands in
     /// [`SPAWN_JOBS`] for the poll.
     fn post_ped_spawn(model: u64, i: usize, p: [f32; 3], frame: u64, kind: u8, restore: bool) {
+        Self::post_ped_spawn_at(model, i, p, frame, kind, restore, false);
+    }
+
+    /// [`Self::post_ped_spawn`] with the exact-position variant the
+    /// rain needs: `exact` drops the golden-angle ring and the ground
+    /// snap — the ped is made at `p` itself, the rain's own heading.
+    fn post_ped_spawn_at(model: u64, i: usize, p: [f32; 3], frame: u64, kind: u8, restore: bool, exact: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(PED_TASK), move |ctx| {
             let result = (|| {
@@ -8343,28 +8405,34 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // CptnMath's golden-angle ring around the player, the
                 // ground probed at the spot so the ped does not land
                 // under a slope or a not-yet-streamed floor.
-                let a = i as f32 * 2.399_963;
-                let r = 3.0 + (i as f32).sqrt();
-                let (x, y) = (p[0] + r * a.cos(), p[1] + r * a.sin());
-                let heading = a.to_degrees() + 90.0;
-                let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
-                let mut ground = [0u64; 2];
-                let mut normal = [0u64; 2];
-                let hit = ctx.native(
-                    GET_GROUND_Z_AND_NORMAL,
-                    &[
-                        xy,
-                        u64::from(3000.0f32.to_bits()),
-                        std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
-                        normal.as_mut_ptr() as u64,
-                    ],
-                );
-                let gz = f32::from_bits(ground[1] as u32);
-                let z = if hit.is_some() && gz.is_finite() && gz.abs() > 0.01 && gz.abs() < 1.0e5 {
-                    gz + 1.0
+                let (x, y, heading, z) = if exact {
+                    (p[0], p[1], 0.0f32, p[2])
                 } else {
-                    p[2] + 1.0
+                    let a = i as f32 * 2.399_963;
+                    let r = 3.0 + (i as f32).sqrt();
+                    let (x, y) = (p[0] + r * a.cos(), p[1] + r * a.sin());
+                    let heading = a.to_degrees() + 90.0;
+                    let xy0 = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+                    let mut ground = [0u64; 2];
+                    let mut normal = [0u64; 2];
+                    let hit = ctx.native(
+                        GET_GROUND_Z_AND_NORMAL,
+                        &[
+                            xy0,
+                            u64::from(3000.0f32.to_bits()),
+                            std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
+                            normal.as_mut_ptr() as u64,
+                        ],
+                    );
+                    let gz = f32::from_bits(ground[1] as u32);
+                    let z = if hit.is_some() && gz.is_finite() && gz.abs() > 0.01 && gz.abs() < 1.0e5 {
+                        gz + 1.0
+                    } else {
+                        p[2] + 1.0
+                    };
+                    (x, y, heading, z)
                 };
+                let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
                 // CptnMath's exact cell list.
                 let cells = [
                     model,
@@ -9786,6 +9854,44 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             // ---- Ground Slam ----
             unsafe { self.sbx_slam_tick(frame) };
+            // ---- Car Rain / Ped Rain: a drop when the rate allows and
+            // the machine has room — the create itself is the bottleneck,
+            // never the trigger (Kerosene's own shape) ----
+            unsafe { self.sbx_rain_tick(frame) };
+            // ---- the falling wake: drops sent down until they fall
+            // two metres, five seconds at most ----
+            {
+                let mut falling = RAIN_FALLING.lock().unwrap_or_else(|e| e.into_inner());
+                let mut keep = Vec::with_capacity(falling.len());
+                for &(e, z0, until) in falling.iter() {
+                    if frame > until {
+                        continue;
+                    }
+                    let ok = unsafe { self.native(GET_ENTITY_COORDS, &[e[0], e[1], 0]) };
+                    let z = ok.map(|h| f32::from_bits(h[1] as u32)).unwrap_or(z0 - 3.0);
+                    if z < z0 - 2.0 {
+                        continue;
+                    }
+                    // SAFETY: as above; woken and sent down — one made
+                    // in the air can otherwise hang where it was made.
+                    let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[e[0], e[1], 0]) };
+                    let _ = unsafe { self.native(SET_ENTITY_DYNAMIC, &[e[0], e[1], 1]) };
+                    let vel_xy = u64::from(0.0f32.to_bits()) | (u64::from(0.0f32.to_bits()) << 32);
+                    let _ = unsafe {
+                        self.native(SET_ENTITY_VELOCITY, &[e[0], e[1], vel_xy, u64::from((-12.0f32).to_bits())])
+                    };
+                    keep.push((e, z0, until));
+                }
+                *falling = keep;
+            }
+            // ---- the rains' keep cap: thirty each, the oldest removed ----
+            for made in [&RAIN_CAR_MADE, &RAIN_PED_MADE] {
+                let mut list = made.lock().unwrap_or_else(|e| e.into_inner());
+                while list.len() > 30 {
+                    let old = list.remove(0);
+                    unsafe { self.spooner_delete(old) };
+                }
+            }
             // ---- Fire Trail / Ignition Touch ----
             if SBX_FIRETRAIL.load(Ordering::Relaxed) && frame.is_multiple_of(8) {
                 if let Some((h, at)) = self.sbx_me() {
@@ -10053,6 +10159,210 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// whose program owns the object task type — the ped machine's
     /// exact shape, Kyuhl's cells over it: the key, the position
     /// packed as the vectors are, the one flag, the token.
+    /// The vehicle rain's create — the object machine's shape exactly,
+    /// the vehicle task's own cells (vicehook's block, as Kerosene's
+    /// vspawn writes them): model, three zeros with -1 in the fourth's
+    /// high half, the position across two cells, the heading, the
+    /// 0x10100 flags, -1.0 high in the eleventh, the token last.
+    fn post_vehicle_spawn(&self, key: u64, pos: [f32; 3], heading: f32, frame: u64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scriptthread::post(Want::OwnsType(VEHICLE_TASK), move |ctx| {
+            let result = (|| {
+                let block = ctx
+                    .script_block()
+                    .ok_or("no script block in the owning thread".to_string())?;
+                let prog =
+                    script_program(block).ok_or("the script program did not answer".to_string())?;
+                let token = task_token(prog, VEHICLE_TASK)
+                    .ok_or("no vehicle task type in this script program".to_string())?;
+                let xy = u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32);
+                let cells = [
+                    key,
+                    0,
+                    0,
+                    0xFFFF_FFFF_0000_0000,
+                    xy,
+                    u64::from(pos[2].to_bits()),
+                    u64::from(heading.to_bits()),
+                    0x10100,
+                    0,
+                    0,
+                    0xBF80_0000_0000_0000,
+                    0,
+                    0,
+                    u64::from(token),
+                ];
+                let ret = ctx
+                    .native(CREATE_VEHICLE, &cells)
+                    .ok_or("the vehicle create is not bound here".to_string())?;
+                let task = ret[0] as usize;
+                if task == 0 || mem::read_u64(task).is_none() {
+                    return Err("the vehicle create gave no task".to_string());
+                }
+                let mut holder = [0u64; 4];
+                // SAFETY: the title's own pin at its fixed place, the
+                // same use as the other creations; the holder outlives it.
+                let pin: unsafe extern "win64" fn(*mut u64, u64) =
+                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
+                // SAFETY: as above.
+                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                if holder[0] as u32 == 0 {
+                    return Err("could not hold the vehicle task".to_string());
+                }
+                let thread = ctx
+                    .native(GET_ID_OF_THIS_THREAD, &[])
+                    .map(|r| r[0] as u32)
+                    .unwrap_or(0);
+                Ok((holder, thread))
+            })();
+            let _ = tx.send(result);
+        });
+        VEH_SPAWN_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(VehSpawnJob {
+                state: SpawnState::Submitting(rx),
+                frame0: frame,
+            });
+    }
+
+    /// The vehicle machine's poll — the object one's shape; a finished
+    /// drop is made visible and a mission entity, joins the rain's
+    /// kept list and the falling wake.
+    ///
+    /// # Safety
+    /// On the title's thread, from the frame's update.
+    unsafe fn veh_spawn_poll(&self, frame: u64) {
+        use std::sync::mpsc::TryRecvError;
+        let mut jobs = VEH_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for job in std::mem::take(&mut *jobs) {
+            let VehSpawnJob { state, frame0 } = job;
+            if frame.wrapping_sub(frame0) > 300 {
+                log("rain: a vehicle spawn timed out (300 frames)");
+                continue;
+            }
+            match state {
+                SpawnState::Submitting(rx) => match rx.try_recv() {
+                    Ok(Ok((holder, thread))) => {
+                        keep.push(VehSpawnJob {
+                            state: SpawnState::Polling {
+                                holder,
+                                thread,
+                                waiting: None,
+                            },
+                            frame0,
+                        });
+                    }
+                    Ok(Err(e)) => log(&format!("rain: {e}")),
+                    Err(TryRecvError::Empty) => {
+                        keep.push(VehSpawnJob {
+                            state: SpawnState::Submitting(rx),
+                            frame0,
+                        });
+                    }
+                    Err(TryRecvError::Disconnected) => log("rain: a vehicle submit never answered"),
+                },
+                SpawnState::Polling {
+                    holder,
+                    thread,
+                    waiting,
+                } => {
+                    let mut waiting = waiting;
+                    let mut landed = None;
+                    let mut lost = false;
+                    if let Some(rx) = &waiting {
+                        match rx.try_recv() {
+                            Ok(PollAnswer::Done(err, veh)) => landed = Some((err, veh)),
+                            Ok(PollAnswer::NotYet) => waiting = None,
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => {
+                                waiting = None;
+                                lost = true;
+                            }
+                        }
+                    }
+                    if let Some((err, veh)) = landed {
+                        if err != 0 || veh[0] == 0 {
+                            log(&format!("rain: the title refused the vehicle (error {err:#x})"));
+                        } else {
+                            // SAFETY: forwarded from this method's contract;
+                            // the spooner's own post-create pair.
+                            let _ = unsafe { self.native(SET_ENTITY_VISIBLE, &[veh[0], veh[1], 1]) };
+                            let _ = unsafe {
+                                self.native(SET_ENTITY_AS_MISSION_ENTITY, &[veh[0], veh[1], 1, 1])
+                            };
+                            RAIN_CAR_MADE
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(veh);
+                            if let Ok(here) = unsafe { self.native(GET_ENTITY_COORDS, &[veh[0], veh[1], 0]) } {
+                                let z = f32::from_bits(here[1] as u32);
+                                RAIN_FALLING
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((veh, z, frame + 300));
+                            }
+                            log("rain: a vehicle is falling");
+                        }
+                        continue;
+                    }
+                    if lost {
+                        continue;
+                    }
+                    if waiting.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let want = if thread != 0 {
+                            Want::Thread(thread)
+                        } else {
+                            Want::Any
+                        };
+                        scriptthread::post(want, move |ctx| {
+                            let answer = (|| {
+                                let block = ctx.script_block()?;
+                                let at = resolve_task(block, holder[0] as u32)?;
+                                let q = mem::read_vec(at, 0x40)?;
+                                if q[0x12] != 5 {
+                                    return Some(PollAnswer::NotYet);
+                                }
+                                let mut h = holder;
+                                // SAFETY: the title's own unpin, released
+                                // only once the task is done.
+                                let unpin: unsafe extern "win64" fn(*mut u64, usize) = unsafe {
+                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                };
+                                // SAFETY: as above.
+                                unsafe { unpin(h.as_mut_ptr(), 0) };
+                                let err =
+                                    u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
+                                let o = [
+                                    u64::from_le_bytes(q[0x28..0x30].try_into().unwrap_or([0; 8])),
+                                    u64::from_le_bytes(q[0x30..0x38].try_into().unwrap_or([0; 8])),
+                                ];
+                                Some(PollAnswer::Done(err, o))
+                            })()
+                            .unwrap_or(PollAnswer::NotYet);
+                            let _ = tx.send(answer);
+                        });
+                        waiting = Some(rx);
+                    }
+                    keep.push(VehSpawnJob {
+                        state: SpawnState::Polling {
+                            holder,
+                            thread,
+                            waiting,
+                        },
+                        frame0,
+                    });
+                }
+            }
+        }
+        *jobs = keep;
+    }
+
     fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64, kind: u8) {
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(OBJECT_TASK), move |ctx| {
@@ -10293,6 +10603,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // are the comments inside.
         unsafe {
             self.obj_spawn_poll(frame);
+            self.veh_spawn_poll(frame);
             for req in crate::spooner::take_requests() {
                 match req {
                     crate::spooner::Request::Spawn { key } => {
@@ -11279,6 +11590,72 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             *restore = keep;
     
+        }
+    }
+
+    /// The rains' driver (Kerosene's sandbox): while a rain is on and
+    /// its moment has come, one drop — a random model of the roster,
+    /// a random spot in the forty metres around you, forty metres up.
+    /// The create machine is the bottleneck, so the rate is a most.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_rain_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives as the ticks above use them.
+        unsafe {
+            let car = RAIN_CAR_ON.load(Ordering::Relaxed);
+            let ped = RAIN_PED_ON.load(Ordering::Relaxed);
+            if !car && !ped {
+                return;
+            }
+            let Some((_, at)) = self.sbx_me() else {
+                return;
+            };
+            let busy = VEH_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len()
+                + SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if car && frame >= RAIN_CAR_NEXT.load(Ordering::Relaxed) && busy < 3 {
+                RAIN_CAR_NEXT.store(frame + 30, Ordering::Relaxed);
+                // A roster vehicle — never the boats nor the trailers,
+                // they fall wrong (Kerosene's own exclusion).
+                let keys: Vec<u64> = crate::vehicles::VEHICLES
+                    .iter()
+                    .filter(|v| v.kind != "Boats" && v.kind != "Trailers & Trains")
+                    .map(|v| crate::peds::model_key(v.model))
+                    .collect();
+                if !keys.is_empty() {
+                    let (r1, r2) = sbx_random01(frame, 0xCA12);
+                    let (r3, r4) = sbx_random01(frame, 0xCA13);
+                    let key = keys[(r1 * keys.len() as f32) as usize % keys.len()];
+                    let ang = r2 * std::f32::consts::TAU;
+                    let dist = 40.0 * r3.sqrt();
+                    let heading = r4 * std::f32::consts::TAU - std::f32::consts::PI;
+                    let pos = [at[0] + ang.cos() * dist, at[1] + ang.sin() * dist, at[2] + 40.0];
+                    self.post_vehicle_spawn(key, pos, heading, frame);
+                }
+            }
+            if ped && frame >= RAIN_PED_NEXT.load(Ordering::Relaxed) && busy < 3 {
+                RAIN_PED_NEXT.store(frame + 30, Ordering::Relaxed);
+                // Ambient people — the rain's own kind (animals fall
+                // as well in theirs; the people read funnier).
+                let keys: Vec<u64> = crate::peds::all()
+                    .iter()
+                    .filter(|m| {
+                        m.category == "Ambient Male"
+                            || m.category == "Ambient Female"
+                            || m.category == "Gangs"
+                            || m.category == "Service & Workers"
+                    })
+                    .map(|m| m.key)
+                    .collect();
+                if !keys.is_empty() {
+                    let (r1, r2) = sbx_random01(frame, 0x9ED1);
+                    let (r3, _) = sbx_random01(frame, 0x9ED2);
+                    let key = keys[(r1 * keys.len() as f32) as usize % keys.len()];
+                    let ang = r2 * std::f32::consts::TAU;
+                    let dist = 40.0 * r3.sqrt();
+                    let pos = [at[0] + ang.cos() * dist, at[1] + ang.sin() * dist, at[2] + 40.0];
+                    Self::post_ped_spawn_at(key, 0, pos, frame, 5, false, true);
+                }
+            }
         }
     }
 
@@ -19255,6 +19632,25 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 "Ignition touch on: people you brush against catch fire.".into()
             } else {
                 "Ignition touch off.".into()
+            }))
+        }
+
+        ("sbx.carrain", Value::Bool(on)) => {
+            RAIN_CAR_ON.store(on, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if on {
+                "Car rain on: vehicles fall out of the sky around you.".into()
+            } else {
+                "Car rain off — what fell stays.".into()
+            }))
+        }
+        ("sbx.pedrain", Value::Bool(on)) => {
+            RAIN_PED_ON.store(on, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if on {
+                "Ped rain on: people fall out of the sky around you.".into()
+            } else {
+                "Ped rain off — what fell stays.".into()
             }))
         }
         ("sbx.tornado", Value::Bool(on)) => {

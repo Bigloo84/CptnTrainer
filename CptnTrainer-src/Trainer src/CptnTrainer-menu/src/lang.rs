@@ -925,6 +925,10 @@ lang!(tr_tr,
     "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block." => "Araç burnu yukarı havaya fırlar — trafiği, duvarları, neredeyse bir blok boyunu aşar.",
     "Side jump" => "Yan sıçrama",
     "The vehicle hops sideways — a dodge, right of the way it faces." => "Araç yana sıçrar — bir kaçınma, baktığı yönün sağına.",
+    "Car rain" => "Araba yağmuru",
+    "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Etrafınızda gökten araçlar düşer — otuz tutulur, eskiler ondan sonra kaldırılır.",
+    "Ped rain" => "Yaya yağmuru",
+    "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Etrafınızda gökten insanlar düşer — otuz tutulur, eskiler ondan sonra kaldırılır.",
 );
 
 lang!(fr,
@@ -1608,6 +1612,10 @@ lang!(fr,
     "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block." => "Le vehicule bondit en l'air, capot leve — franchit le trafic, les murs, presque un pâté de maisons.",
     "Side jump" => "Saut lateral",
     "The vehicle hops sideways — a dodge, right of the way it faces." => "Le vehicule saute de cote — une esquive, a droite de sa direction.",
+    "Car rain" => "Pluie de voitures",
+    "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Des vehicules tombent du ciel autour de vous — trente gardes, les plus vieux enleves au-dela.",
+    "Ped rain" => "Pluie de pietons",
+    "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Des gens tombent du ciel autour de vous — trente gardes, les plus vieux enleves au-dela.",
 );
 
 lang!(es,
@@ -2292,6 +2300,10 @@ lang!(es,
     "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block." => "El vehiculo salta por los aires, morro arriba — supera trafico, muros, casi una manzana.",
     "Side jump" => "Salto lateral",
     "The vehicle hops sideways — a dodge, right of the way it faces." => "El vehiculo salta de lado — un esquivar, a la derecha de su direccion.",
+    "Car rain" => "Lluvia de coches",
+    "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Vehiculos caen del cielo a tu alrededor — treinta guardados, los mas viejos borrados a partir de ahi.",
+    "Ped rain" => "Lluvia de peatones",
+    "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Gente cae del cielo a tu alrededor — treinta guardados, los mas viejos borrados a partir de ahi.",
 );
 
 lang!(zh,
@@ -3072,6 +3084,10 @@ lang!(zh,
     "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block." => "载具向上高高跳起,能越过车流和墙。",
     "Side jump" => "向右跳",
     "The vehicle hops sideways — a dodge, right of the way it faces." => "载具向右跳开,一次闪开。",
+    "Car rain" => "载具雨",
+    "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "载具从天空落下,周围最多保留三十辆。",
+    "Ped rain" => "行人雨",
+    "People fall out of the sky around you — thirty kept, the oldest removed past that." => "人们从天空落下,周围最多保留三十个。",
 );
 
 lang!(zh_hant,
@@ -3852,6 +3868,10 @@ lang!(zh_hant,
     "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block." => "載具向上高高跳起,能越過車流和牆。",
     "Side jump" => "向右跳",
     "The vehicle hops sideways — a dodge, right of the way it faces." => "載具向右跳開,一次閃開。",
+    "Car rain" => "載具雨",
+    "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "載具從天空落下,周圍最多保留三十輛。",
+    "Ped rain" => "行人雨",
+    "People fall out of the sky around you — thirty kept, the oldest removed past that." => "人們從天空落下,周圍最多保留三十個。",
 );
 
 #[cfg(test)]
