@@ -42,12 +42,24 @@
 
 - 3.4.0 quick wins + météo complète (166 types) ; 3.5.0 densités/freeze/gravité/sea level + sandbox ;
   3.6.0 mod shop ; 3.6.1 presets usine (3 344) + pièces-du-véhicule ; 3.7.0 spooner (4 760 objets) ;
-  3.7.1 money gun + ground slam ; 3.7.2 slingshot/teleport guns.
-- Reste à faire : vehicle gun (magazine de véhicules pré-spawnés — gros morceau), car/ped rain
-  (adapter post_ped_spawn : positions paramétrables au lieu du ring doré), zombie mode (risque IA),
-  variantes de saut, spooner freecam/drag, wheels (EXP), langues de/pt-BR/ru.
-  Références : kerosene/src/sandbox.cpp (vehicle gun magazine lignes ~180-420, rain ~424+, zombie),
-  chiev-vi/samples/trainer/trainer.hpp (slingshot case 3, teleport case 4 — faits).
-- La machine objets (post_object_spawn) a un tag kind : 0 spooner → SPOONED_OBJECTS, 1 cash → MONEY_CASH.
-  post_ped_spawn est spécialisé ring doré + sonde sol — à paramétrer pour car/ped rain.
+  3.7.1 money gun + ground slam ; 3.7.2 slingshot/teleport guns ;
+  3.8.0 car/ped rain + zombie mode + vehicle gun + stunts (sandbox complet).
+- Fait en 3.8.0 : car/ped rain, zombie mode, vehicle gun (mode 8), stunts vehicule (dash/big/side jump).
+- Machines de création : objets post_object_spawn (kind 0 spooner/1 cash), peds post_ped_spawn_at
+  (exact=position exacte sinon ring doré ; kind 5 = rain), véhicules post_vehicle_spawn
+  (kind 0 rain/1 gun+aim+speed). Toutes : token dans le script program, pin 0x0381A110,
+  poll status byte q[0x12]==5, err q[0x20..0x28], entité q[0x28..0x38], timeout 300 frames.
+  Véhicule : 14 cellules, layout vicehook exact (pos cellules 4-5, heading cellule 6, 0x10100
+  cellule 7, 0xBF80000000000000 cellule 10, token cellule 13). CREATE_VEHICLE 0xE964952958DEF7B3,
+  task type 0xB160382E3F59FF92. ROTATIONS EN RADIANS sur ce build.
+- Reste à faire (non commencé) :
+  * Wheels & Tires — EXP même chez Kerosene (« quels slots chaque voiture liste, pas vu en jeu ») :
+    recherche in-game nécessaire avant tout port, tables wheel_*/tyre* du jeu. NE PAS promettre.
+  * Spooner avancé : freecam de placement, drag souris, attach, copy, recherche dans le browser,
+    spawn de véhicules/peds. La caméra existe (sbx_cam) ; le drag est un projet UX complet.
+    Amélioration vehicle gun possible : magazine de véhicules pré-spawnés (kerosene sandbox.cpp ~329-420).
+  * Langues de/pt-BR : glyphes ajoutables à font.rs EXTRA (ä ß ã õ manquent, rasterisation GDI
+    à la demande) ; le volume est la traduction des ~665 chaînes × 2. Russe = slots lazy type CJK.
+    Arabe = projet de rendu séparé (RTL+shaping).
+- Références : kerosene/src/sandbox.cpp, spawn.cpp (vspawn cellules), chiev-vi trainer.hpp.
 - Référence recherche : Kerosene dans `C:\Users\kinde\AppData\Local\Temp\kerosene` (peut être effacé — re-extraire si besoin).
