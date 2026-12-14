@@ -46,7 +46,8 @@ mod wallet;
 
 pub(crate) use actions::{
     REGION_NAMES, SPEEDO_GEAR_DRIVE, WEATHER_LABELS, esp_marks, esp_state, extra_saves,
-    flush_npc_shape, flush_npc_shape_final, kept_toggles, noclip_on, renamable, rename_slot,
+    flush_npc_shape, flush_npc_shape_final, kept_toggles, menu_visibility, noclip_on, renamable,
+    rename_slot, WEATHER_EXTRA, WEATHER_GROUPS,
     restore_extras, restore_pos_slots, set_esp, set_kept_toggles, set_speedo_colour,
     set_speedo_mode, set_speedo_refresh, set_speedo_style, set_speedo_text_colour, set_speedo_units,
     slot_suffix, speedo, speedo_colour, speedo_mode, speedo_refresh, speedo_style,

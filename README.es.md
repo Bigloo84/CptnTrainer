@@ -145,6 +145,7 @@ Herramientas integradas:
 - **Noclip** — muévete libremente por el mundo.
   - Controles de teclado.
   - Soporte de mando: stick izquierdo para el movimiento, stick derecho y gatillos para lo vertical.
+- **Super salto** — ajusta la altura del salto desde un escalón hasta un tejado: el salto del juego se intercepta y se impulsa hacia arriba, el aterrizaje se suaviza, y el daño por caída se suprime mientras dura.
 
 #### Figura corporal
 
@@ -160,6 +161,7 @@ Un editor de cuerpo completo para Jason y Lucia, en `Jugador → Personaje y din
 #### Gestión del dinero
 
 - **Efectivo** — el número mostrado es el objetivo; Enter lo sincroniza a través del sistema de recompensas nativo del juego.
+- **Bloquear cash y banco** — los valores dejan de moverse: lo que el juego intente añadir o quitar, el número congelado se repone.
 - **Saldo bancario** — hasta **$999.999.999**, depositado a través del **propio sistema de transacciones del juego**: nada se escribe a mano en la memoria, así que el dinero es real — puede gastarse, retirarse en el cajero y transferirse al ahorro familiar, y el HUD y el teléfono lo siguen por su cuenta. Enter completa la cuenta hasta el número mostrado; **el saldo aquí solo sube** — bajarlo a mano es exactamente lo que hace que el juego rechace las transacciones bancarias hasta recargar, así que es el propio juego quien lo baja cuando gastas o transfieres. El límite de nivel de la cuenta crece con la historia, y el depósito lo respeta. (Si una versión antigua escribió tu saldo a mano, recarga la partida una vez y la cuenta vuelve a estar limpia.)
 
 ### NPC
@@ -190,6 +192,7 @@ Un sistema completo de gestión de armas que cubre todo el catálogo del juego, 
 - Imágenes en alta definición para la mayoría del catálogo.
 - Los huecos de armas se vacían antes de conceder un arma nueva para evitar conflictos al reemplazar una existente.
 - Opciones de munición.
+- **Muertes de un golpe** — todo lo que golpeas muere al instante: el daño elevado por encima de toda reserva de vida, junto al multiplicador de daño más moderado.
 - Opciones de daño de armas.
 
 ### Vehículos
@@ -220,6 +223,10 @@ Todo para tu montura en un submenú:
 - **Neumáticos de drift y nivel de drift** — comportamiento de drift arcade con intensidad ajustable, para los vehículos que lo aceptan.
 - **Traer el vehículo más cercano** — el vehículo más cercano en 60 m se mueve frente a ti, sobre sus ruedas.
 - **Puertas abiertas/cerradas** — si alguna puerta está abierta se cierran todas, si no se abren todas — capó y maletero incluidos.
+- **Arrancar las puertas** — todas las puertas arrancadas de una vez.
+- **Potencia de frenado** — los frenos muerden más fuerte: Original / x2 / x3 / Instantáneo, la deceleración aplicada cuadro a cuadro.
+- **Ingrávido, Sin colisión, Opacidad, Sesgo de dirección** — los toggles de física: un coche flotante, fantasma, transparente, o que tira hacia un lado.
+- **Subir tras el spawn** — después de aparecer el vehículo, se te coloca directamente en el asiento del conductor.
 
 ### Teletransporte
 
@@ -235,6 +242,7 @@ Listas de coordenadas incluidas, organizadas por categoría:
 Opciones adicionales:
 
 - **10 espacios de posiciones guardadas** — guarda, recarga y renombra tus propios puntos.
+- **Deshacer el último teletransporte** — cada teletransporte recuerda dónde estabas; una pulsación te devuelve.
 - Teletransporte al waypoint del mapa.
 - Teletransporte al objetivo de la misión.
 - Salto hacia adelante.
@@ -246,6 +254,9 @@ Opciones adicionales:
 - **Limpiar zona** — quita el tráfico, los peatones o todo a tu alrededor.
 - Hora del día y velocidad del mundo.
 - Control del clima.
+- **Cámara lenta con el menú abierto** — estilo rueda de armas: el mundo corre a mitad o cuarto de velocidad, o se pausa, mientras navegas (Inactivo / Mitad / Cuarto / Pausado).
+- **Clima completo** — los 166 tipos de clima del juego: los 33 principales más la lista clásica, las variantes de las cuatro estaciones y los climas de misión, cada uno forzado como el juego lo mantiene (sin derivas al minuto). **Lluvia, viento y nieve se controlan independientemente** del tipo — seis niveles de lluvia, seis velocidades de viento, cinco niveles de nieve hasta ventisca — más **relámpagos** a demanda, **Mantener este clima** (una misión que impone su cielo es rechazada), la **congelación** total, y **volver a la normalidad** devolviendo el ciclo al juego.
+- **Velocidad del mundo hasta x2 o pausa completa** — el tiempo del mundo, de tortuga a doble, o detenido.
 - Desactivar tráfico y peatones.
 - Gravedad lunar.
 - Revelar mapa.

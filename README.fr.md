@@ -145,6 +145,7 @@ Outils intégrés :
 - **Noclip** — déplacez-vous librement dans le monde.
   - Contrôles clavier.
   - Support manette : stick gauche pour le mouvement, stick droit et gâchettes pour le vertical.
+- **Super saut** — réglez la hauteur de saut d'une simple marche jusqu'à un toit : le saut du jeu est intercepté et porté vers le haut, l'atterrissage amorti, et les dégâts de chute supprimés pendant ce temps.
 
 #### Silhouette
 
@@ -160,6 +161,7 @@ Un éditeur de corps complet pour Jason et Lucia, dans `Joueur → Personnage et
 #### Gestion de l'argent
 
 - **Liquide** — le nombre affiché est la cible ; Entrée le synchronise par le système de récompense natif du jeu.
+- **Verrouiller cash & banque** — les valeurs ne bougent plus : quoi que le jeu ajoute ou retire, le nombre figé est remis en place.
 - **Solde en banque** — jusqu'à **999 999 999 $**, déposé par le **propre système de transaction du jeu** : rien n'est écrit à la main en mémoire, donc l'argent est réel — il peut être dépensé, retiré au distributeur et versé à l'épargne famille, et le HUD comme le téléphone suivent d'eux-mêmes. Entrée complète le compte jusqu'au nombre affiché ; **le solde ne fait que monter ici** — l'écrire à la baisse à la main est exactement ce qui pousse le jeu à refuser les transactions bancaires jusqu'au rechargement, donc c'est le jeu lui-même qui le descend quand vous dépensez ou transférez. Le plafond de palier du compte grandit avec l'histoire, et le dépôt le respecte. (Si une ancienne version a écrit votre solde à la main, rechargez la sauvegarde une fois et le compte redevient sain.)
 
 ### NPC
@@ -190,6 +192,7 @@ Un système complet de gestion des armes couvrant tout le catalogue du jeu, orga
 - Images haute définition pour la plupart du catalogue.
 - Les emplacements d'armes sont vidés avant l'attribution d'une nouvelle arme pour éviter les conflits lors du remplacement.
 - Options de munitions.
+- **Victimes en un coup** — tout ce que vous touchez meurt sur le coup : les dégâts poussés au-delà de toute réserve de vie, en plus du multiplicateur de dégâts plus mesuré.
 - Options de dégâts des armes.
 
 ### Véhicules
@@ -220,6 +223,10 @@ Tout pour votre bolide dans un sous-menu :
 - **Pneus drift & niveau de drift** — comportement drift arcade avec une intensité réglable, pour les véhicules qui l'acceptent.
 - **Amener le véhicule le plus proche** — le véhicule le plus proche dans un rayon de 60 m est déplacé devant vous, sur ses roues.
 - **Portes ouvertes/fermées** — si une porte est ouverte tout se ferme, sinon tout s'ouvre — capot et coffre inclus.
+- **Arracher les portes** — toutes les portes arrachées en une pression.
+- **Puissance de freinage** — les freins mordent plus fort : Origine / x2 / x3 / Instantané, la décélération appliquée image par image.
+- **Apesanteur, Pas de collision, Opacité, Biais de direction** — les toggles physiques : une voiture flottante, fantôme, transparente, ou qui tire d'un côté.
+- **Monter dedans après le spawn** — après l'apparition du véhicule, vous êtes placé directement au volant.
 
 ### Téléportation
 
@@ -235,6 +242,7 @@ Listes de coordonnées fournies, organisées par catégorie :
 Options supplémentaires :
 
 - **10 emplacements de positions sauvegardées** — sauvegardez, rechargez et renommez vos propres spots.
+- **Annuler la dernière téléportation** — chaque téléportation mémorise votre position ; une pression vous y ramène.
 - Téléportation vers le waypoint de la carte.
 - Téléportation vers l'objectif de mission.
 - Saut en avant.
@@ -246,6 +254,9 @@ Options supplémentaires :
 - **Nettoyer la zone** — retirez le trafic, les piétons ou tout autour de vous.
 - Heure du jour et vitesse du monde.
 - Contrôle de la météo.
+- **Ralenti pendant que le menu est ouvert** — style roue des armes : le monde tourne à moitié ou quart de vitesse, ou s'arrête, pendant que vous naviguez (Inactif / Moitié / Quart / Arrêté).
+- **Météo complète** — les 166 types de météo du jeu : les 33 principaux plus la liste classique, les variantes des quatre saisons et les météos de mission, chacune forcée comme le jeu la garde (plus de dérive au bout d'une minute). **Pluie, vent et neige se contrôlent indépendamment** du type — six niveaux de pluie, six vitesses de vent, cinq niveaux de neige jusqu'au blizzard — plus les **éclairs** à la demande, **Garder cette météo** (une mission qui impose son ciel est repoussée), le **gel** complet, et le **retour à la normale** qui rend le cycle au jeu.
+- **Vitesse du monde jusqu'à x2 ou pause complète** — le temps du monde, de la tortue au double, ou arrêté net.
 - Désactiver le trafic et les piétons.
 - Gravité lunaire.
 - Révéler la carte.

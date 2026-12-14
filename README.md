@@ -145,6 +145,7 @@ Built-in tools:
 - **Noclip** — freely move around the world.
   - Keyboard controls.
   - Gamepad support: left stick for movement, right stick and triggers for vertical movement.
+- **Super jump** — tune the jump height from a step up to a rooftop: the game's own jump is caught and carried upward, the landing softened, and the fall damage suppressed while it lasts.
 
 #### Body Shape
 
@@ -160,6 +161,7 @@ A complete body editor for Jason and Lucia, in `Player → Character & money →
 #### Money Management
 
 - **Cash balance** — the number shown is the target; Enter syncs it through the game's own native reward system.
+- **Lock cash & Lock bank** — the values stop moving: whatever the game tries to add or remove, the number you froze is put back.
 - **Bank balance** — up to **$999,999,999**, deposited through the game's **own transaction system**: nothing is written into memory by hand, so the money is real — it can be spent, withdrawn at the ATM and moved to family savings, and the HUD and phone follow on their own. Enter tops the account up to the number shown; **the balance only goes up here** — lowering it by hand is exactly what makes the game refuse bank transactions until a reload, so the game itself lowers it when you spend or transfer. The account's tier limit grows with the story, and the deposit respects it. (If an older release hand-wrote your balance, reload the save once and the account is clean again.)
 
 ### NPC
@@ -191,6 +193,7 @@ A complete weapon management system covering the game's full catalog, organized 
 - Weapon slots are cleared before granting a new weapon to prevent conflicts when replacing an existing weapon.
 - Ammunition options.
 - Weapon damage options.
+- **One-hit kills** — everything you hit dies at once: the damage numbers pushed past every health pool, alongside the gentler damage multiplier.
 
 ### Vehicle
 
@@ -220,6 +223,10 @@ Everything for your ride in one submenu:
 - **Drift tyres & Drift Level** — arcade drift handling with a tunable intensity, for the vehicles that accept it.
 - **Bring nearest vehicle** — the closest vehicle within 60 m is moved in front of you, on its wheels.
 - **Doors open/shut** — any door open shuts them all, otherwise they all open — hood and trunk too.
+- **Tear doors off** — every door ripped away, one press.
+- **Brake power** — the brakes bite harder: Stock / x2 / x3 / Instant, the deceleration scaled per frame.
+- **Weightless, No collision, Opacity, Steering bias** — the physics toggles: a floating car, a ghost car, a transparent one, or one that pulls to one side.
+- **Spawn inside** — after a vehicle spawns you are put straight into the driver's seat.
 
 ### Teleport
 
@@ -235,6 +242,7 @@ Bundled coordinate lists, organized by category:
 Additional options:
 
 - **10 saved position slots** — save, reload and rename your own spots.
+- **Undo last teleport** — every teleport remembers where you were; one press takes you back.
 - Teleport to the map waypoint.
 - Teleport to the mission objective.
 - Hop forward.
@@ -244,8 +252,9 @@ Additional options:
 
 - **ESP** — see pawns and vehicles through walls, with several modes and ranges.
 - **Clear area** — remove traffic, pedestrians or everything around you.
-- Time of day and world speed.
-- Weather control.
+- **Time of day and world speed** — the clock, plus the world's pace from a crawl to x2, or a full pause.
+- **Slow motion while the menu is open** — weapon-wheel style: the world runs at half or quarter speed, or pauses, while you browse (Off / Half / Quarter / Paused).
+- **Weather, complete** — all 166 weather types the game ships: the 33 main ones plus the classic list, the four seasons' variants and the mission weathers, each forced the way the game keeps it (no drifting away a minute later). **Rain, Wind and Snow are controlled independently** of the type — six rain levels from none to heavy, six wind speeds, five snow levels up to blizzard — plus **lightning strikes** on demand, **Keep this weather** (a mission forcing its own sky is pushed back), the hard **freeze**, and **back to normal** handing the cycle back to the game.
 - Disable traffic and pedestrians.
 - Moon gravity.
 - Reveal map.

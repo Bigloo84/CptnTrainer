@@ -510,6 +510,142 @@ static WPN_HASH_OUT: AtomicU64 = AtomicU64::new(0);
 /// (1.0 is the title's own) and whether the toggle is on — `work`
 /// re-asserts it while on and the drain gives 1.0 back.
 static SLOWMO_ON: AtomicBool = AtomicBool::new(false);
+/// Game paused (the time scale pinned at 0) — CptnTrainer's world.pause.
+static PAUSE_ON: AtomicBool = AtomicBool::new(false);
+/// The menu-open slow motion's mode: 0 off, 1 = 50%, 2 = 25%, 3 = pause
+/// (chiev-vi's weapon-wheel feel). The engagement — the menu is open
+/// right now and holding the rate — is separate from the setting.
+static MENU_SLOWMO_MODE: AtomicUsize = AtomicUsize::new(0);
+static MENU_SLOWMO_ENGAGED: AtomicBool = AtomicBool::new(false);
+/// One-hit kills: the weapon damage machinery with a huge multiplier.
+static WPN_ONE_HIT: AtomicBool = AtomicBool::new(false);
+/// The undo teleport: where the player stood before the last teleport
+/// (written inside the teleport itself, so an undo of the undo is a
+/// jump back and forth).
+static LAST_TP: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// The cash and bank locks: the amount pinned, -1 while off. Spending
+/// drops the balance below it and the keeper pays the difference back
+/// in — through the title's own reward and transaction paths, never a
+/// hand write.
+static LOCK_CASH: AtomicI64 = AtomicI64::new(-1);
+static LOCK_BANK: AtomicI64 = AtomicI64::new(-1);
+/// Spawn inside: seat the player in the vehicle the spawn just made.
+/// The weather state: the last type the menu forced (its joaat hash,
+/// 0 none yet), whether Keep This Weather re-forces it against mission
+/// scripts, the rain/wind/snow choices (0 = the weather decides), the
+/// hard freeze of the title's weather update, and the script timecycle
+/// modifier the rain or snow is holding (hash, the index the game
+/// answered, the frame to re-check at, how often it was put back).
+static WEATHER_WANTED: AtomicU64 = AtomicU64::new(0);
+static WEATHER_KEEP: AtomicBool = AtomicBool::new(false);
+static WEATHER_RAIN: AtomicUsize = AtomicUsize::new(0);
+static WEATHER_WIND: AtomicUsize = AtomicUsize::new(0);
+static WEATHER_SNOW: AtomicUsize = AtomicUsize::new(0);
+static WEATHER_HARD_FROZEN: AtomicBool = AtomicBool::new(false);
+static TC_STATE: Mutex<(u32, i32, u64, u32)> = Mutex::new((0, -1, 0, 0));
+/// The snow override's validation: 0 unchecked, 1 writable, -1 not
+/// this build.
+static SNOW_STATE: AtomicU64 = AtomicU64::new(0);
+/// The one-frame weather jobs armed from the menu thread and run on
+/// the game thread, where the natives answer synchronously: the back-
+/// to-normal sequence, the timecycle modifier to apply (hash and
+/// strength) or clear, and the snow change.
+static WX_NORMAL_ARMED: AtomicBool = AtomicBool::new(false);
+static TC_ARMED: Mutex<Option<(u32, f32)>> = Mutex::new(None);
+static TC_CLEAR_ARMED: AtomicBool = AtomicBool::new(false);
+static SNOW_APPLY_ARMED: AtomicBool = AtomicBool::new(false);
+static SPAWN_INSIDE: AtomicBool = AtomicBool::new(true);
+/// The steering bias and opacity last asked (display only — they apply
+/// on change and the title keeps them until the vehicle changes).
+static STEER_BIAS: AtomicU64 = AtomicU64::new(0);
+static OPACITY_PCT: AtomicU64 = AtomicU64::new(100);
+
+/// The brake power's per-frame memory: the timer and ground speed of
+/// the last frame, and which vehicle they were read on.
+struct BrakeTrack {
+    ms: i64,
+    speed: f32,
+    veh: u64,
+}
+static BRAKE_TRACK: Mutex<BrakeTrack> = Mutex::new(BrakeTrack {
+    ms: 0,
+    speed: 0.0,
+    veh: 0,
+});
+
+/// The super jump's flight, ported from Kerosene's Super Jump (0.11.0,
+/// Gamen0ut's pull request #67, tuned in game on this build): the
+/// game pulls a jumping ped down at about three times gravity and
+/// ignores the velocity setter a moment in, so the flight is held by
+/// a per-frame push — what's missing from the arc the height asked
+/// for, with integral terms carrying the steady part. All of it is in
+/// world directions, through APPLY_FORCE_TO_ENTITY.
+struct SuperJump {
+    ped: [u64; 2],
+    active: bool,
+    lifted: bool,
+    in_air: f32,
+    landed: f32,
+    hx: f32,
+    hy: f32,
+    carry: bool,
+    blocked: u32,
+    last: [f32; 3],
+    top_z: f32,
+    up: f32,
+    flight: f32,
+    ix: f32,
+    iy: f32,
+    iz: f32,
+    prev_v: [f32; 3],
+    have_prev: bool,
+    dx: f32,
+    dy: f32,
+    touched: bool,
+    ready_again: bool,
+    ms: i64,
+    protected: bool,
+}
+impl SuperJump {
+    const fn new() -> Self {
+        Self {
+            ped: [0; 2],
+            active: false,
+            lifted: false,
+            in_air: 0.0,
+            landed: 0.0,
+            hx: 0.0,
+            hy: 0.0,
+            carry: false,
+            blocked: 0,
+            last: [0.0; 3],
+            top_z: 0.0,
+            up: 0.0,
+            flight: 0.0,
+            ix: 0.0,
+            iy: 0.0,
+            iz: 0.0,
+            prev_v: [0.0; 3],
+            have_prev: false,
+            dx: 0.0,
+            dy: 0.0,
+            touched: false,
+            ready_again: false,
+            ms: 0,
+            protected: false,
+        }
+    }
+}
+static SUPERJUMP: Mutex<SuperJump> = Mutex::new(SuperJump::new());
+/// The ragdoll causes the super jump blocks while it's in the air:
+/// everything but bit 12, as Kerosene's mask.
+const RAGDOLL_BLOCK: u64 = 0x3FFFF & !(1 << 12);
+/// The brake power choice (Kerosene's shape): 0 off, then x2, x3, x5,
+/// instant — the multipliers of the car's own braking.
+static BRAKE_POWER: AtomicUsize = AtomicUsize::new(0);
+/// The super jump's height in metres while `player.super_jump` is on.
+static SUPERJUMP_ON: AtomicBool = AtomicBool::new(false);
+static SUPERJUMP_HEIGHT: AtomicU64 = AtomicU64::new(10.0f32.to_bits() as u64);
 /// CptnMath's skip cutscenes: the toggle, the frame the playing cutscene
 /// was first seen (0 = none), and whether this one was given up on.
 static SKIP_CUTSCENES: AtomicBool = AtomicBool::new(false);
@@ -1211,7 +1347,7 @@ pub(crate) fn slot_suffix(id: &str) -> Option<String> {
 /// The small saves the settings file keeps beyond the toggles: the car
 /// care, the fly speed, the guard count, the saved body.
 pub(crate) fn extra_saves(s: &mut crate::settings::Settings) {
-    use crate::settings::{boolean, float, text};
+    use crate::settings::{boolean, float, integer, text};
     if let Some(k) = *BODY_SAVED.lock().unwrap_or_else(|e| e.into_inner()) {
         s.set("body.saved", text(format!("{k:x}")));
     } else {
@@ -1245,7 +1381,20 @@ pub(crate) fn extra_saves(s: &mut crate::settings::Settings) {
     }
     // The body shape rides the file on its own write-throughs — every
     // slider move persists there directly, nothing to repeat here.
+    // The wave-one knobs: restored at the boot, everything but the
+    // pause — a game that loads frozen would look broken.
+    s.set("kept.spawn_inside", boolean(SPAWN_INSIDE.load(Ordering::Relaxed)));
+    s.set("kept.brake_power", integer(BRAKE_POWER.load(Ordering::Relaxed) as i64));
+    s.set("kept.jump_height", float(f32::from_bits(SUPERJUMP_HEIGHT.load(Ordering::Relaxed) as u32) as f64));
+    s.set("kept.menu_slowmo", integer(MENU_SLOWMO_MODE.load(Ordering::Relaxed) as i64));
+    s.set("kept.one_hit", boolean(WPN_ONE_HIT.load(Ordering::Relaxed)));
+    s.set("kept.super_jump", boolean(SUPERJUMP_ON.load(Ordering::Relaxed)));
+    s.set("kept.lock_cash", integer(LOCK_CASH.load(Ordering::Relaxed)));
+    s.set("kept.lock_bank", integer(LOCK_BANK.load(Ordering::Relaxed)));
+    s.set("kept.weather_keep", boolean(WEATHER_KEEP.load(Ordering::Relaxed)));
+    s.set("kept.weather_wind", integer(WEATHER_WIND.load(Ordering::Relaxed) as i64));
 }
+
 
 /// The small saves as the settings file left them, at startup.
 pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
@@ -1277,6 +1426,33 @@ pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
             }
         }
         CLOCK_SYNC.store(saved.boolean("kept.clock_sync"), Ordering::Relaxed);
+        // The wave-one knobs. Spawn inside defaults on when the file
+        // never said; the pause is not restored — a game loading frozen
+        // would look broken.
+        SPAWN_INSIDE.store(
+            saved.get("kept.spawn_inside").is_none_or(|_| saved.boolean("kept.spawn_inside")),
+            Ordering::Relaxed,
+        );
+        BRAKE_POWER.store(
+            saved.integer("kept.brake_power").unwrap_or(0).clamp(0, 3) as usize,
+            Ordering::Relaxed,
+        );
+        MENU_SLOWMO_MODE.store(
+            saved.integer("kept.menu_slowmo").unwrap_or(0).clamp(0, 3) as usize,
+            Ordering::Relaxed,
+        );
+        WPN_ONE_HIT.store(saved.boolean("kept.one_hit"), Ordering::Relaxed);
+        SUPERJUMP_ON.store(saved.boolean("kept.super_jump"), Ordering::Relaxed);
+        LOCK_CASH.store(saved.integer("kept.lock_cash").unwrap_or(-1), Ordering::Relaxed);
+        LOCK_BANK.store(saved.integer("kept.lock_bank").unwrap_or(-1), Ordering::Relaxed);
+        WEATHER_KEEP.store(saved.boolean("kept.weather_keep"), Ordering::Relaxed);
+        WEATHER_WIND.store(
+            saved.integer("kept.weather_wind").unwrap_or(0).clamp(0, 5) as usize,
+            Ordering::Relaxed,
+        );
+        if let Some(h) = saved.number("kept.jump_height") {
+            SUPERJUMP_HEIGHT.store((h as f32).clamp(2.0, 50.0).to_bits() as u64, Ordering::Relaxed);
+        }
         if let Some(r) = saved
             .number("kept.clear_radius")
             .map(|v| v as f32)
@@ -1409,7 +1585,6 @@ fn presence_who(key: u64) -> Option<String> {
     Some(label)
 }
 
-static SLOWMO_RATE: AtomicU64 = AtomicU64::new(F1);
 /// The CE table's `w_slowmo_scale`: the rate Slow motion runs at
 /// (0.3 there; the table clamps its float 0.05..1.0).
 static SLOWMO_SCALE: AtomicU64 = AtomicU64::new(0.3f32.to_bits() as u64);
@@ -2629,6 +2804,68 @@ const GET_MELEE_TARGET_FOR_PED: u64 = 0xED68_02C6_E75C_1611;
 const HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY: u64 = 0xEEBC_5379_8491_8413;
 const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
 const APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS: u64 = 0xACCB_24C8_CE25_8313;
+/// The sandbox and physics controls (Kerosene's and chiev-vi's shapes,
+/// hashes from ScriptHook VI's native table of this build).
+/// SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT's reference: knocked down by
+/// another ped, on or off (the super jump's protection).
+/// SET_RAGDOLL_BLOCKING_FLAGS / CLEAR_RAGDOLL_BLOCKING_FLAGS: the ragdoll
+/// causes blocked, and cleared again (0x3FFFF less bit 12, Kerosene's mask).
+/// CLEAR_PED_TASKS_IMMEDIATELY: the ped's tasks dropped at once — the
+/// high-fall flailing after a super jump's touchdown.
+const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
+/// GET_ENTITY_UPRIGHT_VALUE's reference: 1 upright, 0 flat.
+const GET_ENTITY_UPRIGHT_VALUE: u64 = 0xAE9F_3C41_A9C6_7419;
+/// SET_ENTITY_CAN_BE_DAMAGED: verified against the 1.0.2.1 native table.
+const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
+const APPLY_FORCE_TO_ENTITY: u64 = 0xCCC0_F63B_0EA1_70A2;
+const GET_ENTITY_SPEED_VECTOR: u64 = 0x95BE_623A_0D24_F67E;
+const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
+const IS_ENTITY_IN_WATER: u64 = 0x53BB_98DC_221A_3EDA;
+const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
+const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
+const IS_PED_SWIMMING: u64 = 0xED6A_4B3D_621C_D89C;
+const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
+const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
+const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
+const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+const SET_VEHICLE_BURNOUT: u64 = 0x59D3_075D_3CDA_5945;
+const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
+const SET_VEHICLE_STEER_BIAS: u64 = 0x1611_B03C_7B25_51EE;
+const SET_VEHICLE_GRAVITY: u64 = 0x588A_DBCC_60B3_3179;
+const GET_GAME_TIMER: u64 = 0x582C_0998_B098_1713;
+/// The weather natives (Kerosene's weather rewrite, 0.9.2, verified
+/// against this build's native table). SET_WEATHER_TYPE takes seven
+/// cells — hash, now, persist, overTime, seconds, flags, p6; now and
+/// persist together force the type and stop the cycle, flags bit 1
+/// switches the clouds at once. Anything less is the cycle jump that
+/// made picked weathers drift away.
+const SET_WEATHER_TYPE: u64 = 0x01F6_A4A5_A6E8_B0E5;
+const CLEAR_WEATHER_TYPE_PERSIST: u64 = 0xECE1_B516_27A2_01A3;
+const SET_RANDOM_WEATHER_TYPE: u64 = 0x1354_C38D_91A5_8041;
+const SET_WEATHER_TYPE_FROZEN: u64 = 0x247E_EB50_28B5_3208;
+const GET_PREV_WEATHER_TYPE_HASH_NAME: u64 = 0x4358_CD16_B414_BD51;
+const GET_NEXT_WEATHER_TYPE_HASH_NAME: u64 = 0x09D5_557C_AEFD_E2C9;
+/// The rain and snow visuals come only from the timecycle: a weather's
+/// precipitation module as the script modifier — SET_RAIN stores a
+/// value nothing visible reads. One script modifier at a time.
+const SET_TRANSITION_TIMECYCLE_MODIFIER: u64 = 0x0B7E_27F3_006D_85F6;
+const SET_TIMECYCLE_MODIFIER_STRENGTH: u64 = 0x3AB3_C0C8_0248_B363;
+const GET_TIMECYCLE_MODIFIER_INDEX: u64 = 0x6C1D_4C2C_58FA_C6BD;
+const CLEAR_TIMECYCLE_MODIFIER: u64 = 0x29CB_6E04_F1C0_B50D;
+const SET_WIND_SPEED: u64 = 0x23FB_5660_2FF3_D27D;
+const FORCE_LIGHTNING_FLASH: u64 = 0xAEF0_5F7F_C962_4A4D;
+const SET_RAIN: u64 = 0xD97C_F029_E6C2_03FA;
+/// The snow level: worked out every frame as `override >= 0 ? override
+/// : blend(prev.Snow, next.Snow)`, the override a float the game starts
+/// at -0.01 and never changes. No native sets it — the one validated
+/// memory write of the weather, the reader's prologue checked first
+/// (Kerosene's shape, same build).
+const SNOW_READER_RVA: usize = 0x01F6_D020;
+const SNOW_OVERRIDE_RVA: usize = 0x0AB4_6408;
+const SNOW_READER_BYTES: [u8; 12] = [
+    0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x10, 0x05, 0xDC, 0x93, 0xBD, 0x08,
+];
 /// CptnMath's vehicle unit controls and autopilot.
 const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
 const SET_VEHICLE_DOORS_SHUT: u64 = 0xA4EE_0DA5_5B00_329B;
@@ -3077,6 +3314,38 @@ static FLAGS: &[Flag] = &[
         off: (RESET_ALL_VEHICLE_DIRT, &[]),
         keep: true,
     },
+    // The physics unit toggles (chiev-vi's shapes on ScriptHook VI's
+    // natives): the burnout state is re-run while on — the title drops
+    // it when the car stops — and collision, visibility and gravity are
+    // set once and held.
+    Flag {
+        id: "vehicle.burnout",
+        target: NativeTarget::Vehicle,
+        on: (SET_VEHICLE_BURNOUT, &[1]),
+        off: (SET_VEHICLE_BURNOUT, &[0]),
+        keep: true,
+    },
+    Flag {
+        id: "vehicle.no_collision",
+        target: NativeTarget::Vehicle,
+        on: (SET_ENTITY_COLLISION, &[0, 0, 0]),
+        off: (SET_ENTITY_COLLISION, &[1, 0, 0]),
+        keep: true,
+    },
+    Flag {
+        id: "vehicle.invisible",
+        target: NativeTarget::Vehicle,
+        on: (SET_ENTITY_VISIBLE, &[0]),
+        off: (SET_ENTITY_VISIBLE, &[1]),
+        keep: true,
+    },
+    Flag {
+        id: "vehicle.gravity_off",
+        target: NativeTarget::Vehicle,
+        on: (SET_VEHICLE_GRAVITY, &[0]),
+        off: (SET_VEHICLE_GRAVITY, &[1]),
+        keep: true,
+    },
     // CptnMath's weapons anywhere, the selection half: weapons stay out
     // where the title would holster them.
     Flag {
@@ -3261,6 +3530,7 @@ const ONESHOTS: &[&str] = &[
     "weapons.max_ammo",
     "vehicle.launch",
     "vehicle.engine_repair",
+    "vehicle.stop_dead",
 ];
 
 /// The natives an item needs, all found in this executable: a flag's on
@@ -3302,6 +3572,7 @@ fn oneshot(id: &str) -> Option<(NativeTarget, u64, &'static [u64])> {
         "weapons.max_ammo" => (NativeTarget::Ped, REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]),
         "vehicle.launch" => (NativeTarget::Vehicle, SET_VEHICLE_FORWARD_SPEED, &[F30, 0]),
         "vehicle.engine_repair" => (NativeTarget::Vehicle, SET_VEHICLE_ENGINE_HEALTH, &[F1000]),
+        "vehicle.stop_dead" => (NativeTarget::Vehicle, SET_VEHICLE_FORWARD_SPEED, &[F0, 0]),
         _ => return None,
     })
 }
@@ -3489,6 +3760,38 @@ static CRIMINAL_RECORDS: Mutex<[Option<CriminalRecord>; 2]> = Mutex::new([None, 
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp,
 /// 28h; mov rcx, imm64` (the model's key), then `call rel32` (`code` from
 /// `at` on, 19 bytes or more).
+include!("weather_types.inc");
+
+/// The weather groups' names, indexed by the table's group number.
+pub(crate) const WEATHER_GROUPS: [&str; 7] = [
+    "", "Classic", "Winter", "Spring", "Summer", "Autumn", "Mission Weather",
+];
+
+/// The rain choice's levels: the timecycle module each applies, None
+/// hands the precipitation back to the weather (Kerosene's list).
+pub(crate) const RAIN_MODS: [Option<&str>; 6] = [
+    None,
+    Some("w_mod_precip_0"),
+    Some("w_mod_precip_100_drizzle"),
+    Some("w_mod_precip_40_rain"),
+    Some("w_mod_precip_100_rain"),
+    Some("w_mod_precip_100_heavyrain"),
+];
+
+/// The wind choice's speeds in m/s; -1 hands it back to the weather.
+pub(crate) const WIND_SPEEDS: [f32; 6] = [-1.0, 0.0, 3.0, 6.0, 9.0, 12.0];
+
+/// The snow choice's levels: the precipitating weather it sits on, the
+/// hail module's strength, the snow level written to the game's own
+/// override, and the wind that comes with it (-1 leaves the wind).
+pub(crate) const SNOW_LEVELS: [(&str, f32, f32, f32); 5] = [
+    ("am_drizzle", 0.6, 0.4, -1.0),
+    ("am_drizzle", 1.0, 0.6, -1.0),
+    ("am_rain", 1.0, 0.8, -1.0),
+    ("am_heavyrain", 1.0, 1.0, -1.0),
+    ("am_heavyrain", 1.0, 1.0, 12.0),
+];
+
 fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
     let code = code.get(..19)?;
     if code[..6] != [0x48, 0x83, 0xEC, 0x28, 0x48, 0xB9] || code[14] != 0xE8 {
@@ -4479,6 +4782,18 @@ impl Game {
                         // No ground answered (the area is not streamed):
                         // 20 m up, the snap retries set the ped down.
                         to[2] = 20.0;
+                    }
+                }
+                // The undo's record: where the target stands, before it
+                // moves. GET_ENTITY_COORDS packs the same way — x and y
+                // in the first slot's halves, z in the second.
+                if let Ok(here) = unsafe { self.native(GET_ENTITY_COORDS, &[target[0], target[1], 0]) }
+                {
+                    let hx = f32::from_bits(here[0] as u32);
+                    let hy = f32::from_bits((here[0] >> 32) as u32);
+                    let hz = f32::from_bits(here[1] as u32);
+                    if hx.is_finite() && hy.is_finite() && hz.is_finite() {
+                        *LAST_TP.lock().unwrap_or_else(|e| e.into_inner()) = Some([hx, hy, hz]);
                     }
                 }
                 let [x, y, z] = to.map(f32::to_bits);
@@ -8807,9 +9122,593 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     ///
     /// # Safety
     /// On the title's thread, from `work`.
+    /// The entity's velocity in world space (GET_ENTITY_SPEED_VECTOR's
+    /// reading — the reference passes the entity and false), unpacked
+    /// the way the title's Vector3 answers pack: x and y in the first
+    /// slot's halves, z in the second.
+    unsafe fn ent_velocity(&self, ent: [u64; 2]) -> Option<[f32; 3]> {
+        let out = unsafe { self.native(GET_ENTITY_SPEED_VECTOR, &[ent[0], ent[1], 0]) }.ok()?;
+        let v = [
+            f32::from_bits(out[0] as u32),
+            f32::from_bits((out[0] >> 32) as u32),
+            f32::from_bits(out[1] as u32),
+        ];
+        v[0].is_finite().then_some(v)
+    }
+
+    /// Where the entity stands, unpacked the same way.
+    unsafe fn ent_coords(&self, ent: [u64; 2]) -> Option<[f32; 3]> {
+        let out = unsafe { self.native(GET_ENTITY_COORDS, &[ent[0], ent[1], 0]) }.ok()?;
+        let v = [
+            f32::from_bits(out[0] as u32),
+            f32::from_bits((out[0] >> 32) as u32),
+            f32::from_bits(out[1] as u32),
+        ];
+        v[0].is_finite().then_some(v)
+    }
+
+    /// SET_ENTITY_VELOCITY with the vector packed for the slots.
+    unsafe fn set_velocity(&self, ent: [u64; 2], v: [f32; 3]) {
+        let xy = u64::from(v[0].to_bits()) | (u64::from(v[1].to_bits()) << 32);
+        // SAFETY: forwarded from the caller; entity reference, xy, z.
+        let _ = unsafe { self.native(SET_ENTITY_VELOCITY, &[ent[0], ent[1], xy, u64::from(v[2].to_bits())]) };
+    }
+
+    /// The snow level written to the game's own override — the one
+    /// validated memory write of the weather (no native sets it). The
+    /// reader's prologue is checked byte for byte first, the wallet's
+    /// discipline; false when it doesn't match.
+    unsafe fn snow_write(&self, level: f32) -> bool {
+        match SNOW_STATE.load(Ordering::Relaxed) {
+            1 => {}
+            2 => return false,
+            _ => {
+                let ok = mem::read_vec(self.base + SNOW_READER_RVA, SNOW_READER_BYTES.len())
+                    .is_some_and(|bytes| bytes == SNOW_READER_BYTES);
+                SNOW_STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+                if !ok {
+                    log("weather: snow level off — the snow reader is not where 1.0.2.1 has it");
+                    return false;
+                }
+            }
+        }
+        mem::write(self.base + SNOW_OVERRIDE_RVA, &level.to_le_bytes())
+    }
+
+    /// The weather jobs and keepers, once a frame on the game thread
+    /// where the natives answer synchronously: the armed one-shots
+    /// first, then the timecycle modifier's re-check (every two
+    /// seconds, Kerosene's pace) and Keep This Weather (twice a
+    /// second).
+    unsafe fn weather_tick(&self, frame: u64) {
+        // The back-to-normal sequence (Kerosene's backToNormal): hand
+        // the persistence back to the cycle; if the forced type wasn't
+        // in the cycle the persistence can stay set, so a random cycle
+        // weather is picked and jumped to the cycle's way.
+        if WX_NORMAL_ARMED.swap(false, Ordering::Relaxed) {
+            WEATHER_WANTED.store(0, Ordering::Relaxed);
+            WEATHER_KEEP.store(false, Ordering::Relaxed);
+            WEATHER_RAIN.store(0, Ordering::Relaxed);
+            WEATHER_WIND.store(0, Ordering::Relaxed);
+            WEATHER_SNOW.store(0, Ordering::Relaxed);
+            if WEATHER_HARD_FROZEN.swap(false, Ordering::Relaxed) {
+                // SAFETY: the game thread; the frozen byte off.
+                let _ = unsafe { self.native(SET_WEATHER_TYPE_FROZEN, &[0]) };
+            }
+            // SAFETY: as above; the persist cleared, rain and wind
+            // handed back (negative is the weather's own).
+            let _ = unsafe { self.native(CLEAR_WEATHER_TYPE_PERSIST, &[]) };
+            let _ = unsafe { self.native(SET_RAIN, &[(-1.0f32).to_bits() as u64]) };
+            let _ = unsafe { self.native(SET_WIND_SPEED, &[(-1.0f32).to_bits() as u64]) };
+            let _ = unsafe { self.native(SET_RANDOM_WEATHER_TYPE, &[0, 0]) };
+            if let Ok(next) = unsafe { self.native(GET_NEXT_WEATHER_TYPE_HASH_NAME, &[]) }
+                && next[0] != 0
+            {
+                // The cycle's way: now but not persistent.
+                let _ = unsafe { self.native(SET_WEATHER_TYPE, &[next[0], 1, 0, 0, 0, 0, 0]) };
+            }
+            unsafe { self.snow_write(-0.01) };
+            *TC_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (0, -1, 0, 0);
+            let _ = unsafe { self.native(CLEAR_TIMECYCLE_MODIFIER, &[]) };
+            log("weather: back to the game's own");
+        }
+        // An armed timecycle modifier: the rain or snow's precipitation
+        // module. The transition fades it in over a second, the index
+        // the game answers is remembered for the re-check.
+        let armed = TC_ARMED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((hash, strength)) = armed {
+            // SAFETY: as above; the module's hash and the seconds.
+            let _ = unsafe { self.native(SET_TRANSITION_TIMECYCLE_MODIFIER, &[hash as u64, F1]) };
+            let _ = unsafe { self.native(SET_TIMECYCLE_MODIFIER_STRENGTH, &[strength.to_bits() as u64]) };
+            let index = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                .map(|out| out[0] as u32 as i32)
+                .unwrap_or(-1);
+            let mut tc = TC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *tc = (hash, index, frame + 120, 0);
+            log(&format!("weather: timecycle modifier {hash:#x} at {strength:.2}, index {index}"));
+        }
+        if TC_CLEAR_ARMED.swap(false, Ordering::Relaxed) {
+            // Only ours: another script's modifier (a mission's) is
+            // left alone.
+            let tc = *TC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if tc.0 != 0 {
+                let index = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                    .map(|out| out[0] as u32 as i32)
+                    .unwrap_or(-1);
+                if index == tc.1 {
+                    let _ = unsafe { self.native(CLEAR_TIMECYCLE_MODIFIER, &[]) };
+                }
+                *TC_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (0, -1, 0, 0);
+            }
+        }
+        // An armed snow change: the precipitating weather it sits on
+        // (forced if it isn't the current pick), the hail module, the
+        // snow level written to the game's own override, the wind.
+        if SNOW_APPLY_ARMED.swap(false, Ordering::Relaxed) {
+            let level = WEATHER_SNOW.load(Ordering::Relaxed);
+            if level == 0 {
+                unsafe { self.snow_write(-0.01) };
+                let tc = *TC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if tc.0 != 0 {
+                    let index = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                        .map(|out| out[0] as u32 as i32)
+                        .unwrap_or(-1);
+                    if index == tc.1 {
+                        let _ = unsafe { self.native(CLEAR_TIMECYCLE_MODIFIER, &[]) };
+                    }
+                    *TC_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (0, -1, 0, 0);
+                }
+                log("weather: snow off");
+            } else {
+                let (weather, hail, depth, wind) = SNOW_LEVELS[(level - 1).min(SNOW_LEVELS.len() - 1)];
+                // Rain is let go: the modifier is the snow's now.
+                WEATHER_RAIN.store(0, Ordering::Relaxed);
+                let whash = joaat(weather);
+                if WEATHER_WANTED.load(Ordering::Relaxed) != whash as u64 {
+                    WEATHER_WANTED.store(whash as u64, Ordering::Relaxed);
+                    let _ = unsafe { self.native(SET_WEATHER_TYPE, &[whash as u64, 1, 1, 0, 0, 2, 0]) };
+                }
+                let mhash = joaat("w_mod_misc_hail");
+                let _ = unsafe { self.native(SET_TRANSITION_TIMECYCLE_MODIFIER, &[mhash as u64, F1]) };
+                let _ = unsafe { self.native(SET_TIMECYCLE_MODIFIER_STRENGTH, &[hail.to_bits() as u64]) };
+                let index = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                    .map(|out| out[0] as u32 as i32)
+                    .unwrap_or(-1);
+                *TC_STATE.lock().unwrap_or_else(|e| e.into_inner()) = (mhash, index, frame + 120, 0);
+                if !unsafe { self.snow_write(depth) } {
+                    log("weather: snow without the level — the override was not validated on this build");
+                }
+                if wind >= 0.0 {
+                    let _ = unsafe { self.native(SET_WIND_SPEED, &[wind.to_bits() as u64]) };
+                }
+                log(&format!("weather: snow level {depth:.2} on {weather}"));
+            }
+        }
+        // The timecycle re-check: every two seconds, the modifier
+        // dropped by a transition or a mission is put back.
+        {
+            let mut tc = TC_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if tc.0 != 0 && frame >= tc.2 {
+                tc.2 = frame + 120;
+                let index = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                    .map(|out| out[0] as u32 as i32)
+                    .unwrap_or(-1);
+                if index != tc.1 {
+                    let _ = unsafe { self.native(SET_TRANSITION_TIMECYCLE_MODIFIER, &[tc.0 as u64, 0.5f32.to_bits() as u64]) };
+                    let strength = if WEATHER_SNOW.load(Ordering::Relaxed) != 0 {
+                        SNOW_LEVELS[(WEATHER_SNOW.load(Ordering::Relaxed) - 1).min(SNOW_LEVELS.len() - 1)].1
+                    } else {
+                        1.0
+                    };
+                    let _ = unsafe { self.native(SET_TIMECYCLE_MODIFIER_STRENGTH, &[strength.to_bits() as u64]) };
+                    let now = unsafe { self.native(GET_TIMECYCLE_MODIFIER_INDEX, &[]) }
+                        .map(|out| out[0] as u32 as i32)
+                        .unwrap_or(-1);
+                    tc.1 = now;
+                    tc.3 += 1;
+                    if tc.3 <= 10 || tc.3 % 100 == 0 {
+                        log(&format!("weather: timecycle modifier {:#x} put back (was index {index})", tc.0));
+                    }
+                }
+            }
+        }
+        // The hand-picked wind, re-applied on the timecycle's pace: a
+        // weather change or a mission would otherwise hand it back.
+        if frame.is_multiple_of(120) {
+            let wind = WEATHER_WIND.load(Ordering::Relaxed);
+            if wind != 0 {
+                let speed = WIND_SPEEDS[wind.min(WIND_SPEEDS.len() - 1)];
+                if speed >= 0.0 {
+                    let _ = unsafe { self.native(SET_WIND_SPEED, &[speed.to_bits() as u64]) };
+                }
+            }
+        }
+        // Keep This Weather: twice a second, a game that settled on a
+        // different weather (a mission forced its own) is forced back.
+        // While a transition is still blending the two hashes differ —
+        // leave it alone, the pop is uglier than the wait.
+        if WEATHER_KEEP.load(Ordering::Relaxed) && frame.is_multiple_of(30) {
+            let wanted = WEATHER_WANTED.load(Ordering::Relaxed);
+            if wanted != 0 {
+                let prev = unsafe { self.native(GET_PREV_WEATHER_TYPE_HASH_NAME, &[]) }
+                    .map(|out| out[0] as u32)
+                    .unwrap_or(0);
+                let next = unsafe { self.native(GET_NEXT_WEATHER_TYPE_HASH_NAME, &[]) }
+                    .map(|out| out[0] as u32)
+                    .unwrap_or(0);
+                if prev != 0 && prev == next && prev as u64 != wanted {
+                    let _ = unsafe { self.native(SET_WEATHER_TYPE, &[wanted, 1, 1, 0, 0, 2, 0]) };
+                    log(&format!("weather: kept — the game had {prev:#x}, forced back to {wanted:#x}"));
+                }
+            }
+        }
+    }
+
+    /// Brake power (Kerosene 0.11.1, adapted): the car's brakes bite
+    /// harder. Their build reads the brake trigger off the pad; this
+    /// port instead watches the speed itself — a drop steeper than
+    /// coasting means the brakes are on, and the velocity is scaled
+    /// down by what the multiplier adds. "Instant" leaves nothing.
+    unsafe fn brake_tick(&self, _frame: u64) {
+        let choice = BRAKE_POWER.load(Ordering::Relaxed);
+        if choice == 0 || noclip_on() {
+            BRAKE_TRACK.lock().unwrap_or_else(|e| e.into_inner()).veh = 0;
+            return;
+        }
+        let Ok(me) = (unsafe { self.native(PLAYER_PED_ID, &[]) }) else {
+            return;
+        };
+        if me[0] == 0 {
+            return;
+        }
+        let Ok(veh) = (unsafe { self.native(GET_VEHICLE_PED_IS_USING, &[me[0], me[1], 0]) }) else {
+            return;
+        };
+        if veh[0] == 0 {
+            BRAKE_TRACK.lock().unwrap_or_else(|e| e.into_inner()).veh = 0;
+            return;
+        }
+        // Only the driver's own vehicle, on the ground, dry.
+        let driver = unsafe { self.native(GET_PED_IN_VEHICLE_SEAT, &[veh[0], veh[1], (-1i64) as u64]) }
+            .map(|seat| seat[0] == me[0])
+            .unwrap_or(false);
+        let in_air = unsafe { self.native(IS_ENTITY_IN_AIR, &[veh[0], veh[1]]) }
+            .map(|o| o[0] != 0)
+            .unwrap_or(false);
+        let in_water = unsafe { self.native(IS_ENTITY_IN_WATER, &[veh[0], veh[1]]) }
+            .map(|o| o[0] != 0)
+            .unwrap_or(false);
+        if !driver || in_air || in_water {
+            BRAKE_TRACK.lock().unwrap_or_else(|e| e.into_inner()).veh = 0;
+            return;
+        }
+        let ms = unsafe { self.native(GET_GAME_TIMER, &[]) }
+            .map(|o| o[0] as u32 as i32 as i64)
+            .unwrap_or(0);
+        let Some(v) = (unsafe { self.ent_velocity([veh[0], veh[1]]) }) else {
+            return;
+        };
+        let fwd = unsafe { self.native(GET_ENTITY_FORWARD_VECTOR, &[veh[0], veh[1]]) };
+        let ground = v[0].hypot(v[1]);
+        let mut track = BRAKE_TRACK.lock().unwrap_or_else(|e| e.into_inner());
+        let same = track.veh == veh[0] && track.ms > 0;
+        let dt = (ms - track.ms) as f32 / 1000.0;
+        let last_speed = track.speed;
+        track.ms = ms;
+        track.speed = ground;
+        track.veh = veh[0];
+        if !same || dt <= 0.0 || dt > 0.25 {
+            return;
+        }
+        // Braking shows as the speed dropping faster than coasting ever
+        // pulls (about 1.5 m/s squared; the stock brakes near 8). Below
+        // the threshold the pedal isn't down and nothing is added.
+        let decel = (last_speed - ground) / dt;
+        if decel < 2.5 || ground < 1.0 {
+            return;
+        }
+        let ahead = match fwd {
+            Ok(f) => {
+                let fx = f32::from_bits(f[0] as u32);
+                let fy = f32::from_bits((f[0] >> 32) as u32);
+                v[0] * fx + v[1] * fy
+            }
+            Err(_) => ground,
+        };
+        if ahead < 1.0 {
+            return;
+        }
+        const BRAKE_MULT: [f32; 4] = [0.0, 2.0, 3.0, 5.0];
+        let keep = if choice == 3 {
+            0.0
+        } else {
+            let dv = (BRAKE_MULT[choice.min(3)] - 1.0).max(0.0) * 8.0 * dt.min(0.1);
+            (ground - dv).max(0.0) / ground
+        };
+        unsafe { self.set_velocity([veh[0], veh[1]], [v[0] * keep, v[1] * keep, v[2]]) };
+    }
+
+    /// The super jump's protection: invincible, undamageable and held
+    /// up — or handed back, leaving what God Mode and No Ragdoll want
+    /// as they want it (Kerosene's jumpProtect, with our own toggles).
+    unsafe fn jump_protect(&self, ped: [u64; 2], on: bool) {
+        if on {
+            // SAFETY: as above; the entity reference and a bool.
+            let _ = unsafe { self.native(SET_ENTITY_INVINCIBLE, &[ped[0], ped[1], 1]) };
+            let _ = unsafe { self.native(SET_ENTITY_CAN_BE_DAMAGED, &[ped[0], ped[1], 0]) };
+            let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL, &[ped[0], ped[1], 0]) };
+            let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT, &[ped[0], ped[1], 0]) };
+            let _ = unsafe { self.native(SET_RAGDOLL_BLOCKING_FLAGS, &[ped[0], ped[1], RAGDOLL_BLOCK]) };
+            return;
+        }
+        if !GOD.load(Ordering::Relaxed) {
+            let _ = unsafe { self.native(SET_ENTITY_INVINCIBLE, &[ped[0], ped[1], 0]) };
+            let _ = unsafe { self.native(SET_ENTITY_CAN_BE_DAMAGED, &[ped[0], ped[1], 1]) };
+        }
+        let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL, &[ped[0], ped[1], 1]) };
+        let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT, &[ped[0], ped[1], 1]) };
+        let _ = unsafe { self.native(CLEAR_RAGDOLL_BLOCKING_FLAGS, &[ped[0], ped[1], RAGDOLL_BLOCK]) };
+    }
+
+    /// The super jump's per-frame flight (Kerosene 0.11.0, ported).
+    unsafe fn superjump_tick(&self, _frame: u64) {
+        const GRAVITY: f32 = 9.81;
+        const LIFT_TIME: f32 = 0.12;
+        const SAFE_FALL: f32 = 15.0;
+        const LAND_SPEED: f32 = 12.0;
+        const PUSH_P: f32 = 0.8;
+        const PUSH_I: f32 = 2.0;
+        const PUSH_I_GROUND: f32 = 4.0;
+        const PUSH_MAX: f32 = 20.0;
+        let on = SUPERJUMP_ON.load(Ordering::Relaxed);
+        let Ok(me) = (unsafe { self.native(PLAYER_PED_ID, &[]) }) else {
+            return;
+        };
+        if me[0] == 0 {
+            return;
+        }
+        let ped = [me[0], me[1]];
+        let mut j = SUPERJUMP.lock().unwrap_or_else(|e| e.into_inner());
+        if !on {
+            if j.active {
+                if j.protected {
+                    unsafe { self.jump_protect(ped, false) };
+                }
+                *j = SuperJump::new();
+            }
+            return;
+        }
+        if j.ped != ped {
+            *j = SuperJump::new();
+            j.ped = ped;
+        }
+        let ms = unsafe { self.native(GET_GAME_TIMER, &[]) }
+            .map(|o| o[0] as u32 as i32 as i64)
+            .unwrap_or(0);
+        let dt = if j.ms > 0 {
+            ((ms - j.ms) as f32 / 1000.0).clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        j.ms = ms;
+        // A native or two a frame until a jump starts.
+        let jumping = unsafe { self.native(IS_PED_JUMPING, &ped) }
+            .map(|o| o[0] != 0)
+            .unwrap_or(false);
+        let on_foot = unsafe { self.native(IS_PED_ON_FOOT, &ped) }
+            .map(|o| o[0] != 0)
+            .unwrap_or(false);
+        if !j.active {
+            if !jumping || !on_foot || noclip_on() {
+                return;
+            }
+            let swimming = unsafe { self.native(IS_PED_SWIMMING, &ped) }
+                .map(|o| o[0] != 0)
+                .unwrap_or(false);
+            let climbing = unsafe { self.native(IS_PED_CLIMBING, &ped) }
+                .map(|o| o[0] != 0)
+                .unwrap_or(false);
+            let ragdoll = unsafe { self.native(IS_PED_RAGDOLL, &ped) }
+                .map(|o| o[0] != 0)
+                .unwrap_or(false);
+            if swimming || climbing || ragdoll {
+                return;
+            }
+            // The jump starts: the way the player is heading — moving,
+            // or facing when standing still.
+            let v0 = unsafe { self.ent_velocity(ped) }.unwrap_or([0.0; 3]);
+            let h0 = v0[0].hypot(v0[1]);
+            let fwd = unsafe { self.native(GET_ENTITY_FORWARD_VECTOR, &ped) };
+            let (fx, fy) = match fwd {
+                Ok(f) => (
+                    f32::from_bits(f[0] as u32),
+                    f32::from_bits((f[0] >> 32) as u32),
+                ),
+                Err(_) => (0.0, 1.0),
+            };
+            let hf = fx.hypot(fy).max(0.001);
+            j.dx = if h0 > 1.0 { v0[0] / h0 } else { fx / hf };
+            j.dy = if h0 > 1.0 { v0[1] / h0 } else { fy / hf };
+            j.active = true;
+            j.lifted = false;
+            j.in_air = 0.0;
+            j.landed = 0.0;
+            j.carry = false;
+            j.blocked = 0;
+            j.touched = false;
+            j.ready_again = false;
+            j.last = unsafe { self.ent_coords(ped) }.unwrap_or([0.0; 3]);
+            j.top_z = j.last[2];
+            unsafe { self.jump_protect(ped, true) };
+            j.protected = true;
+        }
+        // Something else has the ped: the jump ends at once.
+        if !on_foot || noclip_on() {
+            if j.protected {
+                unsafe { self.jump_protect(ped, false) };
+            }
+            *j = SuperJump::new();
+            j.ped = ped;
+            return;
+        }
+        let in_air = unsafe { self.native(IS_ENTITY_IN_AIR, &ped) }
+            .map(|o| o[0] != 0)
+            .unwrap_or(false)
+            || unsafe { self.native(IS_PED_FALLING, &ped) }
+                .map(|o| o[0] != 0)
+                .unwrap_or(false);
+        let height = f32::from_bits(SUPERJUMP_HEIGHT.load(Ordering::Relaxed) as u32).clamp(2.0, 50.0);
+        if !j.lifted {
+            if !in_air {
+                if !jumping {
+                    // The jump never left the ground: cancelled.
+                    if j.protected {
+                        unsafe { self.jump_protect(ped, false) };
+                    }
+                    *j = SuperJump::new();
+                    j.ped = ped;
+                }
+                return;
+            }
+            j.in_air += dt;
+            let v = unsafe { self.ent_velocity(ped) }.unwrap_or([0.0; 3]);
+            let up = (2.0 * GRAVITY * height.max(1.0)).sqrt();
+            if v[2] < up {
+                unsafe { self.set_velocity(ped, [v[0], v[1], up]) };
+            }
+            if v[0].hypot(v[1]) > j.hx.hypot(j.hy) {
+                // The take-off's speed along the ground is what the
+                // flight keeps.
+                j.hx = v[0];
+                j.hy = v[1];
+            }
+            if j.in_air >= LIFT_TIME {
+                j.lifted = true;
+                j.carry = j.hx.hypot(j.hy) > 0.5;
+                j.up = up;
+                j.flight = 0.0;
+                j.ix = 0.0;
+                j.iy = 0.0;
+                j.iz = 0.0;
+                j.have_prev = false;
+            }
+            return;
+        }
+        let at = unsafe { self.ent_coords(ped) }.unwrap_or(j.last);
+        if in_air && !j.touched {
+            j.landed = 0.0;
+            j.top_z = j.top_z.max(at[2]);
+            let v = unsafe { self.ent_velocity(ped) }.unwrap_or([0.0; 3]);
+            j.flight += dt;
+            if j.carry {
+                let want = j.hx.hypot(j.hy) * dt;
+                let moved = (at[0] - j.last[0]).hypot(at[1] - j.last[1]);
+                j.blocked = if want > 0.02 && moved < want / 3.0 {
+                    j.blocked + 1
+                } else {
+                    0
+                };
+                if j.blocked >= 6 {
+                    // Against a wall: the push along the ground stops.
+                    j.carry = false;
+                }
+            }
+            // The push: what's missing from the wanted flight, the
+            // integral terms carrying the game's extra gravity and
+            // braking — capped, and in world directions.
+            let m = if j.have_prev {
+                [
+                    0.5 * (v[0] + j.prev_v[0]),
+                    0.5 * (v[1] + j.prev_v[1]),
+                    0.5 * (v[2] + j.prev_v[2]),
+                ]
+            } else {
+                v
+            };
+            j.prev_v = v;
+            j.have_prev = true;
+            let ex = if j.carry { j.hx - m[0] } else { 0.0 };
+            let ey = if j.carry { j.hy - m[1] } else { 0.0 };
+            let ez = if v[2] < -SAFE_FALL {
+                0.0
+            } else {
+                (j.up - GRAVITY * j.flight) - m[2]
+            };
+            let clamp_push = |x: f32| x.clamp(-PUSH_MAX, PUSH_MAX);
+            j.ix = if j.carry { clamp_push(j.ix + ex * dt) } else { 0.0 };
+            j.iy = if j.carry { clamp_push(j.iy + ey * dt) } else { 0.0 };
+            j.iz = clamp_push(j.iz + ez * dt);
+            let fx = clamp_push(PUSH_P * ex + PUSH_I_GROUND * j.ix);
+            let fy = clamp_push(PUSH_P * ey + PUSH_I_GROUND * j.iy);
+            let fz = clamp_push(PUSH_P * ez + PUSH_I * j.iz);
+            let fxy = u64::from(fx.to_bits()) | (u64::from(fy.to_bits()) << 32);
+            // APPLY_FORCE_TO_ENTITY: flags 1, the push, a zero offset,
+            // bone 0, world directions, force (Kerosene's call shape).
+            // SAFETY: as above; the slots as the native takes them.
+            let _ = unsafe {
+                self.native(
+                    APPLY_FORCE_TO_ENTITY,
+                    &[ped[0], ped[1], 1, fxy, u64::from(fz.to_bits()), 0, 0, 0, 0, 1, 1, 0, 1],
+                )
+            };
+            if v[2] < -SAFE_FALL {
+                // Falling fast: the last few metres slow to the landing
+                // speed — the ground's height from the title's own query.
+                let [xb, yb, _] = at.map(f32::to_bits);
+                let mut ground = [0u64; 2];
+                let mut normal = [0u64; 2];
+                let args = [
+                    u64::from(xb) | u64::from(yb) << 32,
+                    3000.0f32.to_bits() as u64,
+                    std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
+                    std::ptr::from_mut(&mut normal).cast::<u8>() as usize as u64,
+                ];
+                if let Ok(out) = unsafe { self.native(GET_GROUND_Z_AND_NORMAL, &args) }
+                    && out[0] != 0
+                {
+                    let gz = f32::from_bits(ground[1] as u32);
+                    if gz.is_finite() && at[2] - gz < (-v[2] * 0.25).max(4.0) && at[2] > gz - 1.0 {
+                        unsafe { self.set_velocity(ped, [v[0], v[1], -LAND_SPEED]) };
+                    }
+                }
+            }
+            j.last = at;
+            return;
+        }
+        j.last = at;
+        if in_air {
+            // A bounce after the touchdown: still protected, nothing pushed.
+            return;
+        }
+        j.touched = true;
+        if !jumping {
+            j.ready_again = true;
+        } else if j.ready_again {
+            // Jumping again within the landing's second: a new super jump.
+            j.active = false;
+            return;
+        }
+        if j.landed == 0.0 && j.top_z - at[2] >= 3.5 {
+            // Touchdown from high up: no high-fall flailing, no ragdoll.
+            // SAFETY: as above; ped, the two flags off.
+            let _ = unsafe { self.native(CLEAR_PED_TASKS_IMMEDIATELY, &[ped[0], ped[1], 0, 0]) };
+            unsafe { self.set_velocity(ped, [0.0, 0.0, 0.0]) };
+            j.top_z = at[2];
+        }
+        j.landed += dt;
+        if j.landed >= 1.0 {
+            // A second on the ground: the landing is over.
+            if j.protected {
+                unsafe { self.jump_protect(ped, false) };
+            }
+            *j = SuperJump::new();
+            j.ped = ped;
+        }
+    }
+
     unsafe fn weapon_dmg_tick(&self, frame: u64) {
         let last = WPN_DMG_LAST.load(Ordering::Relaxed);
-        if !WPN_DMG_ON.load(Ordering::Relaxed) {
+        if !WPN_DMG_ON.load(Ordering::Relaxed) && !WPN_ONE_HIT.load(Ordering::Relaxed) {
             if last == 0 {
                 return;
             }
@@ -8861,7 +9760,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             // SAFETY: as above; the previous weapon back to 1.0.
             let _ = unsafe { self.native(SET_WEAPON_DAMAGE_MODIFIER, &[me[0], me[1], last, F1]) };
         }
-        let mult = f32::from_bits(WPN_DMG_MULT.load(Ordering::Relaxed) as u32);
+        // One-hit kills override the configured multiplier with a huge
+        // one; the machinery runs while either is on.
+        let mult = if WPN_ONE_HIT.load(Ordering::Relaxed) {
+            100000.0f32
+        } else {
+            f32::from_bits(WPN_DMG_MULT.load(Ordering::Relaxed) as u32)
+        };
         // SAFETY: as above; the weapon in hand at the asked multiplier.
         let _ = unsafe {
             self.native(
@@ -9959,6 +10864,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // before on this image.
                 unsafe { self.retire_spawned(guid, job.target, job.reach) };
                 unsafe { self.defer_wake(guid, frame) };
+                // Spawn inside (chiev-vi and Kerosene default it on):
+                // the player takes the driver's seat once the vehicle
+                // is down.
+                if SPAWN_INSIDE.load(Ordering::Relaxed) {
+                    // SAFETY: as above; ped, vehicle, seat -1 (driver).
+                    let _ = unsafe {
+                        self.native(
+                            SET_PED_INTO_VEHICLE,
+                            &[job.ped[0], job.ped[1], guid[0], guid[1], (-1i64) as u64],
+                        )
+                    };
+                }
                 // SAFETY: as above; MODEL_RELEASE takes the key alone.
                 let _ = unsafe { self.native(MODEL_RELEASE, &[job.model]) };
                 log(&format!(
@@ -11781,6 +12698,12 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.outfit_tick(frame) });
         // SAFETY: as above; drift tyres are installed asynchronously too.
         timed!(REGION_MACHINES, unsafe { self.drift_tick(frame) });
+        // SAFETY: as above; the weather jobs and keepers.
+        timed!(REGION_MACHINES, unsafe { self.weather_tick(frame) });
+        // SAFETY: as above; the brake power's per-frame scaling.
+        timed!(REGION_MACHINES, unsafe { self.brake_tick(frame) });
+        // SAFETY: as above; the super jump's per-frame flight.
+        timed!(REGION_MACHINES, unsafe { self.superjump_tick(frame) });
         // SAFETY: as above; the body shape keeper.
         timed!(REGION_MACHINES, unsafe { self.bodyshape_tick(frame) });
         // SAFETY: as above; the pinned rows' boot restore.
@@ -11841,10 +12764,48 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.weapon_dmg_tick(frame) });
         // SAFETY: as above; slow motion re-asserted while on — the
         // title's own scripts can reset the time scale.
-        timed!(REGION_KEEPERS, if SLOWMO_ON.load(Ordering::Relaxed) && frame.is_multiple_of(60) {
-            let rate = f32::from_bits(SLOWMO_RATE.load(Ordering::Relaxed) as u32);
-            // SAFETY: as above; SET_TIME_SCALE's float slot.
-            let _ = unsafe { self.native(SET_TIME_SCALE, &[rate.to_bits() as u64]) };
+        timed!(REGION_KEEPERS, if frame.is_multiple_of(60) {
+            let rate = wanted_time_rate();
+            if (rate - 1.0).abs() > 0.001 {
+                // SAFETY: as above; SET_TIME_SCALE's float slot.
+                let _ = unsafe { self.native(SET_TIME_SCALE, &[rate.to_bits() as u64]) };
+            }
+        });
+        // The cash and bank locks (Kerosene's Lock Cash / Lock BuckMe):
+        // once a second, a balance that dropped below its pin is paid
+        // back up — through the title's own reward and transaction
+        // paths, one top-up at a time. Never while a grant is in
+        // flight: it would double-pay.
+        timed!(REGION_KEEPERS, if frame.is_multiple_of(60) {
+            let lock_cash = LOCK_CASH.load(Ordering::Relaxed);
+            let lock_bank = LOCK_BANK.load(Ordering::Relaxed);
+            if lock_cash > 0 || lock_bank >= 0 {
+                if lock_cash > 0
+                    && CASH.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                    && money::cash().is_some_and(|now| (now as i64) < lock_cash)
+                {
+                    // SAFETY: forwarded from this function's contract.
+                    if let Err(why) = unsafe { self.perform(&Request::AddCashTo(lock_cash), frame) }
+                    {
+                        log(&format!("update {frame}: cash lock: {why}"));
+                    }
+                }
+                if lock_bank >= 0
+                    && BANK_TX.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                {
+                    let before = Wallet::checked(self.base, self.size as u32)
+                        .ok()
+                        .map(|w| unsafe { w.bank_balance() })
+                        .unwrap_or(-1);
+                    if before >= 0 && before < lock_bank {
+                        // SAFETY: as above.
+                        if let Err(why) = unsafe { self.perform(&Request::SetBank(lock_bank), frame) }
+                        {
+                            log(&format!("update {frame}: bank lock: {why}"));
+                        }
+                    }
+                }
+            }
         });
         timed!(REGION_KEEPERS, if FAST_RUN.load(Ordering::Relaxed) || RUN_HELD.try_lock().is_ok_and(|h| h.is_some()) {
             if frame.is_multiple_of(60) {
@@ -13689,11 +14650,45 @@ fn available(id: &str) -> Option<Result<(), String>> {
             game.ready(CLOCK_SITES, false)
         }
         "time.paused" => game.ready(PAUSE_SITES, false),
-        "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
-            game.weather()
-                .map(|_| ())
-                .ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
-        }),
+        "weather.type" | "weather.freeze" | "weather.keep" | "weather.normal"
+        | "weather.lightning" | "weather.rain" | "weather.wind" | "weather.snow" => {
+            game.ready(WEATHER_SITES, false)
+                .and_then(|()| {
+                    game.weather()
+                        .map(|_| ())
+                        .ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
+                })
+                .and_then(|()| {
+                    [
+                        SET_WEATHER_TYPE,
+                        CLEAR_WEATHER_TYPE_PERSIST,
+                        SET_WEATHER_TYPE_FROZEN,
+                        SET_TRANSITION_TIMECYCLE_MODIFIER,
+                        SET_TIMECYCLE_MODIFIER_STRENGTH,
+                        GET_TIMECYCLE_MODIFIER_INDEX,
+                        CLEAR_TIMECYCLE_MODIFIER,
+                        SET_WIND_SPEED,
+                        FORCE_LIGHTNING_FLASH,
+                        GET_PREV_WEATHER_TYPE_HASH_NAME,
+                        GET_NEXT_WEATHER_TYPE_HASH_NAME,
+                    ]
+                    .iter()
+                    .all(|&hash| game.natives.find(hash).is_some())
+                    .then_some(())
+                    .ok_or_else(|| {
+                        "Not in this executable: the title's weather natives were not found."
+                            .to_owned()
+                    })
+                })
+        }
+        id if id.starts_with("weather.more.") => {
+            let name = &id["weather.more.".len()..];
+            if WEATHER_EXTRA.iter().any(|(tid, _, _)| *tid == name) {
+                game.ready(WEATHER_SITES, false)
+            } else {
+                Err("No such weather type.".into())
+            }
+        }
         // The fog reveal needs the player's place for its height and
         // the fog-of-war natives themselves.
         "world.reveal_map" => [
@@ -13709,7 +14704,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         // Toggles with no backend on this build: shown greyed, not
         // silently flipping.
-        "vehicle.spawn_inside" | "weapons.explosive_melee" | "world.blackout" => {
+        "weapons.explosive_melee" | "world.blackout" => {
             Err("Not wired on this build.".into())
         }
 
@@ -14208,6 +15203,44 @@ fn wake(id: &str) {
     }
 }
 
+/// The time scale the trainer wants right now: the pause pins 0, the
+/// menu-open slow motion holds its own rate while the menu is open,
+/// the slow-motion switch its scale, and everything else the title's
+/// 1.0. One writer for all of them: the last change asks for the
+/// composite, and the keeper re-applies it — they can never fight.
+fn wanted_time_rate() -> f32 {
+    if PAUSE_ON.load(Ordering::Relaxed) {
+        0.0
+    } else if MENU_SLOWMO_ENGAGED.load(Ordering::Relaxed) {
+        match MENU_SLOWMO_MODE.load(Ordering::Relaxed) {
+            1 => 0.5,
+            2 => 0.25,
+            3 => 0.0,
+            _ => 1.0,
+        }
+    } else if SLOWMO_ON.load(Ordering::Relaxed) {
+        f32::from_bits(SLOWMO_SCALE.load(Ordering::Relaxed) as u32)
+    } else {
+        1.0
+    }
+}
+
+/// The menu opened or closed: the menu-open slow motion engages or
+/// lets go, and the composite rate is asked for. Called from the
+/// menu's own thread — the write itself lands on the title's.
+pub(crate) fn menu_visibility(open: bool) {
+    let mode = MENU_SLOWMO_MODE.load(Ordering::Relaxed);
+    if open && mode != 0 {
+        MENU_SLOWMO_ENGAGED.store(true, Ordering::Relaxed);
+    } else if !open && MENU_SLOWMO_ENGAGED.load(Ordering::Relaxed) {
+        MENU_SLOWMO_ENGAGED.store(false, Ordering::Relaxed);
+    } else {
+        return;
+    }
+    let rate = wanted_time_rate();
+    ask(Request::TimeScale(rate));
+}
+
 fn value(id: &str) -> Option<Value> {
     if !crate::trainer_enabled() {
         return Some(Value::None);
@@ -14325,7 +15358,11 @@ fn value(id: &str) -> Option<Value> {
             });
             Value::Index(shown.unwrap_or(0))
         }
-        "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
+        "weather.freeze" => Value::Bool(WEATHER_HARD_FROZEN.load(Ordering::Relaxed)),
+        "weather.keep" => Value::Bool(WEATHER_KEEP.load(Ordering::Relaxed)),
+        "weather.rain" => Value::Index(WEATHER_RAIN.load(Ordering::Relaxed)),
+        "weather.wind" => Value::Index(WEATHER_WIND.load(Ordering::Relaxed)),
+        "weather.snow" => Value::Index(WEATHER_SNOW.load(Ordering::Relaxed)),
         // CptnTrainer
         "gm.noclip" => Value::Bool(NOCLIP.load(Ordering::Relaxed)),
         "gm.relationship" => Value::Number(GM_RELATIONSHIP.load(Ordering::Relaxed).max(0) as f64),
@@ -14364,6 +15401,21 @@ fn value(id: &str) -> Option<Value> {
         "weapons.dmg_mult_mult" => Value::Number(f64::from(f32::from_bits(
             WPN_DMG_MULT.load(Ordering::Relaxed) as u32,
         ))),
+        "weapons.one_hit" => Value::Bool(WPN_ONE_HIT.load(Ordering::Relaxed)),
+        "spawn.inside" => Value::Bool(SPAWN_INSIDE.load(Ordering::Relaxed)),
+        "player.lock_cash" => Value::Bool(LOCK_CASH.load(Ordering::Relaxed) >= 0),
+        "player.lock_bank" => Value::Bool(LOCK_BANK.load(Ordering::Relaxed) >= 0),
+        "world.pause" => Value::Bool(PAUSE_ON.load(Ordering::Relaxed)),
+        "menu.slowmo" => Value::Index(MENU_SLOWMO_MODE.load(Ordering::Relaxed).min(3)),
+        "vehicle.steer_bias" => Value::Number(f64::from(f32::from_bits(
+            STEER_BIAS.load(Ordering::Relaxed) as u32,
+        ))),
+        "vehicle.opacity" => Value::Number(OPACITY_PCT.load(Ordering::Relaxed) as f64),
+        "vehicle.brake_power" => Value::Index(BRAKE_POWER.load(Ordering::Relaxed).min(3)),
+        "player.jump_height" => Value::Number(f64::from(f32::from_bits(
+            SUPERJUMP_HEIGHT.load(Ordering::Relaxed) as u32,
+        ))),
+        "player.super_jump" => Value::Bool(SUPERJUMP_ON.load(Ordering::Relaxed)),
         "player.fast_run" => Value::Bool(FAST_RUN.load(Ordering::Relaxed)),
         "vehicle.speedo" => Value::Index(SPEEDO_MODE.load(Ordering::Relaxed)),
         "vehicle.speedo_style" => Value::Index(SPEEDO_STYLE.load(Ordering::Relaxed).min(2)),
@@ -14429,7 +15481,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     if !crate::trainer_enabled() {
         return Some(Err(TRAINER_OFF.into()));
     }
-    let game = GAME.get()?;
+    let _game = GAME.get()?;
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {
         ask(request);
         Ok(Some(line))
@@ -14470,6 +15522,13 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ),
         ("player.cash", Value::Number(amount)) => {
             let amount = amount.round().clamp(0.0, 10_000_000.0) as i64;
+            // A manual raise while the lock is on lifts the pin with it
+            // (Kerosene's noteCashChanged): the lock never fights the
+            // user's own ask.
+            let pin = LOCK_CASH.load(Ordering::Relaxed);
+            if pin >= 0 && amount > pin {
+                LOCK_CASH.store(amount.max(1), Ordering::Relaxed);
+            }
             // Top the wallet up to this total through the title's
             // reward path (the same sync "Current Cash" grants with,
             // but absolute: only the missing difference is granted).
@@ -14481,6 +15540,11 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         }
         ("player.bank", Value::Number(amount)) => {
             let amount = amount.round().clamp(0.0, 999_999_999.0) as i64;
+            // Same for the bank lock: a manual raise lifts the pin.
+            let pin = LOCK_BANK.load(Ordering::Relaxed);
+            if pin >= 0 && amount > pin {
+                LOCK_BANK.store(amount, Ordering::Relaxed);
+            }
             // Set through the inventory's own cash items (CptnMath's
             // walk): the write is direct, validated and read back.
             money::wake();
@@ -14632,7 +15696,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             return apply("weapons.dmg_mult", Value::Bool(true));
         }
         ("world.slow_motion", Value::Number(v)) => {
-            if v >= 1.0 {
+            if v == 1.0 {
                 return apply("world.slow_motion", Value::Bool(false));
             }
             let _ = apply("world.slowmo_scale", Value::Number(v));
@@ -14669,6 +15733,14 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("teleport.slot_rename", Value::Number(n)) => {
             let _ = apply("teleport.slot", Value::Number(n));
             Ok(None)
+        }
+        ("weapons.one_hit", Value::Bool(on)) => {
+            WPN_ONE_HIT.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "One-hit kills on: whatever you shoot dies or wrecks in one hit.".into()
+            } else {
+                "One-hit kills off: the weapon's modifier is back to its own.".into()
+            }))
         }
         ("weapons.dmg_mult", Value::Bool(on)) => {
             WPN_DMG_ON.store(on, Ordering::Relaxed);
@@ -15133,32 +16205,57 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 "Skip cutscenes off.".into()
             }))
         }
-        ("world.slow_motion", Value::Bool(on)) => {
-            SLOWMO_ON.store(on, Ordering::Relaxed);
-            let rate: f32 = if on {
-                f32::from_bits(SLOWMO_SCALE.load(Ordering::Relaxed) as u32)
-            } else {
-                1.0
-            };
-            SLOWMO_RATE.store(rate.to_bits() as u64, Ordering::Relaxed);
+        ("world.pause", Value::Bool(on)) => {
+            PAUSE_ON.store(on, Ordering::Relaxed);
+            let rate = wanted_time_rate();
             asked(
                 Request::TimeScale(rate),
                 if on {
-                    format!("Slow motion on: the time scale runs at {rate:.2}.")
+                    "Game paused: the time scale is pinned at zero — the world stops, the menu keeps working.".into()
+                } else {
+                    "Game unpaused.".into()
+                },
+            )
+        }
+        ("menu.slowmo", Value::Index(i)) => {
+            MENU_SLOWMO_MODE.store(i.min(3), Ordering::Relaxed);
+            // The choice can only be made with the menu open, so the
+            // engagement follows it at once: a mode picked holds the
+            // world now, off lets go.
+            MENU_SLOWMO_ENGAGED.store(i.min(3) != 0, Ordering::Relaxed);
+            ask(Request::TimeScale(wanted_time_rate()));
+            crate::settings::save_current();
+            Ok(Some(match i.min(3) {
+                1 => "While the menu is open the world runs at half speed.".into(),
+                2 => "While the menu is open the world runs at quarter speed.".into(),
+                3 => "While the menu is open the world is paused.".into(),
+                _ => "The world keeps its speed while the menu is open.".into(),
+            }))
+        }
+        ("world.slow_motion", Value::Bool(on)) => {
+            SLOWMO_ON.store(on, Ordering::Relaxed);
+            let rate = wanted_time_rate();
+            asked(
+                Request::TimeScale(rate),
+                if on {
+                    format!(
+                        "Slow motion on: the time scale runs at {:.2}.",
+                        f32::from_bits(SLOWMO_SCALE.load(Ordering::Relaxed) as u32)
+                    )
                 } else {
                     "Slow motion off.".into()
                 },
             )
         }
         ("world.slowmo_scale", Value::Number(v)) => {
-            // The CE table's `w_slowmo_scale`: clamped 0.05..1.0; while
-            // Slow motion is on the new rate applies at the next pulse.
-            let scale = v.clamp(0.05, 1.0) as f32;
+            // 0.05..2.0: below 1.0 is the slow motion, above it the
+            // world's fast forward — same native, same keeper.
+            let scale = v.clamp(0.05, 2.0) as f32;
             SLOWMO_SCALE.store(scale.to_bits() as u64, Ordering::Relaxed);
             if SLOWMO_ON.load(Ordering::Relaxed) {
-                SLOWMO_RATE.store(scale.to_bits() as u64, Ordering::Relaxed);
+                ask(Request::TimeScale(wanted_time_rate()));
             }
-            Ok(Some(format!("Slow motion scale set to {scale:.2}.")))
+            Ok(Some(format!("Time scale set to {scale:.2}.")))
         }
         ("world.clear_radius", Value::Number(v)) => {
             let r = (v.round().clamp(5.0, 120.0)) as u32;
@@ -15174,6 +16271,18 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             "Asked to clear the live vehicle's stolen/wanted state and remove its map markers."
                 .into(),
         ),
+        ("teleport.undo", _) => {
+            let Some(back) = *LAST_TP.lock().unwrap_or_else(|e| e.into_inner()) else {
+                return Some(Err("Nothing to undo yet — teleport somewhere first.".into()));
+            };
+            asked(
+                Request::Teleport { to: back },
+                format!(
+                    "Asked to go back to ({:.1}, {:.1}, {:.1}).",
+                    back[0], back[1], back[2]
+                ),
+            )
+        }
         ("teleport.waypoint", _) => asked(Request::Waypoint, "Asked for the waypoint.".into()),
         ("vehicle.fuel", Value::Bool(on)) => {
             FUEL_KEEP.store(on, Ordering::Relaxed);
@@ -15195,6 +16304,105 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             } else {
                 "Nitro left as each vehicle came with it.".into()
             }))
+        }
+        ("spawn.inside", Value::Bool(on)) => {
+            SPAWN_INSIDE.store(on, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if on {
+                "Spawn inside on: you take the driver's seat as soon as the vehicle lands.".into()
+            } else {
+                "Spawn inside off: the vehicle appears in front of you.".into()
+            }))
+        }
+        ("player.lock_cash", Value::Bool(on)) => {
+            if on {
+                let now = money::cash().map(|c| c as i64).unwrap_or(0).max(1);
+                LOCK_CASH.store(now, Ordering::Relaxed);
+                Ok(Some(format!("Cash locked at {now}: what you spend is paid back.")))
+            } else {
+                LOCK_CASH.store(-1, Ordering::Relaxed);
+                Ok(Some("Cash lock off.".into()))
+            }
+        }
+        ("player.lock_bank", Value::Bool(on)) => {
+            if on {
+                let now = BANK.load(Ordering::Relaxed).max(0);
+                LOCK_BANK.store(now, Ordering::Relaxed);
+                Ok(Some(format!("Bank locked at {now}: what you spend or transfer is deposited back.")))
+            } else {
+                LOCK_BANK.store(-1, Ordering::Relaxed);
+                Ok(Some("Bank lock off.".into()))
+            }
+        }
+        ("vehicle.brake_power", Value::Index(i)) => {
+            BRAKE_POWER.store(i.min(3), Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(match i.min(3) {
+                1 => "Brake power x2: the brakes bite twice as hard.".into(),
+                2 => "Brake power x3.".into(),
+                3 => "Brakes instant: the car stops dead the moment you brake.".into(),
+                _ => "Brake power stock.".into(),
+            }))
+        }
+        ("player.super_jump", Value::Bool(on)) => {
+            SUPERJUMP_ON.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Super jump on: jumps climb to the height below and land on your feet.".into()
+            } else {
+                "Super jump off.".into()
+            }))
+        }
+        ("player.jump_height", Value::Number(v)) => {
+            let h = (v as f32).clamp(2.0, 50.0);
+            SUPERJUMP_HEIGHT.store(h.to_bits() as u64, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(format!("Jump height set to {h:.0} m.")))
+        }
+        ("vehicle.break_doors", _) => {
+            for door in 0..6u64 {
+                ask(Request::NativeOn {
+                    target: NativeTarget::Vehicle,
+                    hash: SET_VEHICLE_DOOR_BROKEN,
+                    args: vec![door, 0],
+                });
+            }
+            Ok(Some("Asked to break the vehicle's doors off.".into()))
+        }
+        ("vehicle.steer_bias", Value::Number(v)) => {
+            let bias = v.clamp(-1.0, 1.0) as f32;
+            STEER_BIAS.store(bias.to_bits() as u64, Ordering::Relaxed);
+            asked(
+                Request::NativeOn {
+                    target: NativeTarget::Vehicle,
+                    hash: SET_VEHICLE_STEER_BIAS,
+                    args: vec![bias.to_bits() as u64],
+                },
+                format!("Asked for a steering bias of {bias:+.1}."),
+            )
+        }
+        ("vehicle.opacity", Value::Number(v)) => {
+            let pct = v.round().clamp(0.0, 100.0) as u64;
+            OPACITY_PCT.store(pct, Ordering::Relaxed);
+            if pct >= 100 {
+                asked(
+                    Request::NativeOn {
+                        target: NativeTarget::Vehicle,
+                        hash: RESET_ENTITY_ALPHA,
+                        args: vec![],
+                    },
+                    "Asked for the vehicle's own opacity back.".into(),
+                )
+            } else {
+                let alpha = pct * 255 / 100;
+                asked(
+                    Request::NativeOn {
+                        target: NativeTarget::Vehicle,
+                        hash: SET_ENTITY_ALPHA,
+                        args: vec![alpha, 0],
+                    },
+                    format!("Asked for {pct}% opacity."),
+                )
+            }
         }
         ("vehicle.no_key", Value::Bool(on)) => {
             NO_KEY.store(on, Ordering::Relaxed);
@@ -15307,32 +16515,116 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             let Some(name) = WEATHER_NAMES.get(choice) else {
                 return Some(Err("No such weather.".into()));
             };
-            match game
-                .weather()
-                .map(|w| (index_of(&w.hashes, joaat(name)), w.hashes.len()))
-            {
-                Some((Some(index), _)) => {
-                    asked(Request::Weather(index as u32), format!("Asked for {name}."))
+            // Forced the way the title keeps it: now and persistent,
+            // the clouds switched at once — the cycle stops instead of
+            // carrying the pick away a minute later.
+            let hash = joaat(name);
+            WEATHER_WANTED.store(hash as u64, Ordering::Relaxed);
+            asked(
+                Request::Native {
+                    hash: SET_WEATHER_TYPE,
+                    args: vec![hash as u64, 1, 1, 0, 0, 2, 0],
+                },
+                format!("Asked for {name}, kept."),
+            )
+        }
+        ("weather.rain", Value::Index(i)) => {
+            let i = i.min(RAIN_MODS.len() - 1);
+            // Rain and snow share the one script modifier: picking rain
+            // lets the snow go first.
+            if WEATHER_SNOW.load(Ordering::Relaxed) != 0 && i != 0 {
+                WEATHER_SNOW.store(0, Ordering::Relaxed);
+            }
+            WEATHER_RAIN.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            match RAIN_MODS[i] {
+                None => {
+                    TC_CLEAR_ARMED.store(true, Ordering::Relaxed);
+                    Ok(Some("The weather decides the rain again.".into()))
                 }
-                Some((None, count)) => Err(format!(
-                    "The title has no weather type named {name} (it has {count} types)."
-                )),
-                None => Err("The title's weather types are not loaded.".into()),
+                Some(module) => {
+                    TC_ARMED.lock().unwrap_or_else(|e| e.into_inner()).replace((joaat(module), 1.0));
+                    Ok(Some(format!("Asked for {module} as the sky's precipitation.")))
+                }
             }
         }
-        ("weather.freeze", Value::Bool(on)) => asked(
-            if on {
-                Request::WeatherFreeze
+        ("weather.wind", Value::Index(i)) => {
+            let i = i.min(WIND_SPEEDS.len() - 1);
+            WEATHER_WIND.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            let speed = WIND_SPEEDS[i];
+            asked(
+                Request::Native {
+                    hash: SET_WIND_SPEED,
+                    args: vec![speed.to_bits() as u64],
+                },
+                if speed < 0.0 {
+                    "The weather decides the wind again.".into()
+                } else {
+                    format!("Asked for a wind of {speed:.0} m/s.")
+                },
+            )
+        }
+        ("weather.snow", Value::Index(i)) => {
+            let i = i.min(SNOW_LEVELS.len());
+            WEATHER_SNOW.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            SNOW_APPLY_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some(if i == 0 {
+                "Asked for the snow to melt — the weather decides again.".into()
             } else {
-                Request::WeatherFree
-            },
-            if on {
-                "Asked for the weather to stay as it is."
-            } else {
-                "Asked for the weather to run again."
+                "Asked for snow — the sky, the level and the wind follow on the game thread.".into()
+            }))
+        }
+        (id, _) if id.starts_with("weather.more.") => {
+            let name = &id["weather.more.".len()..];
+            if !WEATHER_EXTRA.iter().any(|(id, _, _)| *id == name) {
+                return Some(Err("No such weather type.".into()));
             }
-            .into(),
+            let hash = joaat(name);
+            WEATHER_WANTED.store(hash as u64, Ordering::Relaxed);
+            asked(
+                Request::Native {
+                    hash: SET_WEATHER_TYPE,
+                    args: vec![hash as u64, 1, 1, 0, 0, 2, 0],
+                },
+                format!("Asked for {name}, kept."),
+            )
+        }
+        ("weather.freeze", Value::Bool(on)) => {
+            WEATHER_HARD_FROZEN.store(on, Ordering::Relaxed);
+            asked(
+                Request::Native {
+                    hash: SET_WEATHER_TYPE_FROZEN,
+                    args: vec![u64::from(on)],
+                },
+                if on {
+                    "Asked for the weather update to stop — no cycle, no transitions.".into()
+                } else {
+                    "Asked for the weather update to run again.".into()
+                },
+            )
+        }
+        ("weather.keep", Value::Bool(on)) => {
+            WEATHER_KEEP.store(on, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if on {
+                "Keep this weather on: if a mission or the cycle pushes it away, it is forced back.".into()
+            } else {
+                "Keep this weather off.".into()
+            }))
+        }
+        ("weather.lightning", _) => asked(
+            Request::Native {
+                hash: FORCE_LIGHTNING_FLASH,
+                args: vec![],
+            },
+            "Asked for a lightning strike.".into(),
         ),
+        ("weather.normal", _) => {
+            WX_NORMAL_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some("Asked for the game's own weather back — the cycle resumes.".into()))
+        }
         // CptnTrainer
         ("gm.info", _) => asked(Request::Info, "Asked for the runtime info.".into()),
         ("gm.noclip", Value::Bool(on)) => {

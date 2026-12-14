@@ -2740,6 +2740,11 @@ fn run() {
             knobs::take_wheel();
         }
         let open = app.menu.is_open();
+        if open != was_open {
+            // The menu-open slow motion engages or lets go (the world's
+            // half/quarter/paused speed while the menu is up).
+            crate::game::menu_visibility(open);
+        }
         if open && !was_open {
             welcome_once(&mut app.menu);
             diag("menu open");

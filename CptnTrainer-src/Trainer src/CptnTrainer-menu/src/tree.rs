@@ -140,7 +140,11 @@ const SPAWN_MODEL_FIRST: usize = SPAWN_MODEL_FILTERS + 1;
 /// body part pages, in `bodyshape::CONTROLS` group order.
 const BODY_SHAPE: usize = SPAWN_MODEL_FIRST + PEOPLE_MODEL_COUNT;
 const BODY_GROUP_FIRST: usize = BODY_SHAPE + 1;
-pub const MODS: usize = BODY_GROUP_FIRST + crate::game::bodyshape::GROUPS;
+/// Weather & Time > More weather types: the index page and the six
+/// group pages (classic, the four seasons, mission).
+const WX_MORE: usize = BODY_GROUP_FIRST + crate::game::bodyshape::GROUPS;
+const WX_GROUP_FIRST: usize = WX_MORE + 1;
+pub const MODS: usize = WX_GROUP_FIRST + 6;
 
 /// The weapon catalog's category names, in `weapon_catalog.inc` order.
 const WPN_CATS: [&str; WPN_PAGES] = [
@@ -272,6 +276,32 @@ const DRIFT_TIERS: [&str; 5] = ["Tier 1", "Tier 2", "Tier 3", "Tier 4", "Tier 5"
 use crate::game::WEATHER_LABELS as WEATHERS;
 
 const BOOST_MULTS: [&str; 8] = ["Off", "x1.5", "x2", "x3", "x5", "x10", "x25", "x50"];
+const BRAKE_POWERS: [&str; 4] = ["Stock", "x2", "x3", "Instant"];
+const MENU_SLOWMO_MODES: [&str; 4] = ["Off", "Half speed", "Quarter speed", "Paused"];
+const RAIN_NAMES: [&str; 6] = [
+    "Weather Decides",
+    "None",
+    "Drizzle",
+    "Light Rain",
+    "Rain",
+    "Heavy Rain",
+];
+const WIND_NAMES: [&str; 6] = [
+    "Weather Decides",
+    "Calm",
+    "Breeze",
+    "Windy",
+    "Strong",
+    "Gale",
+];
+const SNOW_NAMES: [&str; 6] = [
+    "Off",
+    "Flurries",
+    "Light",
+    "Medium",
+    "Heavy",
+    "Blizzard",
+];
 
 const LAYOUTS: [&str; 3] = ["Base", "New Controller", "New PC"];
 const TOGGLE_STYLES: [&str; 2] = ["ON / OFF", "CheckBox"];
@@ -701,6 +731,29 @@ fn spot_items(which: &str, spots: &[crate::spots::Spot], prefix: &str) -> Vec<It
         .collect()
 }
 
+/// The extended weather types' rows, built once: each of the 133
+/// types beyond the main list becomes an action on its group's page,
+/// its id carrying the type's own name (`weather.more.<id>`).
+fn weather_group_pages() -> &'static [Vec<Item>; 6] {
+    static PAGES: std::sync::OnceLock<[Vec<Item>; 6]> = std::sync::OnceLock::new();
+    PAGES.get_or_init(|| {
+        let mut pages: [Vec<Item>; 6] = Default::default();
+        for &(id, label, group) in crate::game::WEATHER_EXTRA.iter() {
+            if !(1..=6).contains(&group) {
+                continue;
+            }
+            let item_id: &'static str =
+                Box::leak(format!("weather.more.{id}").into_boxed_str());
+            let help: &'static str = Box::leak(
+                format!("{} weather ({id}), forced now and kept.", crate::game::WEATHER_GROUPS[group])
+                    .into_boxed_str(),
+            );
+            pages[group - 1].push(Item::new(item_id, label, help, Kind::Action));
+        }
+        pages
+    })
+}
+
 /// The pages; the first is the main menu.
 pub fn pages() -> Vec<Page> {
     let mut pages = vec![
@@ -881,6 +934,23 @@ pub fn pages() -> Vec<Page> {
                 "[WIP] Fast regen",
                 "Health recharge multiplier x10.",
             ),
+            toggle(
+                "player.super_jump",
+                "Super jump",
+                "Jumps climb to the height below. You cannot be hurt or knocked down from the take-off until a second after landing, and you land on your feet.",
+            ),
+            Item::new(
+                "player.jump_height",
+                "Jump height",
+                "How high a super jump goes, in metres (a normal jump is about one).",
+                Kind::Number {
+                    min: 2.0,
+                    max: 50.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: " m",
+                },
+            ),
         ],
     };
     pages[LUCIA_STATS] = Page {
@@ -1012,6 +1082,11 @@ pub fn pages() -> Vec<Page> {
                 "Spawn vehicle",
                 "Pick a kind of vehicle to spawn.",
                 SPAWN,
+            ),
+            toggle(
+                "spawn.inside",
+                "Get in after spawn",
+                "You take the driver's seat as soon as the spawned vehicle lands.",
             ),
             toggle(
                 "vehicle.god",
@@ -1148,6 +1223,66 @@ pub fn pages() -> Vec<Page> {
                 "vehicle.doors",
                 "Doors open/shut",
                 "Any door open shuts them all, otherwise they all open — hood and trunk too.",
+            ),
+            Item::new(
+                "vehicle.brake_power",
+                "Brake power",
+                "The brakes bite harder — x2, x3 or instant: the car stops dead the moment you brake.",
+                Kind::Choice(&BRAKE_POWERS),
+            ),
+            Item::new(
+                "vehicle.opacity",
+                "Opacity",
+                "How see-through the current vehicle is — 100% is its own look, lower fades it.",
+                Kind::Number {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            ),
+            Item::new(
+                "vehicle.steer_bias",
+                "Steering bias",
+                "The steering pulled to one side — negative leans left, positive right; applies to the current vehicle.",
+                Kind::Number {
+                    min: -1.0,
+                    max: 1.0,
+                    step: 0.1,
+                    decimals: 1,
+                    suffix: "",
+                },
+            ),
+            action(
+                "vehicle.break_doors",
+                "Break doors off",
+                "Tears every door off the current vehicle.",
+            ),
+            action(
+                "vehicle.stop_dead",
+                "Stop dead",
+                "The vehicle halts on the spot.",
+            ),
+            toggle(
+                "vehicle.burnout",
+                "Burnout",
+                "The vehicle spins its tyres in place, held while on.",
+            ),
+            toggle(
+                "vehicle.no_collision",
+                "No collision",
+                "The current vehicle passes through everything.",
+            ),
+            toggle(
+                "vehicle.invisible",
+                "Invisible vehicle",
+                "The current vehicle cannot be seen.",
+            ),
+            toggle(
+                "vehicle.gravity_off",
+                "No gravity",
+                "The current vehicle floats as if weightless.",
             ),
         ],
     };
@@ -1629,6 +1764,11 @@ pub fn pages() -> Vec<Page> {
                     suffix: "x",
                 },
             ),
+            toggle(
+                "weapons.one_hit",
+                "One-hit kills",
+                "Whatever you shoot dies or wrecks in one hit — the weapon's damage multiplier is forced huge while on.",
+            ),
             action(
                 "weapons.max_ammo",
                 "Ammo max",
@@ -1790,6 +1930,45 @@ pub fn pages() -> Vec<Page> {
                 "Freeze weather",
                 "The weather does not change.",
             ),
+            toggle(
+                "weather.keep",
+                "Keep this weather",
+                "If a mission or the cycle pushes the picked weather away, it is forced back — twice a second.",
+            ),
+            Item::new(
+                "weather.rain",
+                "Rain",
+                "The falling rain, independent of the weather type — the sky's precipitation module, from none to heavy rain.",
+                Kind::Choice(&RAIN_NAMES),
+            ),
+            Item::new(
+                "weather.wind",
+                "Wind",
+                "The wind speed in m/s, independent of the weather type.",
+                Kind::Choice(&WIND_NAMES),
+            ),
+            Item::new(
+                "weather.snow",
+                "Snow",
+                "Snow instead of rain: white pellets in the sky and the game's snow level rising, on a precipitating weather. The level is written straight to the game's own override, validated on this build.",
+                Kind::Choice(&SNOW_NAMES),
+            ),
+            action(
+                "weather.lightning",
+                "Lightning strike",
+                "A lightning flash and thunder, now.",
+            ),
+            action(
+                "weather.normal",
+                "Back to normal weather",
+                "Hands the sky back to the game's own cycle — rain, wind, snow and the freeze are let go too.",
+            ),
+            page(
+                "go.wx_more",
+                "More weather types",
+                "The other 133 types the game loads: the classic list, the four seasons' variants and the mission weathers.",
+                WX_MORE,
+            ),
             Item::new(
                 "time.hour",
                 "Hour",
@@ -1814,6 +1993,57 @@ pub fn pages() -> Vec<Page> {
             ),
         ],
     };
+    pages[WX_MORE] = Page {
+        title: "More weather types",
+        items: vec![
+            page(
+                "go.wx_classic",
+                "Classic",
+                "The older weather types the game still has (GTA V style), Sandstorm among them.",
+                WX_GROUP_FIRST,
+            ),
+            page(
+                "go.wx_winter",
+                "Winter",
+                "The winter versions of the weathers, as the game uses them in winter.",
+                WX_GROUP_FIRST + 1,
+            ),
+            page(
+                "go.wx_spring",
+                "Spring",
+                "The spring versions of the weathers.",
+                WX_GROUP_FIRST + 2,
+            ),
+            page(
+                "go.wx_summer",
+                "Summer",
+                "The summer versions of the weathers.",
+                WX_GROUP_FIRST + 3,
+            ),
+            page(
+                "go.wx_autumn",
+                "Autumn",
+                "The autumn versions of the weathers.",
+                WX_GROUP_FIRST + 4,
+            ),
+            page(
+                "go.wx_mission",
+                "Mission weather",
+                "Weathers made for single story missions.",
+                WX_GROUP_FIRST + 5,
+            ),
+        ],
+    };
+    {
+        let groups = weather_group_pages();
+        let names = ["Classic", "Winter", "Spring", "Summer", "Autumn", "Mission weather"];
+        for (i, items) in groups.iter().enumerate() {
+            pages[WX_GROUP_FIRST + i] = Page {
+                title: names[i],
+                items: items.clone(),
+            };
+        }
+    }
     pages[TELEPORT] = Page {
         title: "Teleport",
         items: vec![
@@ -1821,6 +2051,11 @@ pub fn pages() -> Vec<Page> {
                 "teleport.waypoint",
                 "To waypoint",
                 "To the waypoint set on the map.",
+            ),
+            action(
+                "teleport.undo",
+                "Undo last teleport",
+                "Back to where you stood before the last teleport — pressing again jumps you back and forth.",
             ),
             action(
                 "teleport.objective",
@@ -1912,6 +2147,16 @@ pub fn pages() -> Vec<Page> {
                     decimals: 0,
                     suffix: "$",
                 },
+            ),
+            toggle(
+                "player.lock_cash",
+                "Lock cash",
+                "The cash on hand never drops: what you spend is paid back within a second, through the game's own reward path.",
+            ),
+            toggle(
+                "player.lock_bank",
+                "Lock bank",
+                "The bank balance never drops: what you spend, transfer or withdraw is deposited back within a second, through the game's own transaction — never a hand write.",
             ),
             Item::new(
                 "gm.crim_status",
@@ -2244,14 +2489,19 @@ pub fn pages() -> Vec<Page> {
             Item::new(
                 "world.slow_motion",
                 "Slow motion",
-                "The time scale: 1.00x is normal speed, lower is slower.",
+                "The time scale: 1.00x is normal speed, lower is slower, higher is the world's fast forward.",
                 Kind::Number {
                     min: 0.05,
-                    max: 1.0,
+                    max: 2.0,
                     step: 0.05,
                     decimals: 2,
                     suffix: "x",
                 },
+            ),
+            toggle(
+                "world.pause",
+                "Pause game",
+                "The world's time stops entirely — everything freezes in place while the menu keeps working.",
             ),
             toggle("world.moon_gravity", "Moon gravity", "Low gravity."),
             action(
@@ -2491,6 +2741,12 @@ pub fn pages() -> Vec<Page> {
                 "Language",
                 "The menu's tongue. The pages rebuild on the switch; lines not yet translated stay in English.",
                 Kind::Choice(&crate::lang::NAMES),
+            ),
+            Item::new(
+                "menu.slowmo",
+                "Slow motion while open",
+                "The world's speed while the menu is up — half, quarter or fully paused, weapon-wheel style.",
+                Kind::Choice(&MENU_SLOWMO_MODES),
             ),
             Item::new(
                 "menu.visual",

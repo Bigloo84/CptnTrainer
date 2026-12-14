@@ -145,6 +145,7 @@ Yerleşik araçlar:
 - **Noclip** — dünyada serbestçe dolaşın.
   - Klavye kontrolleri.
   - Kumanda desteği: hareket için sol çubuk, dikey hareket için sağ çubuk ve tetikler.
+- **Süper zıplama** — zıplama yüksekliğini bir basamaktan çatıya kadar ayarlayın: oyunun kendi zıplaması yakalanıp yukarı taşınır, iniş yumuşatılır ve düşme hasarı bu süre boyunca engellenir.
 
 #### Vücut şekli
 
@@ -160,6 +161,7 @@ Yerleşik araçlar:
 #### Para yönetimi
 
 - **Nakit bakiye** — gösterilen sayı hedeftir; Enter onu oyunun kendi yerel ödül sistemi üzerinden eşitler.
+- **Cash ve bankayı kilitle** — değerler artık kımıldamaz: oyun ne eklemeye ya da çıkarmaya çalışırsa çalışsın, dondurduğunuz sayı geri konur.
 - **Banka bakiyesi** — **999.999.999 $**'a kadar, oyunun **kendi işlem sistemi** üzerinden yatırılır: belleğe elle hiçbir şey yazılmaz, yani para gerçektir — harcanabilir, ATM'den çekilebilir ve aile birikimlerine aktarılabilir; HUD ve telefon kendiliğinden izler. Enter hesabı gösterilen sayıya tamamlar; **bakiye burada yalnızca yükselir** — elle düşürmek, oyunun yeniden yüklemeye kadar banka işlemlerini reddetmesine yol açan şeyin ta kendisidir, bu yüzden bakiyeyi siz harcadıkça ya da aktardıkça oyunun kendisi düşürür. Hesabın kademe sınırı hikâyeyle birlikte büyür ve yatırma buna uyar. (Eski bir sürüm bakiyenizi elle yazdıysa, kaydı bir kez yeniden yükleyin; hesap yeniden temiz olur.)
 
 ### NPC
@@ -190,6 +192,7 @@ Oyunun tüm kataloğunu kapsayan, 14 kategoriye ayrılmış eksiksiz bir silah y
 - Kataloğun çoğu için yüksek çözünürlüklü silah resimleri.
 - Mevcut bir silahı değiştirirken çakışmaları önlemek için yeni silah verilmeden önce silah yuvaları temizlenir.
 - Mühimmat seçenekleri.
+- **Tek vuruşta öldürme** — vurduğunuz her şey anında ölür: hasar her can havuzunun ötesine itilir, daha ılımlı hasar çarpanının yanında.
 - Silah hasarı seçenekleri.
 
 ### Araç
@@ -220,6 +223,10 @@ Aracınız için her şey tek bir alt menüde:
 - **Drift lastikleri ve Drift seviyesi** — ayarlanabilir şiddette, destekleyen araçlar için arcade drift sürüşü.
 - **En yakın aracı getir** — 60 m içindeki en yakın araç, tekerlekleri üzerinde, önünüze taşınır.
 - **Kapıları aç/kapat** — herhangi bir kapı açıksa hepsi kapanır, aksi halde hepsi açılır — kaput ve bagaj da dahil.
+- **Kapıları sök** — tüm kapılar tek basışla sökülür.
+- **Fren gücü** — frenler daha sert ısırır: Stok / x2 / x3 / Anında, yavaşlama kare kare uygulanır.
+- **Ağırlıksız, Çarpışma yok, Opaklık, Direksiyon sapması** — fizik toggle'ları: süzülen, hayalet, şeffaf ya da bir yana çeken bir araba.
+- **Spawn sonrası içine bin** — araç belirdikten sonra doğrudan sürücü koltuğuna oturursunuz.
 
 ### Işınlanma
 
@@ -235,6 +242,7 @@ Kategoriye göre düzenlenmiş, pakete dahil koordinat listeleri:
 Ek seçenekler:
 
 - **10 kayıtlı konum yuvası** — kendi noktalarınızı kaydedin, yeniden yükleyin ve yeniden adlandırın.
+- **Son ışınlanmayı geri al** — her ışınlanma nerede olduğunuzu hatırlar; tek basış sizi geri götürür.
 - Haritadaki işaretli noktaya ışınlanma.
 - Görev hedefine ışınlanma.
 - İleri fırlama.
@@ -246,6 +254,9 @@ Ek seçenekler:
 - **Bölgeyi temizle** — çevrenizdeki trafiği, yayaları veya her şeyi kaldırın.
 - Günün saati ve dünya hızı.
 - Hava durumu kontrolü.
+- **Menü açıkken ağır çekim** — silah tekerleği tarzı: siz gezinirken dünya yarı ya da çeyrek hızda akar ya da durur (Kapalı / Yarı / Çeyrek / Duraklatılmış).
+- **Eksiksiz hava durumu** — oyunun sahip olduğu 166 hava tipinin tamamı: 33 ana tip artı klasik liste, dört mevsim varyantları ve görev havaları; her biri oyunun tuttuğu şekilde zorlanır (bir dakika sonra kaybolmaz). **Yağmur, rüzgar ve kar tipten bağımsız kontrol edilir** — sıfırdan şiddetliye altı yağmur seviyesi, altı rüzgar hızı, tipiye kadar beş kar seviyesi — artı isteğe bağlı **yıldırım**, **Bu havayı tut** (kendi gökyüzünü dayatan bir görev geri itilir), tam **dondurma** ve döngüyü oyuna geri veren **normale dön**.
+- **Dünya hızı x2'ye kadar ya da tam duraklatma** — dünyanın zamanı, kaplumbağadan iki katına, ya da tamamen durmuş.
 - Trafiği ve yayaları devre dışı bırakma.
 - Ay yerçekimi.
 - Haritayı aç.
