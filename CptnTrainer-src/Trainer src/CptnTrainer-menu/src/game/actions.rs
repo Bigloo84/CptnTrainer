@@ -570,6 +570,12 @@ static RAIN_FALLING: Mutex<Vec<([u64; 2], f32, u64)>> = Mutex::new(Vec::new());
 /// the split is made once each (Kerosene's way).
 static SBX_ZOMBIE: AtomicBool = AtomicBool::new(false);
 static ZOMBIE_CLEAR: AtomicBool = AtomicBool::new(false);
+/// The vehicle gun's boosts: (vehicle, velocity, the frame the hold
+/// ends) — the velocity set every frame for a third of a second so the
+/// physics world keeps it (Kerosene's 0.3 s).
+static GUN_BOOSTS: Mutex<Vec<([u64; 2], [f32; 3], u64)>> = Mutex::new(Vec::new());
+/// What the gun fired, kept to twenty — the oldest deleted past it.
+static GUN_FIRED: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 static ZOMBIE_SEEN: Mutex<Vec<([u64; 2], bool)>> = Mutex::new(Vec::new());
 /// The ragdoll gun's downed peds: (handle, health before, get-up frame).
 static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
@@ -1075,6 +1081,11 @@ struct ObjSpawnJob {
 struct VehSpawnJob {
     state: SpawnState,
     frame0: u64,
+    /// 0 the rain's, 1 the vehicle gun's — the gun's keeps the aim the
+    /// shot had, the boost flies it that way (Kerosene's launch).
+    kind: u8,
+    aim: [f32; 3],
+    speed: f32,
 }
 static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
 static VEH_SPAWN_JOBS: Mutex<Vec<VehSpawnJob>> = Mutex::new(Vec::new());
@@ -9900,6 +9911,31 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
                 *falling = keep;
             }
+            // ---- the vehicle gun's boosts: the velocity held for a
+            // third of a second, every frame — a create just made is
+            // not in the physics world yet ----
+            {
+                let mut boosts = GUN_BOOSTS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut keep = Vec::with_capacity(boosts.len());
+                for &(v, vel, until) in boosts.iter() {
+                    if frame > until {
+                        continue;
+                    }
+                    let vxy = u64::from(vel[0].to_bits()) | (u64::from(vel[1].to_bits()) << 32);
+                    let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[v[0], v[1], 0]) };
+                    let _ = unsafe {
+                        self.native(SET_ENTITY_VELOCITY, &[v[0], v[1], vxy, u64::from(vel[2].to_bits())])
+                    };
+                    keep.push((v, vel, until));
+                }
+                *boosts = keep;
+                // The fired are kept to twenty, the oldest removed.
+                let mut fired = GUN_FIRED.lock().unwrap_or_else(|e| e.into_inner());
+                while fired.len() > 20 {
+                    let old = fired.remove(0);
+                    unsafe { self.spooner_delete(old) };
+                }
+            }
             // ---- the rains' keep cap: thirty each, the oldest removed ----
             for made in [&RAIN_CAR_MADE, &RAIN_PED_MADE] {
                 let mut list = made.lock().unwrap_or_else(|e| e.into_inner());
@@ -10180,7 +10216,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// vspawn writes them): model, three zeros with -1 in the fourth's
     /// high half, the position across two cells, the heading, the
     /// 0x10100 flags, -1.0 high in the eleventh, the token last.
-    fn post_vehicle_spawn(&self, key: u64, pos: [f32; 3], heading: f32, frame: u64) {
+    fn post_vehicle_spawn(&self, key: u64, pos: [f32; 3], heading: f32, frame: u64, kind: u8, aim: [f32; 3], speed: f32) {
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(VEHICLE_TASK), move |ctx| {
             let result = (|| {
@@ -10239,6 +10275,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             .push(VehSpawnJob {
                 state: SpawnState::Submitting(rx),
                 frame0: frame,
+                kind,
+                aim,
+                speed,
             });
     }
 
@@ -10256,7 +10295,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         let mut keep = Vec::new();
         for job in std::mem::take(&mut *jobs) {
-            let VehSpawnJob { state, frame0 } = job;
+            let VehSpawnJob {
+                state,
+                frame0,
+                kind,
+                aim,
+                speed,
+            } = job;
             if frame.wrapping_sub(frame0) > 300 {
                 log("rain: a vehicle spawn timed out (300 frames)");
                 continue;
@@ -10271,6 +10316,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 waiting: None,
                             },
                             frame0,
+                            kind,
+                            aim,
+                            speed,
                         });
                     }
                     Ok(Err(e)) => log(&format!("rain: {e}")),
@@ -10278,6 +10326,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         keep.push(VehSpawnJob {
                             state: SpawnState::Submitting(rx),
                             frame0,
+                            kind,
+                            aim,
+                            speed,
                         });
                     }
                     Err(TryRecvError::Disconnected) => log("rain: a vehicle submit never answered"),
@@ -10311,18 +10362,49 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             let _ = unsafe {
                                 self.native(SET_ENTITY_AS_MISSION_ENTITY, &[veh[0], veh[1], 1, 1])
                             };
-                            RAIN_CAR_MADE
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(veh);
-                            if let Ok(here) = unsafe { self.native(GET_ENTITY_COORDS, &[veh[0], veh[1], 0]) } {
-                                let z = f32::from_bits(here[1] as u32);
-                                RAIN_FALLING
+                            if kind == 1 {
+                                // The vehicle gun's: turned the way the
+                                // shot looked and thrown along it — the
+                                // velocity held a third of a second in
+                                // the boost list: a create just made is
+                                // not in the physics world yet and one
+                                // set is sometimes lost (their lesson).
+                                // The rotations are radians on this
+                                // build (the spooner's notes) — the
+                                // nose the way the shot looked.
+                                let flat = (aim[0] * aim[0] + aim[1] * aim[1]).sqrt().max(0.001);
+                                let pitch = aim[2].atan2(flat);
+                                let yaw = (-aim[0]).atan2(aim[1]);
+                                let rxy = u64::from((-pitch).to_bits()) | (u64::from(0.0f32.to_bits()) << 32);
+                                let _ = unsafe {
+                                    self.native(
+                                        SET_ENTITY_ROTATION,
+                                        &[veh[0], veh[1], rxy, u64::from(yaw.to_bits()), 2, 1],
+                                    )
+                                };
+                                GUN_BOOSTS
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push((veh, z, frame + 300));
+                                    .push((veh, [aim[0] * speed, aim[1] * speed, aim[2] * speed], frame + 18));
+                                GUN_FIRED
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(veh);
+                                log("sandbox: a vehicle is fired");
+                            } else {
+                                RAIN_CAR_MADE
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(veh);
+                                if let Ok(here) = unsafe { self.native(GET_ENTITY_COORDS, &[veh[0], veh[1], 0]) } {
+                                    let z = f32::from_bits(here[1] as u32);
+                                    RAIN_FALLING
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((veh, z, frame + 300));
+                                }
+                                log("rain: a vehicle is falling");
                             }
-                            log("rain: a vehicle is falling");
                         }
                         continue;
                     }
@@ -10372,6 +10454,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             waiting,
                         },
                         frame0,
+                        kind,
+                        aim,
+                        speed,
                     });
                 }
             }
@@ -11498,7 +11583,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             };
             // The money gun only needs the spot — the other guns need
             // the thing the shot hit.
-            if ent[0] == 0 && mode != 5 {
+            if ent[0] == 0 && mode != 5 && mode != 8 {
                 return;
             }
             match mode {
@@ -11534,6 +11619,36 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL_SBX, &[ent[0], ent[1], 1]) };
                         let _ = unsafe { self.native(TASK_KNOCKED_OUT, &[ent[0], ent[1], 0, 0]) };
                         SBX_DOWNED.lock().unwrap_or_else(|e| e.into_inner()).push((ent[0], ent[1], hp, frame + 180));
+                    }
+                }
+                8 => {
+                    // Vehicle gun: a vehicle made ahead of the camera
+                    // and thrown the way it looks. The spawn machine
+                    // takes a few frames, so a shot is a launch order,
+                    // not a projectile — the rate the machine can do.
+                    let busy = VEH_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    if busy < 2 {
+                        if let Some((cam, fwd)) = unsafe { self.sbx_cam() } {
+                            let keys: Vec<u64> = crate::vehicles::VEHICLES
+                                .iter()
+                                .filter(|v| v.kind != "Boats" && v.kind != "Trailers & Trains")
+                                .map(|v| crate::peds::model_key(v.model))
+                                .collect();
+                            if !keys.is_empty() {
+                                let (r1, _) = sbx_random01(frame, 0xBE61);
+                                let key = keys[(r1 * keys.len() as f32) as usize % keys.len()];
+                                // Nine metres ahead of the camera: clear
+                                // of you and of your vehicle (their own
+                                // distance).
+                                let pos = [
+                                    cam[0] + fwd[0] * 9.0,
+                                    cam[1] + fwd[1] * 9.0,
+                                    cam[2] + fwd[2] * 9.0,
+                                ];
+                                let heading = (-fwd[0]).atan2(fwd[1]);
+                                self.post_vehicle_spawn(key, pos, heading, frame, 1, fwd, 55.0);
+                            }
+                        }
                     }
                 }
                 6 => {
@@ -11754,7 +11869,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     let dist = 40.0 * r3.sqrt();
                     let heading = r4 * std::f32::consts::TAU - std::f32::consts::PI;
                     let pos = [at[0] + ang.cos() * dist, at[1] + ang.sin() * dist, at[2] + 40.0];
-                    self.post_vehicle_spawn(key, pos, heading, frame);
+                    self.post_vehicle_spawn(key, pos, heading, frame, 0, [0.0; 3], 0.0);
                 }
             }
             if ped && frame >= RAIN_PED_NEXT.load(Ordering::Relaxed) && busy < 3 {
@@ -19729,7 +19844,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             }))
         }
         ("sbx.gun", Value::Index(i)) => {
-            let i = i.min(7);
+            let i = i.min(8);
             SBX_GUN.store(i, Ordering::Relaxed);
             crate::settings::save_current();
             Ok(Some(match i {
@@ -19740,6 +19855,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 5 => "Money gun: cash drops where your shots land — pick it up.".into(),
                 6 => "Slingshot gun: what you shoot is thrown the way you look.".into(),
                 7 => "Teleport gun: a shot takes you to what it hits, once a second.".into(),
+                8 => "Vehicle gun: every shot fires a vehicle the way you look.".into(),
                 _ => "The fun guns are off.".into(),
             }))
         }

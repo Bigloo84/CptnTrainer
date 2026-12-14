@@ -306,7 +306,7 @@ const DENSITY_NAMES: [&str; 7] = [
     "x2",
 ];
 const GRAVITY_NAMES: [&str; 4] = ["Normal", "Low", "Very Low", "None"];
-const SBX_GUN_NAMES: [&str; 8] = ["Off", "Freeze", "Gravity", "Ragdoll", "Delete", "Money", "Slingshot", "Teleport"];
+const SBX_GUN_NAMES: [&str; 9] = ["Off", "Freeze", "Gravity", "Ragdoll", "Delete", "Money", "Slingshot", "Teleport", "Vehicle"];
 const SEA_NAMES: [&str; 9] = [
     "Normal",
     "+2 m",
