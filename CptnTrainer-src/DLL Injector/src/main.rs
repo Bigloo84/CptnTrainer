@@ -450,7 +450,8 @@ const EXCLUDED: &[&str] = &[
 /// Whether `exe` is on the picker's exclusion list.
 fn excluded(exe: &str) -> bool {
     let exe = exe.to_lowercase();
-    EXCLUDED.contains(&exe.as_str())
+    // A launcher is never the game — no list needed, the name says it.
+    exe.contains("launcher") || EXCLUDED.contains(&exe.as_str())
 }
 
 /// Whether `exe` is one of the picker's favorites.
@@ -994,6 +995,17 @@ fn mods_carrying_exes(dir: &Path) -> Vec<String> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")) != Some(true) {
+            continue;
+        }
+        // A launcher is never the game: whatever it advertises, the
+        // trainer has no business loading there — it must not even be
+        // named as a carrier.
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_lowercase().contains("launcher"))
+            .unwrap_or(false)
+        {
             continue;
         }
         if std::fs::read(&path)
