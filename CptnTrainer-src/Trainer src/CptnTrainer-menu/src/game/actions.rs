@@ -553,6 +553,31 @@ static SBX_QUAKE_ARMED: AtomicBool = AtomicBool::new(false);
 /// pending restores.
 static SBX_LOWGRAV_SET: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static SBX_GUN_RESTORE: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+/// The mod item catalog, walked once a session (the walk is seconds
+/// of reads — never twice).
+static VSHOP_CATALOG: Mutex<Option<Vec<crate::game::vehmods::CatalogItem>>> = Mutex::new(None);
+/// The paint catalog being built: the hashes the walk found, the
+/// index the native probing reached, the finished paints. Primary,
+/// secondary, third — the RGB the game answers for each.
+static VSHOP_PAINTS: Mutex<(Vec<u32>, usize, Vec<(u32, u32, u8, u8, u8)>)> =
+    Mutex::new((Vec::new(), 0, Vec::new()));
+/// The paint catalog's state: 0 not started, 1 building, 2 ready, -1 unreadable.
+static VSHOP_PAINT_STATE: AtomicU64 = AtomicU64::new(0);
+/// The car's own paint the first time the shop changes it: the items
+/// the four paint slots wore (0 unknown), for Restore.
+static PAINT_ORIGINAL: Mutex<([u64; 2], [u32; 4], bool)> = Mutex::new(([0, 0], [0; 4], false));
+
+/// The mod shop's pending fit checks: what should show in a slot a
+/// moment after the fit (Kerosene's 0.4 s — twenty-four frames).
+static VSHOP_PENDING: Mutex<Vec<([u64; 2], u32, u32, u64, bool)>> = Mutex::new(Vec::new());
+/// What the shop changed on the current car, as it was before — the
+/// Back to Stock memory (slot, item that was there, 0 for empty).
+static VSHOP_STOCK: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// The car the stock memory belongs to.
+static VSHOP_STOCK_CAR: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+/// The inspection's throttle: the slot lists are re-read at most once
+/// a second, and never while a fit batch is mid-air.
+static VSHOP_INSPECTED_AT: AtomicU64 = AtomicU64::new(0);
 /// The dash/ejector one-shots.
 static SBX_DASH_ARMED: AtomicBool = AtomicBool::new(false);
 static SBX_EJECT_ARMED: AtomicBool = AtomicBool::new(false);
@@ -2717,6 +2742,12 @@ const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
 const SET_ENTITY_COORDS_NO_OFFSET_SBX: u64 = 0x53E2_5C7A_DC65_CCAE;
 const GET_ENTITY_COORDS_SBX: u64 = 0x6C66_0BB2_5792_A0F9;
+/// The mod shop's natives: read a slot, fit an item, take one off
+/// (Kerosene's vehshop.cpp — the fit takes the item in four cells, the
+/// trailing zero their notes describe).
+const VSHOP_GET_SLOT: u64 = 0x5F92_5840_40AF_FA8B;
+const VSHOP_FIT: u64 = 0xF8D9_720A_B963_3C40;
+const VSHOP_REMOVE: u64 = 0xBAF4_5734_DD93_7C4E;
 const SHAPE_TEST_LOS: u64 = 0x5CE1_AA79_C886_F927;
 const SHAPE_TEST_RESULT: u64 = 0xAEF7_04E2_1217_5383;
 /// The shot test and the aimed-at entity.
@@ -9680,6 +9711,544 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
+    /// The catalog, walked once and kept: the fits' def lookups and
+    /// the paint probing both read it.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_catalog(&self) -> Vec<crate::game::vehmods::CatalogItem> {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            {
+                let cached = VSHOP_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = cached.as_ref() {
+                    return c.clone();
+                }
+            }
+            let cat = crate::game::vehmods::catalog(self.base);
+            if !cat.is_empty() {
+                *VSHOP_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(cat.clone());
+            }
+            cat
+    
+        }
+    }
+
+    /// The paint catalog's builder: a few hundred native probes a
+    /// frame until every candidate answered — the game's own RGB
+    /// reader, the slot native beside it (Kerosene's exact method).
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_paint_tick(&self) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let state = VSHOP_PAINT_STATE.load(Ordering::Relaxed);
+            if state == 0 {
+                // Start: the candidates are the catalog's paint-slotted
+                // items plus whatever the trait table calls a paint.
+                VSHOP_PAINT_STATE.store(1, Ordering::Relaxed);
+                let cat = unsafe { self.vshop_catalog() };
+                if cat.is_empty() {
+                    VSHOP_PAINT_STATE.store((-1i64) as u64, Ordering::Relaxed);
+                    log("mod shop: the item catalog does not read: no paint matching");
+                    return;
+                }
+                let mut hashes = Vec::new();
+                for c in &cat {
+                    if crate::game::vehmods::is_paint_slot(c.slot) {
+                        hashes.push(c.hash);
+                    }
+                }
+                log(&format!("mod shop: paint catalog: {} candidates to probe", hashes.len()));
+                let mut p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
+                p.0 = hashes;
+                p.1 = 0;
+            } else if state == 1 {
+                let mut p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut n = 0;
+                while n < 200 && p.1 < p.0.len() {
+                    let hash = p.0[p.1];
+                    p.1 += 1;
+                    n += 1;
+                    // The game's own colour reader: (item, &r, &g, &b) —
+                    // false means no colour, not a purchasable paint.
+                    let mut r = 0u64;
+                    let mut g = 0u64;
+                    let mut b = 0u64;
+                    // SAFETY: as above; the three buffers outlive the call.
+                    let ok = unsafe {
+                        self.native(
+                            crate::game::vehmods::PAINT_RGB_NATIVE,
+                            &[
+                                u64::from(hash),
+                                &mut r as *mut u64 as u64,
+                                &mut g as *mut u64 as u64,
+                                &mut b as *mut u64 as u64,
+                            ],
+                        )
+                    };
+                    if ok.map(|res| res[0] & 0xFF).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    // SAFETY: as above.
+                    let slot = unsafe {
+                        self.native(crate::game::vehmods::MOD_ITEM_SLOT_NATIVE, &[u64::from(hash)])
+                    }
+                    .map(|res| res[0] as u32)
+                    .unwrap_or(0);
+                    if !crate::game::vehmods::is_paint_slot(slot) {
+                        continue;
+                    }
+                    let byte = |v: u64| -> u8 { (v as i64).clamp(0, 255) as u8 };
+                    p.2.push((hash, slot, byte(r), byte(g), byte(b)));
+                }
+                if p.1 >= p.0.len() {
+                    let count = p.2.len();
+                    VSHOP_PAINT_STATE.store(2, Ordering::Relaxed);
+                    log(&format!("mod shop: paint catalog ready — {count} paints"));
+                    crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
+                }
+            }
+    
+        }
+    }
+
+    /// The nearest paint in a slot to an RGB (the catalog's exact
+    /// distance: the sum of squared channels).
+    fn vshop_nearest_paint(&self, slot: u32, r: u8, g: u8, b: u8) -> Option<(u32, u8, u8, u8)> {
+        let p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(u32, u8, u8, u8)> = None;
+        let mut bestd = i64::MAX;
+        for &(hash, sl, pr, pg, pb) in p.2.iter() {
+            if sl != slot {
+                continue;
+            }
+            let (dr, dg, db) = ((pr as i64) - (r as i64), (pg as i64) - (g as i64), (pb as i64) - (b as i64));
+            let d = dr * dr + dg * dg + db * db;
+            if d < bestd {
+                bestd = d;
+                best = Some((hash, pr, pg, pb));
+                if d == 0 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The custom paint application: both slots, live on every slider
+    /// move. The car's own paint is remembered the first time, so
+    /// Restore puts it back (Kerosene's exact semantics, the secondary
+    /// falling back to its alternative slot).
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_paint_apply(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            if VSHOP_PAINT_STATE.load(Ordering::Relaxed) != 2 {
+                log("mod shop: the paint catalog is still being read — a moment");
+                return;
+            }
+            let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+                return;
+            };
+            // The original, once per car.
+            {
+                let mut orig = PAINT_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
+                if orig.0 != veh || !orig.2 {
+                    let mut items = [0u32; 4];
+                    let slots = [
+                        crate::game::vehmods::SLOT_PRIMARY,
+                        crate::game::vehmods::SLOT_SECONDARY,
+                        crate::game::vehmods::SLOT_THIRD,
+                        crate::game::vehmods::SLOT_SECONDARY_ALT,
+                    ];
+                    for (i, sl) in slots.iter().enumerate() {
+                        items[i] = self
+                            .native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(*sl)])
+                            .ok()
+                            .map(|r| r[0] as u32)
+                            .filter(|&v| v != *sl)
+                            .unwrap_or(0);
+                    }
+                    *orig = (veh, items, true);
+                }
+            }
+            let rgb: Vec<u8> = crate::vehshop::PAINT_CHANNELS
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).min(255) as u8)
+                .collect();
+            // Primary in PAINT1, secondary in PAINT2 with its alternative
+            // as the fallback (the car decides which it wears).
+            let jobs = [
+                (crate::game::vehmods::SLOT_PRIMARY, rgb[0], rgb[1], rgb[2]),
+                (crate::game::vehmods::SLOT_SECONDARY, rgb[3], rgb[4], rgb[5]),
+            ];
+            for (slot, r, g, b) in jobs {
+                let Some((hash, ..)) = self.vshop_nearest_paint(slot, r, g, b).or_else(|| {
+                    if slot == crate::game::vehmods::SLOT_SECONDARY {
+                        self.vshop_nearest_paint(crate::game::vehmods::SLOT_SECONDARY_ALT, r, g, b)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                unsafe { self.vshop_fit(slot, hash, frame) };
+            }
+    
+        }
+    }
+
+    /// Restore the car's own paint, exactly as remembered.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_paint_restore(&self, frame: u64) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        let orig = *PAINT_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
+        if orig.0 != veh || !orig.2 {
+            log("mod shop: no paint remembered for this car");
+            return;
+        }
+        let slots = [
+            crate::game::vehmods::SLOT_PRIMARY,
+            crate::game::vehmods::SLOT_SECONDARY,
+            crate::game::vehmods::SLOT_THIRD,
+            crate::game::vehmods::SLOT_SECONDARY_ALT,
+        ];
+        for (i, sl) in slots.iter().enumerate() {
+            if orig.1[i] != 0 {
+                unsafe { self.vshop_fit(*sl, orig.1[i], frame) };
+            }
+        }
+        log("mod shop: the car's own paint is back");
+    }
+
+    /// The mod shop, game-thread side: the menu's requests are done
+    /// inside the pump, the fits checked a moment later, and what the
+    /// pages show published through the shared state.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread; the
+        // natives and the internal calls are the mod shop's own, the
+        // internal ones behind the vehguard.
+        unsafe {
+            // ---- the deferred fit checks (Kerosene's 0.4 s) ----
+            {
+                let mut pending = VSHOP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                let mut keep = Vec::with_capacity(pending.len());
+                for &(veh, slot, item, at, added) in pending.iter() {
+                    if frame < at {
+                        keep.push((veh, slot, item, at, added));
+                        continue;
+                    }
+                    let wearing = self.native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(slot)])
+                        .map(|r| r[0] as u32)
+                        .unwrap_or(0);
+                    if wearing == item {
+                        crate::vehshop::LAST_FIT.store(1, Ordering::Relaxed);
+                        // The page's "wearing" follows at once, not at
+                        // the next inspect.
+                        let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(idx) = shared.slots.iter().position(|sl| *sl == slot) {
+                            if idx < shared.fitted.len() {
+                                shared.fitted[idx] = item;
+                                crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        drop(shared);
+                    } else if !added {
+                        // The native refused it — the game's own add
+                        // routine, once (no kit check: parts of other
+                        // kits fit that way).
+                        if let Some(info) = self.vshop_info(veh) {
+                            if let Some(def) = self.vshop_find_def(item) {
+                                let ok = crate::game::vehmods::add_part(self.base, &info, def);
+                                if ok {
+                                    keep.push((veh, slot, item, frame + 24, true));
+                                    continue;
+                                }
+                            }
+                        }
+                        crate::vehshop::LAST_FIT.store((-1i32) as u32, Ordering::Relaxed);
+                        log("mod shop: the part did not take");
+                    } else {
+                        crate::vehshop::LAST_FIT.store((-1i32) as u32, Ordering::Relaxed);
+                        log("mod shop: the part did not take even through the game's own add");
+                    }
+                }
+                *pending = keep;
+            }
+            // ---- the paint catalog, a few hundred probes a frame ----
+            if frame.is_multiple_of(2) {
+                self.vshop_paint_tick();
+            }
+            // ---- the paint asks ----
+            if crate::vehshop::PAINT_RESTORE_ASKED.swap(false, Ordering::Relaxed) {
+                self.vshop_paint_restore(frame);
+            }
+            if crate::vehshop::PAINT_ASKED.swap(false, Ordering::Relaxed) {
+                self.vshop_paint_apply(frame);
+            }
+            // ---- the menu's requests ----
+            for req in crate::vehshop::take_requests() {
+                match req {
+                    crate::vehshop::Request::Inspect => {
+                        if frame >= VSHOP_INSPECTED_AT.load(Ordering::Relaxed) + 30 {
+                            VSHOP_INSPECTED_AT.store(frame, Ordering::Relaxed);
+                            self.vshop_inspect();
+                        }
+                    }
+                    crate::vehshop::Request::Fit { slot, item } => {
+                        self.vshop_fit(slot, item, frame);
+                    }
+                    crate::vehshop::Request::Remove { slot } => {
+                        self.vshop_remove(slot, frame);
+                    }
+                    crate::vehshop::Request::FullUpgrade => {
+                        self.vshop_full_upgrade(frame);
+                    }
+                    crate::vehshop::Request::BackToStock => {
+                        self.vshop_back_to_stock(frame);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The current vehicle's handle: the one the player sits in, zero
+    /// on foot.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_vehicle(&self) -> Option<[u64; 2]> {
+        // SAFETY: forwarded from the caller's contract.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok().filter(|r| r[0] != 0)?;
+        unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
+            .ok()
+            .filter(|r| r[0] != 0)
+            .map(|r| [r[0], r[1]])
+    }
+
+    /// The car's mod component info, through the vehguarded internals.
+    unsafe fn vshop_info(&self, veh: [u64; 2]) -> Option<crate::game::vehmods::Info> {
+        // SAFETY: forwarded from the caller's contract.
+        unsafe { crate::game::vehmods::inspect(self.base, veh) }
+    }
+
+    /// The item definition of a hash in the game's catalog — the
+    /// add-part path's argument.
+    unsafe fn vshop_find_def(&self, item: u32) -> Option<usize> {
+        unsafe { self.vshop_catalog() }
+            .into_iter()
+            .find(|c| c.hash == item)
+            .map(|c| c.def)
+    }
+
+    /// Reads the car end to end and publishes it: the slots the game
+    /// lists, the parts each accepts, what each wears.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_inspect(&self) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            *shared = crate::vehshop::CarState::default();
+            return;
+        };
+        let Some(info) = (unsafe { self.vshop_info(veh) }) else {
+            let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            *shared = crate::vehshop::CarState::default();
+            return;
+        };
+        if info.ecs == 0 || info.comp_c1e == 0 {
+            let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            *shared = crate::vehshop::CarState::default();
+            return;
+        }
+        // SAFETY: as above.
+        let slots = unsafe { crate::game::vehmods::slot_list(self.base, &info) };
+        let mut parts = Vec::with_capacity(slots.len());
+        let mut fitted = Vec::with_capacity(slots.len());
+        for &slot in &slots {
+            parts.push(unsafe { crate::game::vehmods::slot_parts(self.base, &info, slot) });
+            // The slot's own reader first (the component's truth), the
+            // native where it cannot say.
+            let mut item = unsafe { crate::game::vehmods::slot(self.base, &info, slot) };
+            if item == 0 {
+                item = unsafe {
+                    self.native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(slot)])
+                }
+                .map(|r| r[0] as u32)
+                .unwrap_or(0);
+                // The native keeps its argument when it cannot answer:
+                // that is unknown, not an item.
+                if item == slot {
+                    item = 0;
+                }
+            }
+            fitted.push(item);
+        }
+        let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.vehicle = veh;
+        shared.readable = true;
+        shared.kit = crate::game::vehmods::kit(&info);
+        shared.slots = slots;
+        shared.parts = parts;
+        shared.fitted = fitted;
+        crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    /// Remembers what a slot wears before the shop changes it — once a
+    /// slot: the original is what Back to Stock means.
+    fn vshop_remember(&self, veh: [u64; 2], slot: u32, item: u32) {
+        let mut car = VSHOP_STOCK_CAR.lock().unwrap_or_else(|e| e.into_inner());
+        if *car != veh {
+            *car = veh;
+            VSHOP_STOCK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        drop(car);
+        let mut stock = VSHOP_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !stock.iter().any(|(s, _)| *s == slot) {
+            stock.push((slot, item));
+        }
+    }
+
+    /// One fit, the mod shop's way: what's there off first, the new one
+    /// on, the check queued.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_fit(&self, slot: u32, item: u32, frame: u64) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        let cur = unsafe {
+            self.native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(slot)])
+        }
+        .map(|r| r[0] as u32)
+        .unwrap_or(0);
+        let cur = if cur == slot { 0 } else { cur };
+        self.vshop_remember(veh, slot, cur);
+        if cur == item {
+            return;
+        }
+        if cur != 0 {
+            // SAFETY: as above.
+            let _ = unsafe { self.native(VSHOP_REMOVE, &[veh[0], veh[1], u64::from(cur)]) };
+        }
+        // SAFETY: as above; the fit's third cell is the zero their
+        // notes describe.
+        let _ = unsafe { self.native(VSHOP_FIT, &[veh[0], veh[1], u64::from(item), 0]) };
+        VSHOP_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((veh, slot, item, frame + 24, false));
+    }
+
+    /// Takes off what a slot wears.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_remove(&self, slot: u32, frame: u64) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        let cur = unsafe {
+            self.native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(slot)])
+        }
+        .map(|r| r[0] as u32)
+        .unwrap_or(0);
+        if cur == 0 || cur == slot {
+            return;
+        }
+        self.vshop_remember(veh, slot, cur);
+        // SAFETY: as above.
+        let _ = unsafe { self.native(VSHOP_REMOVE, &[veh[0], veh[1], u64::from(cur)]) };
+        let _ = frame;
+    }
+
+    /// Full Upgrade: in every performance slot, the highest Stage or
+    /// Level the parts' names say — the last listed only when the
+    /// names don't. The looks are not touched (Kerosene's rule).
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_full_upgrade(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            // The performance slots by name: the generated table's group 0.
+            let shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = Vec::new();
+            for (idx, &slot) in shared.slots.iter().enumerate() {
+                let is_perf = crate::vehshop::slot_info(slot)
+                    .map(|(g, _)| g == 0)
+                    .unwrap_or(false);
+                if !is_perf {
+                    continue;
+                }
+                let Some(parts) = shared.parts.get(idx) else {
+                    continue;
+                };
+                if parts.is_empty() {
+                    continue;
+                }
+                // The highest stage by name: "Stage 3" beats "Stage 2",
+                // "Level 4" beats both lower ones; no number at all means
+                // the list's own order speaks.
+                let mut best: Option<(i64, usize)> = None;
+                for (i, p) in parts.iter().enumerate() {
+                    let name = crate::vehshop::part_name(*p).unwrap_or("");
+                    let mut stage = -1i64;
+                    for key in ["Stage ", "Level ", "stage ", "level "] {
+                        if let Some(pos) = name.find(key) {
+                            let digits: String = name[pos + key.len()..]
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if let Ok(n) = digits.parse::<i64>() {
+                                stage = n;
+                            }
+                        }
+                    }
+                    let score = if stage >= 0 { stage } else { i as i64 };
+                    if best.map_or(true, |(b, _)| score > b) {
+                        best = Some((score, i));
+                    }
+                }
+                if let Some((_, i)) = best {
+                    jobs.push((slot, parts[i]));
+                }
+            }
+            let total = jobs.len();
+            drop(shared);
+            let mut done = 0;
+            for (slot, item) in jobs {
+                unsafe { self.vshop_fit(slot, item, frame) };
+                done += 1;
+            }
+            log(&format!("mod shop: full upgrade — {done} of {total} performance slots fitting"));
+    
+        }
+    }
+
+    /// Back to Stock: everything the shop changed, back as it was.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_back_to_stock(&self, frame: u64) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        let car = *VSHOP_STOCK_CAR.lock().unwrap_or_else(|e| e.into_inner());
+        if car != veh {
+            log("mod shop: nothing remembered for this car");
+            return;
+        }
+        let stock = VSHOP_STOCK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let n = stock.len();
+        for (slot, item) in stock {
+            if item != 0 {
+                unsafe { self.vshop_fit(slot, item, frame) };
+            } else {
+                unsafe { self.vshop_remove(slot, frame) };
+            }
+        }
+        // The memory is spent: a second press is not a time machine.
+        VSHOP_STOCK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        log(&format!("mod shop: back to stock — {n} slots restored"));
+    }
+
     /// The player's own handle and position for the sandbox's scans.
     unsafe fn sbx_me(&self) -> Option<([u64; 2], [f32; 3])> {
         // SAFETY: forwarded from this function's contract.
@@ -13979,6 +14548,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.freeze_tick(frame) });
         // SAFETY: as above; the sandbox's toys on their own paces.
         timed!(REGION_MACHINES, unsafe { self.sandbox_tick(frame) });
+        // SAFETY: as above; the mod shop's requests and fit checks.
+        timed!(REGION_MACHINES, unsafe { self.vshop_tick(frame) });
         // SAFETY: as above; the brake power's per-frame scaling.
         timed!(REGION_MACHINES, unsafe { self.brake_tick(frame) });
         // SAFETY: as above; the super jump's per-frame flight.

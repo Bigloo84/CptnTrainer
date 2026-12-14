@@ -266,6 +266,15 @@ Options supplémentaires :
 - Révéler la carte.
 - Options de monde supplémentaires.
 
+### Atelier tuning
+
+Dans `Véhicule → Atelier tuning` — le port de la recherche Kerosene, piloté par le composant mod du jeu (chaque appel interne vérifié octet par octet sur le build 1.0.2.1 et protégé contre les exceptions ; un mauvais build ferme l'atelier plutôt que de deviner).
+
+- **Chaque slot du véhicule, chaque pièce que le jeu liste** — moteur, freins, boîte, suspension, carrosserie, roues, feux, plaques, équipement police et plus, chaque pièce par son vrai nom (23 298 pièces nommées depuis les fichiers du jeu), montée **en direct** avec gauche/droite comme le fait l'atelier : ce qui est là sort, la nouvelle entre, et la pose est vérifiée un instant après — une pièce que la native refuse est retentée par la routine d'ajout du jeu, donc les pièces d'autres kits passent aussi.
+- **Full upgrade** — le plus haut Stage ou Level dans chaque slot performance, en une pression. Le look ne change pas.
+- **Retour stock** — tout ce que l'atelier a changé sur le véhicule revient exactement comme c'était.
+- **Peinture custom RGB en direct** — couleurs primaire et secondaire en curseurs rouge/vert/bleu, chaque changement matché instantanément sur la plus proche des ~4 000 peintures du jeu et posé ; **Restaurer** remet la peinture que le véhicule portait avant.
+
 ### Sandbox
 
 Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les piétons et véhicules autour de vous sont scannés sur les pools du jeu, et poussés avec l'impulsion native du jeu (scalée par la masse, donc le même chiffre déplace une personne et un camion).

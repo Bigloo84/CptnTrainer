@@ -266,6 +266,15 @@ Ek seçenekler:
 - Haritayı aç.
 - Ek dünya seçenekleri.
 
+### Mod Atölyesi
+
+`Araç → Mod Atölyesi` altında — Kerosene araştırmasının portu, oyunun kendi mod bileşeni üzerinden (her iç çağrı build 1.0.2.1'e karşı bayt bayt doğrulanmış ve istisna korumalı; yanlış bir build tahmin etmek yerine atölyeyi kapalı tutar).
+
+- **Aracın sahip olduğu her slot, oyunun listelediği her parça** — motor, fren, şanzıman, süspansiyon, gövde, jantlar, farlar, plakalar, polis donanımı ve dahası, her parça gerçek adıyla (oyun dosyalarından adlandırılmış 23.298 parça), atölyenin yaptığı gibi sol/sağ ile **canlı** takılır: oradaki çıkar, yenisi takılır ve uyum bir an sonra doğrulanır — fitting native'inin reddettiği parça oyunun kendi ekleme rutiniyle bir kez daha denenir, böylece başka kitlerin parçaları da uyar.
+- **Tam yükseltme** — her performans slotundaki en yüksek Stage ya da Level, tek basışta. Görünüm aynı kalır.
+- **Stoka dönüş** — atölyenin araçta değiştirdiği her şey tam olarak eski haline döner.
+- **Canlı RGB özel boya** — ana ve ikincil renkler kırmızı/yeşil/mavi kaydırıcılarla, her değişiklik oyunun ~4.000 boyasından en yakınına anında eşlenip uygulanır; **Geri yükle** aracın atölyeye ilk değdiği andaki boyasını geri getirir.
+
 ### Kum Havuzu
 
 `Eğlence → Kum Havuzu` altında — fizik oyuncakları, tek bir çekirdek üstünde: çevrenizdeki yaya ve araçlar oyunun kendi havuzlarından taranır ve oyunun kendi itişiyle itilir (kütleyle orantılı — aynı sayı bir insanı da bir kamyonu da oynatır).

@@ -3052,6 +3052,17 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
         ));
         all.extend(crate::mods::pages(MODS));
     }
+    // The Mod Shop's pages follow everything static: their root is
+    // whatever index the vec is at, the slot pages after it — the
+    // mods' own contract, the vshop namespace.
+    let vshop_first = all.len();
+    all[VEHICLE].items.push(page(
+        "go.vshop",
+        "Mod Shop",
+        "Every slot the vehicle you're in has, every part the game lists for it — fitted live with left and right. Full upgrade, back to stock.",
+        vshop_first,
+    ));
+    all.extend(crate::vehshop::pages(vshop_first));
     all
 }
 
@@ -3166,6 +3177,7 @@ impl Backend for CptnTrainer {
             "menu.density" => Value::Index(knobs::ui_look()[5]),
             "menu.opacity" => Value::Number(knobs::ui_look()[4] as f64),
             id if id.starts_with("mod.") => crate::mods::value(id),
+            id if id.starts_with("vshop.") => crate::vehshop::value(id),
             "world.speed" => Value::Number(knobs::clock::rate()),
             id if id.starts_with("go.")
                 || id == "misc.screenshot"
@@ -3293,6 +3305,7 @@ impl Backend for CptnTrainer {
                 crate::settings::save_current();
                 return Ok(Some("Trainer actions off; removing the injection…".into()));
             }
+            (id, value) if id.starts_with("vshop.") => return crate::vehshop::apply(id, value),
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),
             (id, value) if !id.starts_with("go.") => return self.game.apply(id, value),
             _ => {}
@@ -3527,12 +3540,18 @@ mod tests {
                 kind: crate::mods::ModKind::Action,
             }],
         }]);
-        assert_eq!(with_mods(pages(), false).len(), MODS);
+        // The Mod Shop appends its own pages after everything static
+        // and after the mods': with no car to read — the tests never
+        // sit in one — that is exactly one root page.
+        assert_eq!(with_mods(pages(), false).len(), MODS + 1);
         let all = with_mods(pages(), true);
-        assert_eq!(all.len(), MODS + 2);
+        assert_eq!(all.len(), MODS + 3);
+        // The mods' link is the main page's last, the shop's lives on
+        // the vehicle page.
         assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
         assert_eq!(all[MODS].title, "Mods");
         assert_eq!(all[MODS + 1].title, "Mine");
+        assert_eq!(all[MODS + 2].title, "Mod Shop");
         // Through the menu: Mods > Mine > Go reaches the mods' queue.
         let mut b = CptnTrainer::new(Box::new(NotYet));
         let mut m = Menu::new(all, 11);

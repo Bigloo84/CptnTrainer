@@ -264,6 +264,15 @@ Additional options:
 - Reveal map.
 - Additional world options.
 
+### Mod Shop
+
+Found in `Vehicle → Mod Shop` — the port of Kerosene's research, driven through the game's own mod component (every internal call byte-verified against build 1.0.2.1 and exception-guarded; a wrong build closes the shop instead of guessing).
+
+- **Every slot the car has, every part the game lists for it** — engine, brakes, transmission, suspension, body, wheels, lights, plates, police equipment and more, each part by its real name (23,298 parts named from the game files), fitted **live** with left/right the way the mod shop does it: what's there comes off, the new one goes on, and the fit is verified a moment later — a part the fitting native refuses is tried once more through the game's own add routine, so parts of other kits fit too.
+- **Full Upgrade** — the highest Stage or Level in every performance slot, one press. The looks stay untouched.
+- **Back to Stock** — everything the shop changed on the car goes back exactly as it was.
+- **Custom paint, live RGB** — primary and secondary colours as red/green/blue sliders, every change matched instantly to the nearest of the game's own ~4,000 paints and fitted; **Restore** puts back the paint the car wore before the shop first touched it.
+
 ### Sandbox
 
 Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and vehicles around you are scanned on the game's own pools, and pushed with the game's own impulse native (mass-scaled, so one strength number moves a person and a truck alike).

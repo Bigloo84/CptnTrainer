@@ -41,6 +41,8 @@ mod natives;
 mod pattern;
 mod pe;
 mod scriptthread;
+pub(crate) mod vehguard;
+pub(crate) mod vehmods;
 mod sites;
 mod wallet;
 

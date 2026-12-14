@@ -266,6 +266,15 @@ Opciones adicionales:
 - Revelar mapa.
 - Opciones de mundo adicionales.
 
+### Taller de tuning
+
+En `Vehículo → Taller de tuning` — el port de la investigación de Kerosene, a través del componente de mods del juego (cada llamada interna verificada byte a byte contra el build 1.0.2.1 y protegida contra excepciones; un build equivocado cierra el taller en vez de adivinar).
+
+- **Cada hueco del coche, cada pieza que el juego lista** — motor, frenos, caja, suspensión, carrocería, ruedas, luces, placas, equipo policial y más, cada pieza por su nombre real (23 298 piezas nombradas desde los archivos del juego), montada **en vivo** con izquierda/derecha como hace el taller: lo que hay sale, lo nuevo entra, y el montaje se verifica un momento después — una pieza que la nativa rechaza se reintenta por la rutina de añadir del juego, así que las piezas de otros kits también entran.
+- **Mejora total** — el Stage o Level más alto en cada hueco de rendimiento, con una pulsación. El aspecto no cambia.
+- **Vuelta a stock** — todo lo que el taller cambió en el coche vuelve exactamente como estaba.
+- **Pintura custom RGB en vivo** — colores primario y secundario en deslizadores rojo/verde/azul, cada cambio emparejado al instante con la más cercana de las ~4.000 pinturas del juego y aplicado; **Restaurar** devuelve la pintura que el coche llevaba antes.
+
 ### Sandbox
 
 En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo: los peatones y vehículos cercanos se escanean en los pools del juego y se empujan con el impulso nativo del juego (escalado por masa, así que el mismo número mueve a una persona y a un camión).
