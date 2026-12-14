@@ -280,7 +280,11 @@ pub fn start() {
         };
         let _ = knobs::DETAILS_HUD.set(saved.boolean("menu.details_panel"));
         let _ = knobs::TRAINER_HUD.set(saved.boolean("menu.trainer_perf"));
-        crate::discord::set_on(saved.boolean("menu.discord"));
+        // Presence is on out of the box; only the user's own off is
+        // remembered — a key never written is not a refusal.
+        crate::discord::set_on(
+            saved.boolean("menu.discord") || saved.get("menu.discord").is_none(),
+        );
         if let Some(scale) = saved.number("menu.scale") {
             knobs::MENU_SCALE.set((scale as f32).clamp(0.6, 1.6));
         }
