@@ -371,6 +371,17 @@ static EMBEDDED_DLL: &[u8] =
 /// staged file: when the bytes are already there the path is reused
 /// without writing, and when they differ the DLL goes under a free
 /// `CptnTrainer-N.dll` name — LoadLibraryW takes any path.
+/// FNV-1a of bytes — the report's cheap fingerprint, so a stale copy
+/// beside the exe can never hide behind the embedded build silently.
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn stage_dll() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| {
@@ -378,8 +389,26 @@ fn stage_dll() -> std::io::Result<PathBuf> {
     })?;
     let local = dir.join("CptnTrainer.dll");
     if local.is_file() {
+        // The beside copy wins by design — but say which one it is:
+        // a forgotten stale DLL was the classic "the update does
+        // nothing" trap, and the fingerprint settles it in one line.
+        let embedded = fnv(EMBEDDED_DLL);
+        match std::fs::read(&local) {
+            Ok(bytes) => {
+                let here = fnv(&bytes);
+                if here == embedded {
+                    println!("trainer dll: beside the exe, same as embedded ({here:016x})");
+                } else {
+                    println!(
+                        "trainer dll: BESIDE the exe wins ({here:016x}) — embedded is {embedded:016x}; delete the beside copy if this is not on purpose"
+                    );
+                }
+            }
+            Err(_) => println!("trainer dll: beside the exe (unreadable for the fingerprint)"),
+        }
         return Ok(local);
     }
+    println!("trainer dll: embedded ({:016x})", fnv(EMBEDDED_DLL));
     // The embedded bytes stage next to the log — injection and install
     // both need a real file for LoadLibraryW / the mods copy.
     let Some(logs) = log_path().parent().map(|p| p.to_path_buf()) else {
