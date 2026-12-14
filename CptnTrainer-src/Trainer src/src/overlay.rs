@@ -521,6 +521,7 @@ pub fn run() {
                 windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null());
             }
             std::thread::sleep(if pc_up { PC_TICK } else { TICK });
+            hooks::ll_watchdog();
             if last_find.elapsed() >= FIND_EVERY {
                 last_find = Instant::now();
                 game.find();

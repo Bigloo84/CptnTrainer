@@ -863,6 +863,34 @@ pub fn ll_gone() {
     LL_BUTTONS.store(0, Ordering::Relaxed);
 }
 
+/// The keyboard as the low-level keyboard hook saw it: every key's
+/// physical state, the presses it swallows included. The hook sits
+/// upstream of the key state — a press it keeps from the title never
+/// reaches `GetAsyncKeyState` either, so without this view the menu
+/// would be blind to the very keys it keeps for itself.
+static LL_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub fn set_ll_key(vk: u8, down: bool) {
+    let (word, bit) = (usize::from(vk >> 6), 1u64 << (vk & 63));
+    if down {
+        LL_KEYS[word].fetch_or(bit, Ordering::Relaxed);
+    } else {
+        LL_KEYS[word].fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Whether the keyboard hook last saw `vk` go down.
+pub fn ll_key(vk: u8) -> bool {
+    LL_KEYS[usize::from(vk >> 6)].load(Ordering::Relaxed) & (1u64 << (vk & 63)) != 0
+}
+
+/// The hook's view forgotten — re-armed or gone, it starts over.
+pub fn clear_ll_keys() {
+    for word in &LL_KEYS {
+        word.store(0, Ordering::Relaxed);
+    }
+}
+
 /// The wheel turned while the New PC menu was open, in notches'
 /// 120ths — gathered by the raw input hook, taken by the menu thread.
 static WHEEL: AtomicI32 = AtomicI32::new(0);

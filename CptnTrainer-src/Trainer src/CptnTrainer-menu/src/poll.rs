@@ -98,10 +98,13 @@ pub fn focused() -> bool {
     }
 }
 
-/// Whether virtual key `vk` is down.
+/// Whether virtual key `vk` is down: the key state, or the keyboard
+/// hook's view — a press the hook keeps from the title is missing from
+/// the key state, but it is still the menu's own press.
 pub fn down(vk: u8) -> bool {
     // SAFETY: a plain query.
-    unsafe { gak(i32::from(vk)) < 0 }
+    let state = unsafe { gak(i32::from(vk)) } < 0;
+    state || crate::knobs::ll_key(vk)
 }
 
 /// The mouse pointer's place on the screen.

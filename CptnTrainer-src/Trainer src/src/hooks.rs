@@ -99,6 +99,9 @@ static REAL_SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW_INPUT: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW_INPUT_BUFFER: AtomicUsize = AtomicUsize::new(0);
+/// The real `TranslateMessage` and `DispatchMessageW`.
+static REAL_TRANSLATE: AtomicUsize = AtomicUsize::new(0);
+static REAL_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 /// The threads currently inside one of the import detours — this
 /// module's code running on the title's threads. Restoring the slots
 /// stops new entries but says nothing of a thread already in: the
@@ -150,8 +153,10 @@ static PATCHED_SLOTS: std::sync::Mutex<Vec<PatchedSlot>> = std::sync::Mutex::new
 
 /// The detour addresses of this module — what a slot holding one is
 /// allowed to be restored from.
-fn our_detours() -> [usize; 6] {
+fn our_detours() -> [usize; 8] {
     [
+        translate_detour as *const () as usize,
+        dispatch_detour as *const () as usize,
         gak_detour as *const () as usize,
         xinput_detour as *const () as usize,
         set_cursor_detour as *const () as usize,
@@ -253,7 +258,7 @@ pub fn ensure() {
     unsafe {
         let mut gaks = 0usize;
         let mut xinput = 0usize;
-        let mut targets = [ImportTarget { name: "", detour: 0 }; 6];
+        let mut targets = [ImportTarget { name: "", detour: 0 }; 8];
         let mut target_count = 0usize;
         if let Some(addr) = proc("user32.dll", "GetAsyncKeyState") {
             gaks = addr;
@@ -317,7 +322,22 @@ pub fn ensure() {
                 target_count += 1;
             }
         }
-        let mut patched = [0usize; 6];
+        // The message path: a title reading its keys from WM_KEYDOWN in
+        // its window procedure gets them through these two — the second
+        // barrier behind the keyboard hook, holding even in the moment
+        // Windows has dropped the hook. Neither ever blocks, so a thread
+        // inside them is never one the unload must wait for long.
+        for (name, real, detour) in [
+            ("TranslateMessage", &REAL_TRANSLATE, translate_detour as *const () as usize),
+            ("DispatchMessageW", &REAL_DISPATCH, dispatch_detour as *const () as usize),
+        ] {
+            if let Some(addr) = proc("user32.dll", name) {
+                real.store(addr, Ordering::Relaxed);
+                targets[target_count] = ImportTarget { name, detour };
+                target_count += 1;
+            }
+        }
+        let mut patched = [0usize; 8];
         patch_imports_many(&targets[..target_count], &mut patched[..target_count]);
         for (mouse_index, name) in ["SetCursorPos", "ClipCursor", "GetRawInputData", "GetRawInputBuffer"]
             .into_iter()
@@ -352,6 +372,18 @@ static MOUSE_LL: AtomicUsize = AtomicUsize::new(0);
 /// read the WM_KEYDOWN stream instead. Unmasked there, the menu's own
 /// Backspace opens a foreign menu under the player's hands.
 static KB_LL: AtomicUsize = AtomicUsize::new(0);
+/// The keyboard hook ran since the watchdog last looked.
+static KB_LL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the barriers kept from the title while the menu was open,
+/// logged at each close: the live evidence of which path carries the
+/// title's keys.
+static KB_SWALLOWED: AtomicU32 = AtomicU32::new(0);
+static MSG_BLOCKED: AtomicU32 = AtomicU32::new(0);
+static RAW_HOLLOWED: AtomicU32 = AtomicU32::new(0);
+static GAKS_MASKED: AtomicU32 = AtomicU32::new(0);
+static LL_REARMS: AtomicU32 = AtomicU32::new(0);
+/// The hook thread's message asking it to set its hooks afresh.
+const WM_REARM: u32 = 0x8000 + 0x31;
 static MOUSE_LL_TID: AtomicU32 = AtomicU32::new(0);
 static MOUSE_LL_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
@@ -391,7 +423,15 @@ unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LP
         // release is a no-op in every input handler, a missing one is
         // a stuck key — the choice is not close.
         let release = keys.flags & 0x80 != 0; // LLKHF_UP
+        // The physical state is followed always, swallowed or not: a
+        // swallowed press never reaches the key state, and the menu
+        // reads this view to still see its own keys.
+        if let Ok(vk8) = u8::try_from(vk) {
+            cptn_trainer_menu::knobs::set_ll_key(vk8, !release);
+        }
+        KB_LL_SEEN.store(true, Ordering::Relaxed);
         if !release && menu_key_blocked(vk) {
+            KB_SWALLOWED.fetch_add(1, Ordering::Relaxed);
             return 1;
         }
     }
@@ -525,7 +565,71 @@ pub fn install_mouse_ll() {
         return;
     }
     *thread = Some(std::thread::spawn(|| unsafe {
-        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), std::ptr::null_mut(), 0);
+        // The low-level hooks run on this thread, and Windows silently
+        // removes a hook whose thread does not answer in time: a game
+        // saturating every core starves a normal-priority thread past
+        // that limit and the barrier is gone for good, without a word.
+        // Time critical, as low-level hooks are meant to run: the
+        // callbacks are a few atomics, they cost the game nothing.
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL,
+        );
+        if !arm_ll() {
+            return;
+        }
+        MOUSE_LL_TID.store(
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            Ordering::Relaxed,
+        );
+        let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_REARM {
+                arm_ll();
+            }
+        }
+        disarm_ll();
+        MOUSE_LL_TID.store(0, Ordering::Relaxed);
+        cptn_trainer_menu::knobs::ll_gone();
+        cptn_trainer_menu::knobs::clear_ll_keys();
+    }));
+}
+
+/// Removes both low-level hooks, on the hook thread.
+unsafe fn disarm_ll() {
+    unsafe {
+        let mouse = MOUSE_LL.swap(0, Ordering::Relaxed);
+        if mouse != 0 {
+            UnhookWindowsHookEx(mouse as _);
+        }
+        let kb = KB_LL.swap(0, Ordering::Relaxed);
+        if kb != 0 {
+            UnhookWindowsHookEx(kb as _);
+        }
+    }
+}
+
+/// Sets both low-level hooks afresh, on the hook thread: whatever
+/// became of the old ones (a silent removal leaves a dead handle, its
+/// unhook is a harmless failure), the new ones head the chain. The
+/// keyboard view restarts from the key state — nothing is swallowed at
+/// this instant, so that state is the truth. False when neither hook
+/// could be set.
+unsafe fn arm_ll() -> bool {
+    unsafe {
+        disarm_ll();
+        cptn_trainer_menu::knobs::clear_ll_keys();
+        let real = REAL_GAKS.load(Ordering::Relaxed);
+        if real != 0 {
+            let gaks: unsafe extern "system" fn(i32) -> i16 = std::mem::transmute(real);
+            for vk in 1u8..=254 {
+                if gaks(i32::from(vk)) < 0 {
+                    cptn_trainer_menu::knobs::set_ll_key(vk, true);
+                }
+            }
+        }
+        let kb_hook =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), std::ptr::null_mut(), 0);
         if kb_hook.is_null() {
             log("keyboard hook: SetWindowsHookExW failed");
         } else {
@@ -537,26 +641,99 @@ pub fn install_mouse_ll() {
         } else {
             MOUSE_LL.store(hook as usize, Ordering::Relaxed);
         }
-        if hook.is_null() && kb_hook.is_null() {
+        !(hook.is_null() && kb_hook.is_null())
+    }
+}
+
+/// Asks the hook thread to set its hooks afresh.
+fn rearm_ll() {
+    let tid = MOUSE_LL_TID.load(Ordering::Relaxed);
+    if tid != 0 {
+        LL_REARMS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a plain post to the hook thread's queue.
+        unsafe { PostThreadMessageW(tid, WM_REARM, 0, 0) };
+    }
+}
+
+/// The keyboard barrier's keeper, called on the overlay's every beat:
+/// - each opening of the menu sets the hooks afresh, so the barrier
+///   that matters is never one Windows quietly dropped earlier;
+/// - while open, a menu key the key state shows down but the hook
+///   never saw proves the hook dead (alive, it records every press,
+///   and a press it swallows never reaches the key state): re-armed;
+/// - a key the hook's view holds down, up in the key state, with no
+///   keyboard event for two seconds is a release lost with a dead hook
+///   (a held key repeats): that key's view is cleared;
+/// - at each close, what every barrier kept from the title is logged.
+pub fn ll_watchdog() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    static WAS_OPEN: AtomicBool = AtomicBool::new(false);
+    static LAST: std::sync::Mutex<Option<(Instant, Instant)>> = std::sync::Mutex::new(None);
+    static LAST_CHECK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let real = REAL_GAKS.load(Ordering::Relaxed);
+    if real == 0 || MOUSE_LL_TID.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: the real GetAsyncKeyState.
+    let gaks: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(real) };
+    let open = cptn_trainer_menu::is_open();
+    let was_open = WAS_OPEN.swap(open, Ordering::Relaxed);
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_event, last_rearm) = last.get_or_insert((now, now));
+    if KB_LL_SEEN.swap(false, Ordering::Relaxed) {
+        *last_event = now;
+    }
+    if open && !was_open {
+        rearm_ll();
+        *last_rearm = now;
+        return;
+    }
+    if was_open && !open {
+        log(&format!(
+            "input barrier while open: hook swallowed {}, messages blocked {}, raw hollowed {}, key state masked {}, hook re-arms {}",
+            KB_SWALLOWED.swap(0, Ordering::Relaxed),
+            MSG_BLOCKED.swap(0, Ordering::Relaxed),
+            RAW_HOLLOWED.swap(0, Ordering::Relaxed),
+            GAKS_MASKED.swap(0, Ordering::Relaxed),
+            LL_REARMS.swap(0, Ordering::Relaxed),
+        ));
+    }
+    let typing = cptn_trainer_menu::knobs::typing();
+    // The key-state sweep at most every 40 ms: a key press lasts far
+    // longer, and the beat itself comes every few milliseconds.
+    let sweep = {
+        let mut at = LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        let due = at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(40));
+        if due {
+            *at = Some(now);
+        }
+        due
+    };
+    if sweep && (open || typing) && now.duration_since(*last_rearm) >= Duration::from_millis(250) {
+        let letters = if typing { 0x30..0x5B } else { 0..0 };
+        let dead = MASKED_VKS.iter().copied().chain(letters).any(|vk| {
+            // SAFETY: a plain key query.
+            let physical = unsafe { gaks(vk) } < 0;
+            physical && menu_key_blocked(vk) && !cptn_trainer_menu::knobs::ll_key(vk as u8)
+        });
+        if dead {
+            log("keyboard hook: a menu key reached the key state unseen — the hook was dropped, re-armed");
+            rearm_ll();
+            *last_rearm = now;
             return;
         }
-        MOUSE_LL_TID.store(
-            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
-            Ordering::Relaxed,
-        );
-        let mut msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
-        if !hook.is_null() {
-            UnhookWindowsHookEx(hook);
+    }
+    if now.duration_since(*last_event) >= Duration::from_secs(2) {
+        for vk in 1u8..=254 {
+            // SAFETY: a plain key query.
+            if cptn_trainer_menu::knobs::ll_key(vk) && unsafe { gaks(i32::from(vk)) } >= 0 {
+                cptn_trainer_menu::knobs::set_ll_key(vk, false);
+            }
         }
-        if !kb_hook.is_null() {
-            UnhookWindowsHookEx(kb_hook);
-        }
-        MOUSE_LL.store(0, Ordering::Relaxed);
-        KB_LL.store(0, Ordering::Relaxed);
-        MOUSE_LL_TID.store(0, Ordering::Relaxed);
-        cptn_trainer_menu::knobs::ll_gone();
-    }));
+        *last_event = now;
+    }
 }
 
 /// Stops the low-level mouse hook and waits for its thread: nothing of
@@ -639,6 +816,31 @@ pub fn uninstall() -> bool {
     unrestored == 0 && chained == 0
 }
 
+/// This module's base, answered from an address inside it.
+fn own_base() -> usize {
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    let known = BASE.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address of this module's own code; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            own_base as *const () as *const u16,
+            &mut module,
+        )
+    };
+    let base = if found != 0 { module as usize } else { 0 };
+    BASE.store(base, Ordering::Relaxed);
+    base
+}
+
 /// `GetProcAddress` of `name` in the module `dll` (already loaded).
 unsafe fn proc(dll: &str, name: &str) -> Option<usize> {
     let module = GetModuleHandleW(wide(dll).as_ptr());
@@ -676,7 +878,7 @@ fn ctrl_really_down() -> bool {
     let real: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(at) };
     // SAFETY: a plain query of a virtual key.
     let state = unsafe { real(0x11) };
-    state < 0
+    state < 0 || cptn_trainer_menu::knobs::ll_key(0x11)
 }
 
 /// Whether this key is the menu's while the menu is open — the masking
@@ -722,6 +924,7 @@ unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
     let Some(bit) = MASKED_VKS.iter().position(|&k| k == vk).map(|i| 1u32 << i) else {
         // A typing key or the chord's F: hidden while the state says
         // so, no hold to track — they are never the close's own press.
+        GAKS_MASKED.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
     let physical = real(vk);
@@ -729,11 +932,55 @@ unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
     // Held or not, the game sees "up"; remember which masked keys
     // are down so the ones held at the close stay hidden.
     if down {
+        GAKS_MASKED.fetch_add(1, Ordering::Relaxed);
         KEY_HOLD.fetch_or(bit, Ordering::Relaxed);
     } else {
         KEY_HOLD.fetch_and(!bit, Ordering::Relaxed);
     }
     0
+}
+
+/// Whether `msg` is a press of a key the menu keeps — what the message
+/// detours drop. Releases always pass, as on every other path.
+unsafe fn blocked_key_message(msg: *const windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> bool {
+    if msg.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's MSG, as for the real functions.
+    let msg = unsafe { &*msg };
+    // WM_KEYDOWN, WM_SYSKEYDOWN
+    matches!(msg.message, 0x0100 | 0x0104) && menu_key_blocked(msg.wParam as i32)
+}
+
+/// `TranslateMessage`: a press the menu keeps is not translated, so no
+/// WM_CHAR of it is ever made for the title.
+#[inline(never)]
+unsafe extern "system" fn translate_detour(
+    msg: *const windows_sys::Win32::UI::WindowsAndMessaging::MSG,
+) -> i32 {
+    let _activity = DetourActivity::enter();
+    if blocked_key_message(msg) {
+        return 0;
+    }
+    let real: unsafe extern "system" fn(*const windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> i32 =
+        std::mem::transmute(REAL_TRANSLATE.load(Ordering::Relaxed));
+    real(msg)
+}
+
+/// `DispatchMessageW`: a press the menu keeps never reaches the
+/// window procedure — the title's, or an overlay's hooked into it.
+#[inline(never)]
+unsafe extern "system" fn dispatch_detour(
+    msg: *const windows_sys::Win32::UI::WindowsAndMessaging::MSG,
+) -> LRESULT {
+    let _activity = DetourActivity::enter();
+    if blocked_key_message(msg) {
+        MSG_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let real: unsafe extern "system" fn(*const windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> LRESULT =
+        std::mem::transmute(REAL_DISPATCH.load(Ordering::Relaxed));
+    real(msg)
 }
 
 /// `XInputGetState`, with the pad buttons the menu consumes hidden while
@@ -839,6 +1086,7 @@ unsafe fn hollow_keyboard(kb: *mut u8) {
         let flags = kb.add(2).cast::<u16>().read_unaligned();
         let vkey = kb.add(6).cast::<u16>().read_unaligned() as i32;
         if flags & 1 == 0 && menu_key_blocked(vkey) {
+            RAW_HOLLOWED.fetch_add(1, Ordering::Relaxed);
             kb.cast::<u16>().write_unaligned(0);
             kb.add(6).cast::<u16>().write_unaligned(0xFF);
         }
@@ -1071,6 +1319,14 @@ unsafe fn patch_module(
                 continue;
             }
             for (target_index, target) in targets.iter().enumerate() {
+                // The message pair is the title's barrier, never this
+                // module's own: our windows' loops dispatch through them,
+                // and the unload itself must not count as a thread inside.
+                if base == own_base()
+                    && matches!(target.name, "TranslateMessage" | "DispatchMessageW")
+                {
+                    continue;
+                }
                 if !import_name_is(base, image_size, entry as u32, target.name.as_bytes()) {
                     continue;
                 }
