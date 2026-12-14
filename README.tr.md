@@ -308,6 +308,7 @@ Onların spooner'ı serbest kamera uçurur ve fareyle sürükler; bu, menünün 
 - **Tutuşturma dokunuşu** — sürtündüğünüz insanlar alev alır.
 - **Money Gun**: mermilerinizin düştüğü yere para düşer — toplandığında ödeyen ganimet propları. **Yere çarpma**: havada yürüyerek, dümdüz aşağı hızla, inişin etrafındaki her şey savrulur, düşme hasarı yok.
 - **Sapan**: vurduğunuz şey baktığınız yöne fırlatılır. **Işınlanma**: bir atış sizi değdiği şeye götürür, saniyede bir.
+- **Araba / yaya yağmuru**: etrafınızda gökten araçlar ve insanlar düşer — her biri otuz tutulur. **Zombi modu**: etraftakilerin yarısı dönüşür, sadece yumruk. **Vehicle gun**: her atış baktığınız yöne bir araç fırlatır. **Stuntlar**: ileri atılım, büyük ve yan sıçrama — Menyoo'nun kick'leri.
 
 Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen silah modu hatırlanır) — diğer menülerde olduğu gibi yıkıcı olanlar her oturumda isteğe bağlıdır.
 

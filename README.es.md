@@ -308,6 +308,7 @@ En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo:
 - **Toque incendiario** — la gente que rozas prende fuego.
 - **Money Gun**: cae dinero donde aterrizan tus tiros — los props de botin que pagan al recogerlos. **Golpe al suelo**: en el aire a pie, directo hacia abajo, y todo alrededor del aterrizaje sale despedido, sin dano de caida.
 - **Tirachinas**: lo que disparas sale lanzado hacia donde miras. **Teletransporte**: un disparo te lleva a lo que toca, una vez por segundo.
+- **Lluvia de coches / peatones**: vehiculos y gente caen del cielo a tu alrededor — treinta guardados cada uno. **Modo zombi**: la mitad de la gente se convierte, solo punos. **Vehicle gun**: cada disparo lanza un vehiculo hacia donde miras. **Stunts**: dash, gran salto y salto lateral — los kicks de Menyoo.
 
 Los juguetes no arrancan solos tras reiniciar (solo se recuerda el modo de arma elegido) — como en los demás menús, los destructivos piden opt-in cada sesión.
 

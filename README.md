@@ -306,6 +306,7 @@ Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and
 - **Ignition touch** — people you brush against catch fire.
 - **Money Gun**: cash drops where your shots land — the spooner-loot props that pay when picked up. **Ground Slam**: in the air on foot, straight down fast, and everything around the landing is thrown away, no fall damage.
 - **Slingshot gun**: what you shoot is thrown the way you look. **Teleport gun**: a shot takes you to what it hits, once a second.
+- **Car rain / Ped rain**: vehicles and people fall out of the sky around you — thirty kept each. **Zombie mode**: half the people around turn, fists only, after the nearest unturned and you. **Vehicle gun**: every shot fires a vehicle the way you look. **Vehicle stunts**: dash forward, big jump and side jump — Menyoo's own kicks.
 
 The toys do not start by themselves after a restart (only the chosen fun-gun mode is remembered) — like the other menus, the destructive ones are opt-in every session.
 

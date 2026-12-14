@@ -308,6 +308,7 @@ Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les
 - **Toucher incendiaire** — les gens que vous frôlez prennent feu.
 - **Money Gun** : du cash tombe la ou vos tirs atterrissent — les props a butin qui paient quand on les ramasse. **Impact au sol** : en l'air a pied, tout droit vers le bas, et tout ce qui entoure l'atterrissage est projete, sans degats de chute.
 - **Lance-pierre** : ce que vous tirez est lance dans votre direction de visee. **Teleportation** : un tir vous amene a ce qu'il touche, une fois par seconde.
+- **Pluie de voitures / de pietons** : vehicules et gens tombent du ciel autour de vous — trente gardes chacun. **Mode zombie** : la moitie des gens autour se transforment, poings seulement. **Vehicle gun** : chaque tir tire un vehicule dans votre visee. **Stunts** : dash, grand saut et saut lateral — les kicks de Menyoo.
 
 Les jouets ne démarrent pas tout seuls après un redémarrage (seul le mode d'arme choisi est mémorisé) — comme dans les autres menus, les destructeurs demandent un opt-in à chaque session.
 
