@@ -1147,6 +1147,34 @@ fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
 /// the folder is remembered. Whether a runner there actually carries
 /// the mods loader shapes the verdict line but never blocks: a fork may
 /// support it without the marker.
+/// Whether the dll at `path` is the trainer — the name is baked into
+/// its bytes many times over, and no system dll carries it.
+fn is_our_dll(path: &Path) -> bool {
+    std::fs::read(path)
+        .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
+        .unwrap_or(false)
+}
+
+/// Drops the trainer beside the exe as a proxy dll of `name`
+/// (`winmm.dll`, `version.dll`): a fresh copy where nothing is, an
+/// update over a copy of ours, nothing at all over a foreign mod's —
+/// the log line says which. Never a hard error: the mods copy is the
+/// install's spine, the proxies are its redundancy.
+fn drop_proxy(dir: &Path, trainer_src: &Path, name: &str) -> String {
+    let proxy = dir.join(name);
+    if proxy.is_file() && !is_our_dll(&proxy) {
+        return format!(
+            "install: a {name} is already there (another mod's) — the proxy copy is skipped, the other paths carry"
+        );
+    }
+    let existed = proxy.is_file();
+    match std::fs::copy(trainer_src, &proxy) {
+        Ok(_) if existed => format!("install: {name} proxy updated"),
+        Ok(_) => format!("install: {name} proxy placed beside the exe"),
+        Err(e) => format!("install: {name} proxy could not be placed: {e}"),
+    }
+}
+
 fn install_in(dir: &Path) -> Result<String, String> {
     let has_exe = std::fs::read_dir(dir)
         .map(|entries| entries.flatten().any(|e| {
@@ -1161,33 +1189,17 @@ fn install_in(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the mods folder: {e}"))?;
     std::fs::copy(&trainer_src, mods.join(TRAINER_NAME))
         .map_err(|e| format!("cannot copy {TRAINER_NAME}: {e}"))?;
-    // The second carrying path: the same dll is a `version.dll` proxy,
-    // so a copy beside the exe is loaded by Windows itself at the
-    // process's birth — the runner needs no mods support at all for it.
-    // Both are dropped: whichever loads first runs the trainer, the
-    // other bows out (the per-process mutex in DllMain). A foreign
-    // version.dll — another mod's — is never overwritten: the native
-    // mods path remains, the coexistence note says so.
-    let proxy = dir.join("version.dll");
-    let proxy_note = if proxy.is_file() {
-        let ours = std::fs::read(&proxy)
-            .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
-            .unwrap_or(false);
-        if ours {
-            match std::fs::copy(&trainer_src, &proxy) {
-                Ok(_) => "install: version.dll proxy updated".to_string(),
-                Err(e) => format!("install: version.dll proxy could not be updated: {e}"),
-            }
-        } else {
-            "install: a version.dll is already there (another mod's) — the proxy copy is skipped, the mods copy carries".to_string()
-        }
-    } else {
-        match std::fs::copy(&trainer_src, &proxy) {
-            Ok(_) => "install: version.dll proxy placed beside the exe".to_string(),
-            Err(e) => format!("install: version.dll proxy could not be placed: {e}"),
-        }
-    };
-    log_line(&proxy_note);
+    // The second carrying path: the same dll is a `winmm.dll` and a
+    // `version.dll` proxy both (winmm is the runners' own import — the
+    // one that loads for certain), so copies beside the exe are loaded
+    // by Windows itself at the process's birth — the runner needs no
+    // mods support at all for them. All are dropped: whichever loads
+    // first runs the trainer, the others bow out (the per-process mutex
+    // in DllMain). A foreign file of either name — another mod's — is
+    // never overwritten: the remaining paths carry, the log says so.
+    for name in ["winmm.dll", "version.dll"] {
+        log_line(&drop_proxy(dir, &trainer_src, name));
+    }
     if let Some(parent) = install_state_path().parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1218,23 +1230,21 @@ fn uninstall() -> Result<String, String> {
             .map_err(|e| format!("cannot remove {TRAINER_NAME}: {e}"))?;
         gone = true;
     }
-    // The proxy copy goes too — but only when it is ours: a foreign
-    // version.dll (another mod's, never overwritten at install either)
-    // stays untouched whatever happens.
-    let proxy = dir.join("version.dll");
-    if proxy.is_file() {
-        let ours = std::fs::read(&proxy)
-            .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
-            .unwrap_or(false);
-        if ours {
-            match std::fs::remove_file(&proxy) {
-                Ok(()) => {
-                    log_line("uninstall: version.dll proxy removed");
-                }
-                Err(e) => log_line(&format!("uninstall: version.dll proxy could not be removed: {e}")),
-            }
-        } else {
-            log_line("uninstall: version.dll is not the trainer's — left in place");
+    // The proxy copies go too — but only when they are ours: a foreign
+    // dll of either name (another mod's, never overwritten at install
+    // either) stays untouched whatever happens.
+    for name in ["winmm.dll", "version.dll"] {
+        let proxy = dir.join(name);
+        if !proxy.is_file() {
+            continue;
+        }
+        if !is_our_dll(&proxy) {
+            log_line(&format!("uninstall: {name} is not the trainer's — left in place"));
+            continue;
+        }
+        match std::fs::remove_file(&proxy) {
+            Ok(()) => log_line(&format!("uninstall: {name} proxy removed")),
+            Err(e) => log_line(&format!("uninstall: {name} proxy could not be removed: {e}")),
         }
     }
     let _ = std::fs::remove_file(install_state_path());

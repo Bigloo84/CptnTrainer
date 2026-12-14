@@ -43,6 +43,7 @@ mod hooks;
 mod overlay;
 mod recorder;
 mod version_proxy;
+mod winmm_proxy;
 
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::core::BOOL;
@@ -59,6 +60,9 @@ pub unsafe extern "system" fn DllMain(
     _reserved: *mut std::ffi::c_void,
 ) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
+        // The winmm proxy face's table, filled before anything can call
+        // it: game code only runs once the loader is through — after us.
+        winmm_proxy::resolve();
         let _ = std::thread::Builder::new()
             .name("CptnTrainer-trainer".into())
             .spawn(|| {

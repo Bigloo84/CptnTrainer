@@ -48,10 +48,14 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("CptnTrainer-actions"))
 }
 
-/// The tests' scratch folder — see [`dir`].
+/// The tests' scratch folder — see [`dir`]. One per test thread: the
+/// harness runs every test on its own thread and thread ids are never
+/// reused, so parallel tests can never scratch each other's files —
+/// the shared folder made neighbours' `scratch_clean` eat live writes.
 #[cfg(test)]
 pub fn dir() -> PathBuf {
-    std::env::temp_dir().join("CptnTrainer-test-settings")
+    let id = std::thread::current().id();
+    std::env::temp_dir().join(format!("CptnTrainer-test-settings-{id:?}"))
 }
 
 /// `CptnTrainer-Setting.toml` inside [`dir`] — the structured settings.

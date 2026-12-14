@@ -719,14 +719,22 @@ unsafe extern "system" fn raw_input_detour(
     // Presses, wheel and moves die here — but the RELEASE bits survive:
     // a button held when the menu opened must still deliver its release
     // to the title, or the title keeps firing forever. (usButtonFlags:
-    // the ups are 0x0002/0x0008/0x0020/0x0080; writing them back alone
-    // clears the downs, the wheel bits and the wheel delta in one pass.)
+    // the ups are 0x0002/0x0008/0x0020/0x0080/0x0200 — the fifth
+    // button's included, its release is as real as the others';
+    // writing them back alone clears the downs, the wheel bits and the
+    // wheel delta in one pass.)
     let buttons = mouse.add(4).cast::<u16>().read_unaligned();
     mouse
         .add(4)
         .cast::<u32>()
-        .write_unaligned(u32::from(buttons & 0x00AA));
-    mouse.add(8).cast::<u32>().write_unaligned(0);
+        .write_unaligned(u32::from(buttons & 0x02AA));
+    // ulRawButtons carries the same transition bits for the readers that
+    // take them there: the ups survive in it too.
+    let raw_buttons = mouse.add(8).cast::<u32>().read_unaligned();
+    mouse
+        .add(8)
+        .cast::<u32>()
+        .write_unaligned(raw_buttons & 0x02AA);
     if !absolute {
         mouse.add(12).cast::<i32>().write_unaligned(0);
         mouse.add(16).cast::<i32>().write_unaligned(0);
