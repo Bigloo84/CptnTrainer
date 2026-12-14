@@ -18492,6 +18492,22 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 "Not in this executable: the title's natives for it were not found.".to_owned()
             })
         }),
+        // The sandbox page, the world's sliders and freezes, the jump
+        // and stunt rows and the rest of the trainer's own machinery:
+        // these need the hook live and nothing more — what they call is
+        // reported when the row is used, as the presets do.
+        id if id.starts_with("sbx.") => game.ready(&[], true),
+        id if id.starts_with("spooner.") || id.starts_with("vshop.") => game.ready(&[], true),
+        "player.super_jump" | "player.jump_height" | "player.lock_cash" | "player.lock_bank"
+        | "weapons.one_hit" | "spawn.inside" | "preset.empty_city" | "menu.slowmo" => {
+            game.ready(&[], true)
+        }
+        "vehicle.brake_power" | "vehicle.break_doors" | "vehicle.opacity" | "vehicle.steer_bias"
+        | "vehicle.bigjump" | "vehicle.sidejump" | "vehicle.dashfwd" => game.ready(&[], true),
+        "world.freeze_peds" | "world.freeze_traffic" | "world.gravity" | "world.pause"
+        | "world.ped_density" | "world.traffic_density" | "world.sea_level" | "world.speed" => {
+            game.ready(&[], true)
+        }
         _ => return None,
     };
     // Every game item needs the player's ped in the world: on the
