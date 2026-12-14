@@ -70,3 +70,13 @@
     Arabe = projet de rendu séparé (RTL+shaping).
 - Références : kerosene/src/sandbox.cpp, spawn.cpp (vspawn cellules), chiev-vi trainer.hpp.
 - Référence recherche : Kerosene dans `C:\Users\kinde\AppData\Local\Temp\kerosene` (peut être effacé — re-extraire si besoin).
+
+## 3.4.1 — lecons de l'audit stabilite (2026-12-15)
+
+- Le crash spooner venait des coordonnees de creation jamais validees : `valid_pos` garde les trois machines (objet/vehicule/ped) — NaN ou hors-monde = drop + log, jamais transmis au moteur.
+- Fire trail : cap 30, 8 s de vie, extinction STOP_FIRE_IN_RANGE a l'expiration et a l'uninject — les feux sans bookkeeping epuisent les pools du moteur.
+- Ne jamais DELETE_ENTITY sans DOES_ENTITY_EXIST d'abord (le monde nettoie de son cote).
+- vehguard : slots indexes par profondeur (appels imbriques) + uninstall obligatoire dans le chemin de decharge — un handler VEH laisse en place apres unload est un pointeur pendant.
+- TIME_MODE : le runtime vodka/larp deplace les blocs de code — le scan flexible en fenetre +-64K autour du RVA de reference suit le reader si les octets correspondent ailleurs.
+- Test `availability_coverage` (tests/) : parse tree.rs + les trois niveaux de dispatch — toute nouvelle ligne de menu sans bras de disponibilite fait echouer la suite. NE JAMAIS merger un item sans ce test vert.
+- Deploiement : dossier release (DLL a cote de l'injecteur — elle gagne par design) + VODKA/mods/CptnTrainer.dll. Larp n'a pas de mods/ connu : l'injecteur est le chemin. L'injecteur affiche l'empreinte FNV de la DLL chargee.
