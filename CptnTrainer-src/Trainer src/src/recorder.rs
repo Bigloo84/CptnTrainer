@@ -64,9 +64,15 @@ pub fn start_service() {
     );
     let handle = std::thread::Builder::new()
         .name("CptnTrainer-recorder".into())
-        .spawn(manager)
-        .expect("recorder thread");
-    *MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        .spawn(manager);
+    match handle {
+        Ok(handle) => {
+            *MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        // A thread that will not spawn is no reason to panic the host:
+        // the recorder simply stays off, everything else lives.
+        Err(_) => crate::overlay::log("recorder: the thread would not spawn — recording stays off"),
+    }
 }
 
 /// The service stops (uninject): a running session finalizes its file

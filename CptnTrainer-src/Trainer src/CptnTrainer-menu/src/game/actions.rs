@@ -3915,7 +3915,7 @@ impl Game {
     /// The player's ped, when there is one.
     fn ped(&self) -> Option<usize> {
         let ped = mem::read_u64(self.at(Site::PlayerPed)?)? as usize;
-        (ped > 0x10000).then_some(ped)
+        mem::plausible_ptr(ped).then_some(ped)
     }
 
     fn position(&self) -> Option<[f32; 3]> {
@@ -3992,6 +3992,17 @@ impl Game {
 
     /// Does one request.
     ///
+    /// The fail-closed gate every hardcoded image offset passes before
+    /// a write: `len` bytes at `rva` must land inside the title's
+    /// image, aligned as the globals are. A build whose layout moved
+    /// the offset out — or shrank the image under it — is not the
+    /// build the offset was measured on: the feature sits out rather
+    /// than write blind. Cheap insurance, not proof — the proof pattern
+    /// is the byte verification the letterbox write already shows.
+    fn image_write_ok(&self, rva: usize, len: usize) -> bool {
+        rva % 4 == 0 && len <= self.size && rva <= self.size - len
+    }
+
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn perform(&self, request: &Request, frame: u64) -> Result<String, String> {
@@ -4063,10 +4074,12 @@ impl Game {
                 // The ceiling is also a plain global (CptnMath reads it
                 // there): written directly, because the native's write
                 // does not always land and the sixth star stayed locked.
-                let _ = mem::write(
-                    self.base + MAX_WANTED_GLOBAL_RVA,
-                    &(cap as i32).to_le_bytes(),
-                );
+                if self.image_write_ok(MAX_WANTED_GLOBAL_RVA, 4) {
+                    let _ = mem::write(
+                        self.base + MAX_WANTED_GLOBAL_RVA,
+                        &(cap as i32).to_le_bytes(),
+                    );
+                }
                 // The readback decides where a missing sixth star lives:
                 // native missing or global not holding the write means
                 // the addresses are wrong for this build, a held cap with
@@ -4519,7 +4532,7 @@ impl Game {
                     return Err("no player reference".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(at) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -4710,7 +4723,7 @@ impl Game {
                     return Err("the waypoint gave no position".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -4783,7 +4796,7 @@ impl Game {
                 // straight up for the other — the teleport path takes
                 // the vehicle along.
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -4806,7 +4819,7 @@ impl Game {
                 // CptnMath's bring-nearest: the closest vehicle within
                 // 60 m put 3 m ahead of the player, on its wheels.
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(at) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -4895,7 +4908,7 @@ impl Game {
                     return Err("the saved body's model is not valid here".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 // The switch tears the possession state when seated
                 // (swap_busy's crash note): refused before the spawn is
@@ -5040,7 +5053,7 @@ impl Game {
                 // CptnMath's multi-slot save: the player's place and
                 // facing, written through to the settings file.
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5127,7 +5140,7 @@ impl Game {
                     return Err("no player reference".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(at) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5240,7 +5253,7 @@ impl Game {
                     return Err("the title's script threads are not hooked — no spawning".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5272,7 +5285,7 @@ impl Game {
                     return Err("the title's script threads are not hooked — no spawning".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5355,7 +5368,7 @@ impl Game {
                     return Err("your vehicle is gone — the title reclaimed it".into());
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(p) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5438,7 +5451,7 @@ impl Game {
                     );
                 }
                 let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .ok_or("no local ped pointer")? as usize;
                 let Some(at) = self.entity_pos(ped_ptr) else {
                     return Err("the local ped has no position".into());
@@ -5493,13 +5506,13 @@ impl Game {
                 // so the def's key IS the slot.
                 let mut removed = 0usize;
                 for i in 0..u64::from(n) {
-                    let Some(d) = mem::read_u64((list + 8 * i) as usize).filter(|&d| d > 0x10000)
+                    let Some(d) = mem::read_u64((list + 8 * i) as usize).filter(|&d| mem::plausible_ptr(d as usize))
                     else {
                         continue;
                     };
                     let item = mem::read_u32(d as usize + 0x20).unwrap_or(0);
                     let key = mem::read_u64(d as usize + 0x10)
-                        .filter(|&k| k > 0x10000)
+                        .filter(|&k| mem::plausible_ptr(k as usize))
                         .and_then(|k| mem::read_u32(k as usize + 0xC))
                         .unwrap_or(0);
                     if key == 0 || (item != ADVANCED_TRACKER && key != TRACKER_SLOT) {
@@ -5928,7 +5941,7 @@ impl Game {
             unsafe { std::mem::transmute(self.base + 0x02EDE700) };
         // SAFETY: as above; it takes nothing and gives the owner pointer.
         let owner = unsafe { f() };
-        (owner > 0x10000).then_some(owner)
+        mem::plausible_ptr(owner).then_some(owner)
     }
 
     /// The cash balance of an inventory owner (CptnTrainer's
@@ -6421,9 +6434,16 @@ impl Game {
     /// The relationship object the title's workers use (CptnTrainer's
     /// `relationship`): a pointer at a fixed offset of the image.
     fn relationship_object(&self) -> Option<usize> {
-        mem::read_u64(self.base + 0x0A94_B7A8)
+        // The offset is hardcoded to one build: the image gate first —
+        // a build whose image ends before it is not that build, and
+        // nothing is read or written there.
+        const RELATIONSHIP_RVA: usize = 0x0A94_B7A8;
+        if !self.image_write_ok(RELATIONSHIP_RVA, 8) {
+            return None;
+        }
+        mem::read_u64(self.base + RELATIONSHIP_RVA)
             .map(|p| p as usize)
-            .filter(|p| *p > 0x10000)
+            .filter(|&p| mem::plausible_ptr(p))
     }
 
     /// Writes the relationship points into the object and calls the
@@ -6441,6 +6461,18 @@ impl Game {
         ) else {
             return false;
         };
+        // The fields must hold what a relationship object holds: the
+        // high bound never under the low one, both inside the game's
+        // relationship magnitudes, the block flag a byte's worth. A
+        // wrong build's same-named bytes fail here rather than take
+        // the writes.
+        if high < low
+            || !(-10_000..=10_000).contains(&high)
+            || !(-10_000..=10_000).contains(&low)
+            || blocked > 1
+        {
+            return false;
+        }
         let write_i32 = |at: usize, v: i32| mem::write(at, &v.to_le_bytes());
         write_i32(object + 0x188, high.max(points));
         write_i32(object + 0x18C, low.min(points));
@@ -7706,7 +7738,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// CptnMath's copy-nearest: the closest ped's model key, read from
     /// its memory (the model is at the entity's +0x20, key at +0x60).
     fn nearest_ped_model(&self) -> Option<u64> {
-        let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| p > 0x10000)? as usize;
+        let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| mem::plausible_ptr(p as usize))? as usize;
         let at = self.entity_pos(ped_ptr)?;
         let (storage, stride, slots_addr, capacity) = self.pool_at(PED_POOL_RVA)?;
         let slots = self.pool_slots(capacity, slots_addr)?;
@@ -7728,7 +7760,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             // CptnMath's exact chain: the model pointer at +0x20, the
             // key at its +0x60.
-            let Some(m) = mem::read_u64(entity + 0x20).filter(|&v| v > 0x10000) else {
+            let Some(m) = mem::read_u64(entity + 0x20).filter(|&v| mem::plausible_ptr(v as usize)) else {
                 continue;
             };
             let Some(key) = mem::read_u64(m as usize + 0x60).filter(|&k| k != 0) else {
@@ -7924,7 +7956,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             return;
         }
-        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| p > 0x10000)
+        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| mem::plausible_ptr(p as usize))
         else {
             return;
         };
@@ -8285,7 +8317,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             })
         };
         // The local ped: its position centres the range; itself never drawn.
-        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| p > 0x10000)
+        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA).filter(|&p| mem::plausible_ptr(p as usize))
         else {
             return out;
         };
@@ -8491,7 +8523,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // The local ped's entity pointer — the table's `[addr_local_ped]`
         // dereference — and its grid position as the centre.
         let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-            .filter(|&p| p > 0x10000)
+            .filter(|&p| mem::plausible_ptr(p as usize))
             .ok_or("no local ped pointer")? as usize;
         let Some([x, y, z]) = self.entity_pos(ped_ptr) else {
             return Err("the local ped has no position".into());
@@ -11909,7 +11941,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             || yes(CHARACTER_IS_SWITCHING)
                     });
                 let ready = mem::read_u64(self.base + LOCAL_PED_RVA)
-                    .filter(|&p| p > 0x10000)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
                     .and_then(|p| self.entity_pos(p as usize))
                     .is_some_and(|[x, y, z]| x * x + y * y + z * z > 1.0)
                     && !yes(IS_CUTSCENE_PLAYING)
@@ -12257,10 +12289,12 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // SAFETY: forwarded from this function's contract; one
                 // global write twice a second, as CptnMath's tick does.
                 let _ = unsafe { self.native(SET_MAX_WANTED_LEVEL, &[want as u64]) };
-                let _ = mem::write(
-                    self.base + MAX_WANTED_GLOBAL_RVA,
-                    &(want as i32).to_le_bytes(),
-                );
+                if self.image_write_ok(MAX_WANTED_GLOBAL_RVA, 4) {
+                    let _ = mem::write(
+                        self.base + MAX_WANTED_GLOBAL_RVA,
+                        &(want as i32).to_le_bytes(),
+                    );
+                }
                 // The score cap rides with the level cap at six stars,
                 // kept the same way: the title reasserts its own one
                 // on wanted-state changes, and without it the level
@@ -15492,15 +15526,16 @@ fn provide_player() {
                     .ok()
                     .or_else(|| std::fs::read_to_string(out_dir().join("vice.txt")).ok())
             } else {
-                let key = format!(
-                    "CPTNTRAINER_TP_{}",
-                    name.to_uppercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect::<String>()
-                );
+                // The file's name part is scrubbed like the variable's:
+                // a name is mod-controlled text, and a `/` or a `..` in
+                // it would read outside the actions folder.
+                let scrubbed = name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>();
+                let key = format!("CPTNTRAINER_TP_{}", scrubbed.to_uppercase());
                 std::env::var(key).ok().or_else(|| {
-                    std::fs::read_to_string(out_dir().join(format!("vp_{name}.txt"))).ok()
+                    std::fs::read_to_string(out_dir().join(format!("vp_{scrubbed}.txt"))).ok()
                 })
             }?;
             coords3(&text)

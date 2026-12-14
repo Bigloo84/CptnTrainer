@@ -86,6 +86,16 @@ pub fn read_u32(address: usize) -> Option<u32> {
     read(address, &mut b).then(|| u32::from_le_bytes(b))
 }
 
+/// Whether `p` can be a pointer to one of the title's heap objects:
+/// inside the user-mode half of the address space, above the null
+/// page's guard region, aligned as every game structure is. A filter,
+/// never a proof — the reads behind it stay checked — but it turns
+/// away what the loose `> 0x10000` waved through: small integers,
+/// counters and flags mistaken for addresses.
+pub fn plausible_ptr(p: usize) -> bool {
+    p >= 0x1_0000 && p < 0x0000_8000_0000_0000 && p % 4 == 0
+}
+
 /// Writes `data` at `address`; false when any part is not writable.
 pub fn write(address: usize, data: &[u8]) -> bool {
     let mut put = 0usize;

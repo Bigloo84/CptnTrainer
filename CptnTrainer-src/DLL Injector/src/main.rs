@@ -74,13 +74,52 @@ mod logs;
 #[cfg(windows)]
 mod gui;
 
-/// The crash trap: an access violation leaves its code, address and the
-/// thread's backtrace in `injector-crash.txt` beside the log before the
-/// process dies — the heap-corruption hunt needs the true site.
+/// The crash file's path, wide and NUL-ended, built once at startup.
+/// The trap itself must not allocate — it can run in the wreckage of a
+/// corrupted heap — so everything it needs is ready before anything
+/// can crash.
+#[cfg(windows)]
+static CRASH_PATH: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+/// Prepares the crash trap's one runtime need: the file's path.
+#[cfg(windows)]
+fn arm_crash_path() {
+    let mut wide_path: Vec<u16> = log_path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""))
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .collect();
+    if !wide_path.is_empty() && wide_path.last() != Some(&(b'\\' as u16)) {
+        wide_path.push(b'\\' as u16);
+    }
+    wide_path.extend("injector-crash.txt".encode_utf16());
+    wide_path.push(0);
+    let _ = CRASH_PATH.set(wide_path);
+}
+
+/// The crash trap: an access violation leaves its code, address and
+/// the module-relative offset in `injector-crash.txt` beside the log
+/// before the process dies — the heap-corruption hunt needs the true
+/// site.
+///
+/// Deliberately minimal: this runs in the wreckage of an exception,
+/// possibly with the heap itself corrupt — the old version captured a
+/// backtrace, formatted strings and rewrote the file, all of which
+/// allocate and can deadlock or crash again inside the trap. So: no
+/// allocation, no formatting machinery, no backtrace. Hex digits are
+/// written by hand into a stack buffer, the file opened and written
+/// with the raw syscalls, once. What it loses in beauty it wins in
+/// ever being written at all.
 #[cfg(windows)]
 unsafe extern "system" fn crash_trap(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, WriteFile,
+    };
+    const GENERIC_WRITE: u32 = 0x4000_0000;
     let (mut code, mut addr) = (0i32, 0usize);
     if !info.is_null() {
         let rec = (*info).ExceptionRecord;
@@ -94,25 +133,75 @@ unsafe extern "system" fn crash_trap(
     if (code as u32) & 0xC000_0000 != 0xC000_0000 {
         return 0;
     }
-    let bt = std::backtrace::Backtrace::force_capture();
-    let mut path = log_path()
-        .parent()
-        .map(|dir| dir.join("injector-crash.txt"))
-        .unwrap_or_else(|| PathBuf::from("injector-crash.txt"));
-    if path.as_os_str().is_empty() {
-        path = PathBuf::from("injector-crash.txt");
+    // The line, formatted without a single allocation: hex nibbles by
+    // hand into a stack buffer.
+    let base = GetModuleHandleW(std::ptr::null_mut()) as usize;
+    let rva = addr.wrapping_sub(base);
+    let mut buf = [0u8; 256];
+    let mut at = 0usize;
+    let put_hex = |buf: &mut [u8; 256], at: &mut usize, mut value: usize| {
+        let mut digits = [0u8; 16];
+        let mut n = 0;
+        loop {
+            digits[n] = b"0123456789abcdef"[value & 0xF];
+            value >>= 4;
+            n += 1;
+            if value == 0 || n == 16 {
+                break;
+            }
+        }
+        for i in (0..n).rev() {
+            if *at < buf.len() {
+                buf[*at] = digits[i];
+                *at += 1;
+            }
+        }
+    };
+    let put_str = |buf: &mut [u8; 256], at: &mut usize, text: &str| {
+        for &b in text.as_bytes() {
+            if *at < buf.len() {
+                buf[*at] = b;
+                *at += 1;
+            }
+        }
+    };
+    put_str(&mut buf, &mut at, "crash code 0x");
+    put_hex(&mut buf, &mut at, code as u32 as usize);
+    put_str(&mut buf, &mut at, " at 0x");
+    put_hex(&mut buf, &mut at, addr);
+    put_str(&mut buf, &mut at, " base 0x");
+    put_hex(&mut buf, &mut at, base);
+    put_str(&mut buf, &mut at, " rva 0x");
+    put_hex(&mut buf, &mut at, rva);
+    put_str(&mut buf, &mut at, "
+");
+    // The precomputed path — taken, never built: no allocation in here.
+    static FALLBACK: &[u16] = &[
+        b'i' as u16, b'n' as u16, b'j' as u16, b'e' as u16, b'c' as u16, b't' as u16, b'o' as u16,
+        b'r' as u16, b'-' as u16, b'c' as u16, b'r' as u16, b'a' as u16, b's' as u16, b'h' as u16,
+        b'.' as u16, b't' as u16, b'x' as u16, b't' as u16, 0,
+    ];
+    let path = CRASH_PATH.get().map(|v| v.as_slice()).unwrap_or(FALLBACK);
+    let file = CreateFileW(
+        path.as_ptr(),
+        GENERIC_WRITE,
+        0,
+        std::ptr::null(),
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+    if !file.is_null() && file as isize != -1 {
+        let mut wrote = 0u32;
+        WriteFile(file, buf.as_ptr() as *const _, at as u32, &mut wrote, std::ptr::null_mut());
+        windows_sys::Win32::Foundation::CloseHandle(file);
     }
-    let mut prev = std::fs::read_to_string(&path).unwrap_or_default();
-    let base = unsafe { GetModuleHandleW(std::ptr::null_mut()) } as usize;
-    prev.push_str(&format!(
-        "=== crash code {code:#x} at {addr:#x} base {base:#x} rva {:#x}\n{bt}\n",
-        addr.wrapping_sub(base)
-    ));
-    let _ = std::fs::write(&path, prev);
     0 // the search goes on — the process still dies, but the site is written
 }
 
 fn main() {
+    #[cfg(windows)]
+    arm_crash_path();
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
@@ -365,12 +454,13 @@ fn target(arg: &str) -> Result<u32, String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    // Exact names only: `victory.exe` must never land in
+    // `notvictory.exe`. (A full path is fine too — only its file name
+    // ever mattered, it is how the processes are listed.)
+    let _ = want.is_absolute();
     let found: Vec<u32> = processes()
         .into_iter()
-        .filter(|p| {
-            p.exe.to_lowercase() == name
-                || (!want.is_absolute() && p.exe.to_lowercase().ends_with(&name))
-        })
+        .filter(|p| p.exe.to_lowercase() == name)
         .map(|p| p.pid)
         .collect();
     match found.len() {
@@ -809,39 +899,29 @@ fn trainer_elsewhere(pid: u32) -> Option<Proc> {
         .find(|p| p.pid != pid && has_trainer_module(p.pid))
 }
 
-/// Whether `pid` already has a trainer DLL mapped — `CptnTrainer.dll`
-/// or any staged alternate (`CptnTrainer-N.dll`): a second copy in the
-/// same process would run the trainer twice.
+/// Whether a live trainer holds `pid` — whatever name its module
+/// carries. The trainer keeps the named mutex `Local\CptnTrainer-
+/// running-<pid>` for its whole life, as `CptnTrainer.dll` or as the
+/// `winmm.dll`/`version.dll` proxies alike, and even inert copies that
+/// could not unload keep it — so this one test is true in exactly the
+/// cases a fresh injection must refuse. A module scan never was: it
+/// knew only the one file name.
 fn has_trainer_module(pid: u32) -> bool {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-        let mut found = false;
-        if snap != INVALID_HANDLE_VALUE {
-            let mut entry: MODULEENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-            if Module32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    let name = String::from_utf16_lossy(
-                        &entry.szModule[..entry
-                            .szModule
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szModule.len())],
-                    )
-                    .to_lowercase();
-                    if name.starts_with("cptntrainer") && name.ends_with(".dll") {
-                        found = true;
-                        break;
-                    }
-                    if Module32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-        }
-        found
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = format!("Local\\CptnTrainer-running-{pid} ")
+        .encode_utf16()
+        .collect();
+    // SAFETY: the name is a valid wide string; a null answer is the
+    // mutex simply not existing.
+    let held = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if held.is_null() {
+        return false;
     }
+    unsafe {
+        CloseHandle(held);
+    }
+    true
 }
 
 /// `LoadLibraryW` of `dll` into `pid`, the classic remote thread. Every
@@ -875,14 +955,19 @@ fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
             CloseHandle(process);
             return Err(format!("[{E_ALLOC}] VirtualAllocEx: {}", std::io::Error::last_os_error()));
         }
+        let mut wrote = 0usize;
         let written = WriteProcessMemory(
             process,
             remote,
             path.as_ptr() as *const c_void,
             size,
-            std::ptr::null_mut(),
+            &mut wrote,
         );
-        if written == 0 {
+        // The whole string or nothing counts: a partial write leaves a
+        // truncated path the remote LoadLibraryW would then read — a
+        // dll that does not exist, loaded or errored in ways this
+        // report could never untangle.
+        if written == 0 || wrote != size {
             VirtualFreeEx(process, remote, 0, MEM_RELEASE);
             CloseHandle(process);
             return Err(format!("[{E_WRITE}] WriteProcessMemory: {}", std::io::Error::last_os_error()));
@@ -917,20 +1002,52 @@ fn inject(pid: u32, dll: &std::path::Path) -> Result<(), String> {
         // the failure is reported instead of a false success
         // (STILL_ACTIVE used to pass the code != 0 check).
         const STILL_ACTIVE: u32 = 259;
+        const WAIT_TIMEOUT: u32 = 0x102;
+        const WAIT_ABANDONED: u32 = 0x80;
+        const WAIT_FAILED: u32 = 0xFFFF_FFFF;
         let waited = WaitForSingleObject(thread, 30_000);
         let mut code: u32 = 0;
         GetExitCodeThread(thread, &mut code);
         CloseHandle(thread);
-        if waited == 0x102 || code == STILL_ACTIVE {
-            // WAIT_TIMEOUT: the load is still running — leave `remote`
-            // mapped rather than free memory the thread is reading.
+        if waited == WAIT_TIMEOUT || code == STILL_ACTIVE {
+            // The load is still running — leave `remote` mapped rather
+            // than free memory the thread is reading.
             CloseHandle(process);
             return Err(format!("[{E_RESULT}] LoadLibraryW did not finish in 30 s"));
         }
+        if waited == WAIT_FAILED || waited == WAIT_ABANDONED {
+            // The wait itself is in doubt: nothing may be concluded
+            // from an exit code read in the dark — but the thread's own
+            // state was terminal, so the path string is not still
+            // being read.
+            VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            CloseHandle(process);
+            return Err(format!("[{E_RESULT}] the wait on the remote thread failed ({waited:#x})"));
+        }
         VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-        CloseHandle(process);
         if code == 0 {
+            CloseHandle(process);
             return Err(format!("[{E_RESULT}] LoadLibraryW returned NULL in the target"));
+        }
+        // The exit code is an HMODULE squeezed into u32 — truncated,
+        // and meaningless as proof either way. The proof the trainer
+        // actually started is its guard mutex appearing: the thread
+        // inside the dll takes it as its very first step, whatever the
+        // module is named. Anything less was a loaded-but-dead copy,
+        // and the report must not call it a success.
+        let mut started = false;
+        for _ in 0..50 {
+            if has_trainer_module(pid) {
+                started = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        CloseHandle(process);
+        if !started {
+            return Err(format!(
+                "[{E_RESULT}] the dll loaded but the trainer never started in it — no guard appeared in 5 s (a launcher host, or a copy asleep by design)"
+            ));
         }
         Ok(())
     }
@@ -961,8 +1078,11 @@ const MODS_MARKERS: [&[u8]; 3] = [b"LARP_MODS_DIR", b"LARP_NO_MODS", b"mod loade
 /// The mods folder's name, beside the runner's exe.
 const MODS_DIR: &str = "mods";
 
-/// Where the picked folder is remembered — next to the trainer's own
-/// settings and log, `%LOCALAPPDATA%\victory\CptnTrainer\`.
+/// Where the picked folders are remembered — next to the trainer's own
+/// settings and log, `%LOCALAPPDATA%\victory\CptnTrainer\`. One folder
+/// a line: several runners can carry the install at once, and every one
+/// must stay visible to the uninstall — the single-folder note used to
+/// forget the rest.
 fn install_state_path() -> PathBuf {
     log_path()
         .parent()
@@ -970,11 +1090,42 @@ fn install_state_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("injector-install.txt"))
 }
 
-/// The folder the Install last wrote, if the note still points at an
-/// existing folder.
+/// Every folder the Install wrote, deduplicated, in the note's order.
+fn installed_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(install_state_path()) {
+        for line in text.lines() {
+            let dir = PathBuf::from(line.trim());
+            if line.trim().is_empty() || out.iter().any(|d| d == &dir) {
+                continue;
+            }
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// The first folder the Install wrote, if it still exists — the
+/// installation page's headline view; the uninstall works the full list.
 fn installed_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::fs::read_to_string(install_state_path()).ok()?.trim());
-    dir.is_dir().then_some(dir)
+    installed_dirs().into_iter().find(|dir| dir.is_dir())
+}
+
+/// Remembers `dir` among the install's folders — the existing list kept,
+/// the new one first, duplicates out.
+fn remember_install_dir(dir: &Path) {
+    let mut dirs = vec![dir.to_path_buf()];
+    dirs.extend(installed_dirs().into_iter().filter(|d| d != dir));
+    if let Some(parent) = install_state_path().parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text: String = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("
+");
+    let _ = std::fs::write(install_state_path(), text.as_bytes());
 }
 
 /// Whether `dir` currently carries the install — the trainer sitting in
@@ -983,9 +1134,43 @@ fn installed_in(dir: &Path) -> bool {
     dir.join(MODS_DIR).join(TRAINER_NAME).is_file()
 }
 
+/// Whether one exe's bytes carry any of the mods markers — streamed in
+/// megabyte chunks, with each window overlapping the last by the longest
+/// marker so no boundary hides one. The whole file is never in memory at
+/// once: runner exes can weigh hundreds of megabytes.
+fn exe_carries_mods(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let overlap = MODS_MARKERS.iter().map(|m| m.len()).max().unwrap_or(1) - 1;
+    let mut chunk = vec![0u8; 1024 * 1024 + overlap];
+    let mut filled = 0usize;
+    loop {
+        let start = if filled == 0 { 0 } else { overlap };
+        match file.read(&mut chunk[start..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                filled = start + n;
+                let window = &chunk[..filled];
+                if MODS_MARKERS.iter().any(|m| window.windows(m.len()).any(|w| w == *m)) {
+                    return true;
+                }
+                if n < chunk.len() - start {
+                    return false;
+                }
+                // The tail moves to the front so a marker split across
+                // the boundary is still seen whole.
+                chunk.copy_within(filled - overlap..filled, 0);
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// The runner exes in `dir` whose bytes carry the mods loader — the
 /// marker is a plain string in the binary, so scanning is enough. One
-/// shot at install time, the big exes are read whole.
+/// shot at install time, streamed chunk by chunk.
 fn mods_carrying_exes(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -1008,12 +1193,7 @@ fn mods_carrying_exes(dir: &Path) -> Vec<String> {
         {
             continue;
         }
-        if std::fs::read(&path)
-            .map(|bytes| MODS_MARKERS.iter().any(|m| {
-                bytes.windows(m.len()).any(|w| w == *m)
-            }))
-            .unwrap_or(false)
-        {
+        if exe_carries_mods(&path) {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 out.push(name.to_string());
             }
@@ -1088,8 +1268,18 @@ fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
         get_display_name: usize,
     }
 
+    // The apartment is balanced whatever path the picker takes: the
+    // guard's drop is the only `CoUninitialize` — the success path used
+    // to leave the count open, once per pick.
+    struct CoGuard;
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
     unsafe {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let _co = CoGuard;
         let mut dialog: *mut core::ffi::c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_FILE_OPEN_DIALOG,
@@ -1099,7 +1289,6 @@ fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
             &mut dialog,
         );
         if hr < 0 || dialog.is_null() {
-            CoUninitialize();
             return None;
         }
         let vtbl = *(dialog as *const *const FileOpenDialogVtbl);
@@ -1162,12 +1351,94 @@ fn pick_folder(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
 /// the folder is remembered. Whether a runner there actually carries
 /// the mods loader shapes the verdict line but never blocks: a fork may
 /// support it without the marker.
-/// Whether the dll at `path` is the trainer — the name is baked into
-/// its bytes many times over, and no system dll carries it.
+/// Whether the dll at `path` is the trainer — any build of it. The
+/// proof is its export signature: it is the one binary carrying the
+/// whole `winmm` face and the whole `version` face at once, so both
+/// `timeBeginPeriod` and `GetFileVersionInfoW` are in its export table.
+/// Nothing else exports the two families together — a foreign dll
+/// mentioning the name in a string resource does not pass, and an
+/// older or newer build of the trainer does. The parse is bounded and
+/// checked at every step: a truncated or malicious file is simply not
+/// ours.
 fn is_our_dll(path: &Path) -> bool {
-    std::fs::read(path)
-        .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
-        .unwrap_or(false)
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let exports = pe_export_names(&bytes);
+    exports.iter().any(|n| n == "timeBeginPeriod")
+        && exports.iter().any(|n| n == "GetFileVersionInfoW")
+}
+
+/// The export names of a PE image in memory — empty on any malformation.
+/// Every offset is checked against the file's size before use; nothing
+/// is trusted because the file says it.
+fn pe_export_names(bytes: &[u8]) -> Vec<String> {
+    let u32at = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u16at = |at: usize| -> Option<u16> {
+        bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let rva2off = |rva: u32| -> Option<usize> {
+        let pe = u32at(0x3C)? as usize;
+        let numsec = u16at(pe + 6)? as usize;
+        let sizeopt = u16at(pe + 20)? as usize;
+        let opt = pe + 24;
+        let sec = opt.checked_add(sizeopt)?;
+        for i in 0..numsec.min(96) {
+            let off = sec.checked_add(i * 40)?;
+            let (vs, va, rs, raw) = (
+                u32at(off + 8)? as usize,
+                u32at(off + 12)? as usize,
+                u32at(off + 16)? as usize,
+                u32at(off + 20)? as usize,
+            );
+            let span = vs.max(rs);
+            if (rva as usize) >= va && (rva as usize) < va + span {
+                return raw.checked_add((rva as usize) - va);
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let pe = match u32at(0x3C) {
+        Some(v) => v as usize,
+        None => return out,
+    };
+    if u32at(pe) != Some(0x0000_4550) {
+        return out;
+    }
+    // PE32+ magic at the optional header's start.
+    if u16at(pe + 24) != Some(0x20B) {
+        return out;
+    }
+    let export_rva = match u32at(pe + 24 + 112) {
+        Some(v) if v != 0 => v,
+        _ => return out,
+    };
+    let Some(dir) = rva2off(export_rva) else { return out };
+    let Some(count) = u32at(dir + 24) else { return out };
+    let Some(names_rva) = u32at(dir + 32) else { return out };
+    let Some(names) = rva2off(names_rva) else { return out };
+    for i in 0..count.min(8192) {
+        let Some(entry) = u32at(names + i as usize * 4) else { break };
+        let Some(at) = rva2off(entry) else { continue };
+        // A name is a NUL-ended ascii string inside the file, capped.
+        let end = bytes[at..]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(0)
+            .min(64);
+        if end == 0 {
+            continue;
+        }
+        if let Some(slice) = bytes.get(at..at + end) {
+            if slice.iter().all(|c| c.is_ascii_graphic()) {
+                out.push(String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+    }
+    out
 }
 
 /// Drops the trainer beside the exe as a proxy dll of `name`
@@ -1202,8 +1473,19 @@ fn install_in(dir: &Path) -> Result<String, String> {
     let trainer_src = stage_dll().map_err(|e| e.to_string())?;
     let mods = dir.join(MODS_DIR);
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the mods folder: {e}"))?;
-    std::fs::copy(&trainer_src, mods.join(TRAINER_NAME))
-        .map_err(|e| format!("cannot copy {TRAINER_NAME}: {e}"))?;
+    // The mods copy follows the proxies' rule: a file of the same name
+    // that is not the trainer's is never overwritten — whatever sits
+    // there belongs to someone, and destroying it is not the install's
+    // right. Ours — any build of it — is an update.
+    let target = mods.join(TRAINER_NAME);
+    if target.is_file() && !is_our_dll(&target) {
+        return Err(format!(
+            "a {TRAINER_NAME} that is not the trainer's is already in the mods folder — nothing was overwritten; move it aside first"
+        ));
+    }
+    if let Err(e) = std::fs::copy(&trainer_src, &target) {
+        return Err(format!("cannot copy {TRAINER_NAME}: {e}"));
+    }
     // The second carrying path: the same dll is a `winmm.dll` and a
     // `version.dll` proxy both (winmm is the runners' own import — the
     // one that loads for certain), so copies beside the exe are loaded
@@ -1212,13 +1494,14 @@ fn install_in(dir: &Path) -> Result<String, String> {
     // first runs the trainer, the others bow out (the per-process mutex
     // in DllMain). A foreign file of either name — another mod's — is
     // never overwritten: the remaining paths carry, the log says so.
+    // The proxies are redundant carrying paths by design: a skipped or
+    // failed one is never fatal — the mods copy is the spine — and the
+    // uninstall re-derives exactly what is ours in the folder, so no
+    // partial state needs undoing here.
     for name in ["winmm.dll", "version.dll"] {
         log_line(&drop_proxy(dir, &trainer_src, name));
     }
-    if let Some(parent) = install_state_path().parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(install_state_path(), dir.to_string_lossy().as_bytes());
+    remember_install_dir(dir);
     let carriers = mods_carrying_exes(dir);
     log_line(&format!(
         "install: trainer copied into {} — mods carriers: {}",
@@ -1234,39 +1517,66 @@ fn install_in(dir: &Path) -> Result<String, String> {
     })
 }
 
-/// The uninstall: only the trainer's own file leaves the mods folder —
-/// other mods and the folder itself stay — then the note goes.
+/// The uninstall: only the trainer's own files leave — other mods and
+/// the folders themselves stay — worked over every remembered folder,
+/// then the note goes. A foreign dll of any of the names is never
+/// touched, here exactly as at install.
 fn uninstall() -> Result<String, String> {
-    let dir = installed_dir().ok_or_else(|| crate::lang::tr().nothing_installed.to_string())?;
-    let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
-    let mut gone = false;
-    if trainer_path.is_file() {
-        std::fs::remove_file(&trainer_path)
-            .map_err(|e| format!("cannot remove {TRAINER_NAME}: {e}"))?;
-        gone = true;
+    let dirs = installed_dirs();
+    if dirs.is_empty() {
+        return Err(crate::lang::tr().nothing_installed.to_string());
     }
-    // The proxy copies go too — but only when they are ours: a foreign
-    // dll of either name (another mod's, never overwritten at install
-    // either) stays untouched whatever happens.
-    for name in ["winmm.dll", "version.dll"] {
-        let proxy = dir.join(name);
-        if !proxy.is_file() {
-            continue;
-        }
-        if !is_our_dll(&proxy) {
-            log_line(&format!("uninstall: {name} is not the trainer's — left in place"));
-            continue;
-        }
-        match std::fs::remove_file(&proxy) {
-            Ok(()) => {
-                log_line(&format!("uninstall: {name} proxy removed"));
-                gone = true;
+    let mut gone = false;
+    for dir in &dirs {
+        let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
+        // The mods copy only leaves when it is provably the trainer's —
+        // a foreign file under the same name is nobody's to delete.
+        if trainer_path.is_file() {
+            if is_our_dll(&trainer_path) {
+                match std::fs::remove_file(&trainer_path) {
+                    Ok(()) => gone = true,
+                    Err(e) => log_line(&format!(
+                        "uninstall: {}: cannot remove {TRAINER_NAME}: {e}",
+                        dir.display()
+                    )),
+                }
+            } else {
+                log_line(&format!(
+                    "uninstall: {}: {TRAINER_NAME} is not the trainer's — left in place",
+                    dir.display()
+                ));
             }
-            Err(e) => log_line(&format!("uninstall: {name} proxy could not be removed: {e}")),
+        }
+        for name in ["winmm.dll", "version.dll"] {
+            let proxy = dir.join(name);
+            if !proxy.is_file() {
+                continue;
+            }
+            if !is_our_dll(&proxy) {
+                log_line(&format!(
+                    "uninstall: {}: {name} is not the trainer's — left in place",
+                    dir.display()
+                ));
+                continue;
+            }
+            match std::fs::remove_file(&proxy) {
+                Ok(()) => {
+                    log_line(&format!("uninstall: {}: {name} proxy removed", dir.display()));
+                    gone = true;
+                }
+                Err(e) => log_line(&format!(
+                    "uninstall: {}: {name} proxy could not be removed: {e}",
+                    dir.display()
+                )),
+            }
         }
     }
     let _ = std::fs::remove_file(install_state_path());
-    log_line(&format!("uninstall: {} {}", if gone { "trainer removed from" } else { "nothing to remove in" }, dir.display()));
+    log_line(&format!(
+        "uninstall: {} over {} folder(s)",
+        if gone { "trainer removed" } else { "nothing to remove" },
+        dirs.len()
+    ));
     Ok(if gone {
         crate::lang::tr().removed_ok.to_string()
     } else {

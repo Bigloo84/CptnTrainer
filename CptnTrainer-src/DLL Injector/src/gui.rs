@@ -190,6 +190,13 @@ struct App {
     carriers: Vec<String>,
     install_status: String,
     install_tone: Tone,
+    /// The running install/uninstall's outcome, drained like the
+    /// injection's — the copies and the exe scan never block the UI.
+    install_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// The carrier scan's answer (its folder, the exes found): the
+    /// runner exes are hundreds of megabytes streamed chunk by chunk —
+    /// a thread's work, never the window's.
+    scan_rx: Option<std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<String>)>>,
 }
 
 pub fn run() {
@@ -252,6 +259,8 @@ pub fn run() {
             carriers: Vec::new(),
             install_status: String::new(),
             install_tone: Tone::Neutral,
+            install_rx: None,
+            scan_rx: None,
         });
         // Ownership moves into the window: WM_DESTROY reclaims the box
         // through GWLP_USERDATA — anything else drops nothing.
@@ -338,12 +347,60 @@ fn drain_result(_hwnd: HWND, app: &mut App) -> bool {
 /// which exes there would load it, and the shape of the status panel.
 fn reload_install(app: &mut App) {
     app.dir = installed_dir();
-    app.carriers = app
-        .dir
-        .as_ref()
-        .filter(|dir| installed_in(dir))
-        .map(|dir| mods_carrying_exes(dir))
-        .unwrap_or_default();
+    // The scan streams big exes chunk by chunk: a worker's job, picked
+    // up by the fast timer. One scan at a time — a folder unchanged
+    // keeps its answer rather than scanning again.
+    if let Some(dir) = app.dir.as_ref().filter(|dir| installed_in(dir)) {
+        if app.scan_rx.is_none() {
+            let dir = dir.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.scan_rx = Some(rx);
+            std::thread::spawn(move || {
+                let found = mods_carrying_exes(&dir);
+                let _ = tx.send((dir, found));
+            });
+        }
+    } else {
+        app.carriers = Vec::new();
+        app.scan_rx = None;
+    }
+}
+
+/// Picks up the install/uninstall and carrier-scan answers, if any are
+/// waiting. Answers whether a redraw is due.
+fn drain_install(app: &mut App) -> bool {
+    let mut changed = false;
+    if let Some(rx) = &app.install_rx {
+        if let Ok(result) = rx.try_recv() {
+            app.install_rx = None;
+            match result {
+                Ok(msg) => {
+                    app.install_status = msg;
+                    app.install_tone = Tone::Ok;
+                }
+                Err(e) => {
+                    app.install_status = e;
+                    app.install_tone = Tone::Err;
+                }
+            }
+            changed = true;
+        }
+    }
+    if let Some(rx) = &app.scan_rx {
+        if let Ok((dir, found)) = rx.try_recv() {
+            app.scan_rx = None;
+            if app.dir.as_ref() == Some(&dir) {
+                app.carriers = found;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        // The install view of the world may have moved under the work —
+        // a fresh install needs its carriers scanned too.
+        reload_install(app);
+    }
+    changed
 }
 
 /// A point's membership in a logical rectangle.
@@ -461,8 +518,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_TIMER if wp == 3 => {
-            // The fast poll: only the injection's answer, nothing else.
-            let got = drain_result(hwnd, app);
+            // The fast poll: the workers' answers, nothing else.
+            let got = drain_result(hwnd, app) | drain_install(app);
             if got {
                 InvalidateRect(hwnd, null_mut(), 0);
             }
@@ -616,34 +673,32 @@ fn click_install(hwnd: HWND, app: &mut App, x: i32, y: i32) {
         return;
     }
     if (INSTALL_X..INSTALL_X + INSTALL_W).contains(&x) {
+        // One install pass at a time: the buttons go quiet while the
+        // worker copies and scans — the window stays alive meanwhile.
+        if app.install_rx.is_some() {
+            return;
+        }
         match pick_folder(hwnd) {
             // A cancelled picker says nothing — the user cancelled on purpose.
             None => return,
             Some(dir) => {
                 log_line(&format!("install: folder picked: {}", dir.display()));
-                match install_in(&dir) {
-                    Ok(msg) => {
-                        app.install_status = msg;
-                        app.install_tone = Tone::Ok;
-                    }
-                    Err(e) => {
-                        app.install_status = e;
-                        app.install_tone = Tone::Err;
-                    }
-                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.install_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(install_in(&dir));
+                });
             }
         }
     } else if (UNINSTALL_X..UNINSTALL_X + UNINSTALL_W).contains(&x) {
-        match uninstall() {
-            Ok(msg) => {
-                app.install_status = msg;
-                app.install_tone = Tone::Ok;
-            }
-            Err(e) => {
-                app.install_status = e;
-                app.install_tone = Tone::Err;
-            }
+        if app.install_rx.is_some() {
+            return;
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.install_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(uninstall());
+        });
     } else {
         return;
     }
@@ -738,6 +793,32 @@ fn inject_selected(app: &mut App) {
     };
     let pid = proc.pid;
     let exe = proc.exe.clone();
+    // A process the picker does not know as a game port gets one
+    // explicit confirmation: a misclick here writes into whatever the
+    // row really is — the browser, the chat, the launcher — and the
+    // trainer would run inside it.
+    if !crate::FAVORITES.iter().any(|f| exe.eq_ignore_ascii_case(f)) {
+        let text = tr().confirm_inject_fmt.replace("{c}", &exe);
+        let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_title: Vec<u16> = tr()
+            .confirm_inject_title
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND
+        let answer = unsafe {
+            MessageBoxW(
+                app.hwnd,
+                wide_text.as_ptr(),
+                wide_title.as_ptr(),
+                0x4 | 0x30 | 0x1_0000,
+            )
+        };
+        if answer != 6 {
+            // Refused: nothing happens, the status simply stays put.
+            return;
+        }
+    }
     if has_trainer_module(pid) {
         app.status = tr().already_loaded_fmt.replace("{c}", &exe);
         app.tone = Tone::Err;
@@ -790,7 +871,23 @@ unsafe fn draw(hwnd: HWND, app: &App) {
     let w = client.right;
     let h = client.bottom;
     let mem = windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(dc);
-    let bmp = windows_sys::Win32::Graphics::Gdi::CreateCompatibleBitmap(dc, w, h);
+    let bmp = if mem.is_null() {
+        std::ptr::null_mut()
+    } else {
+        windows_sys::Win32::Graphics::Gdi::CreateCompatibleBitmap(dc, w, h)
+    };
+    if mem.is_null() || bmp.is_null() {
+        // Out of GDI memory the frame simply does not paint — better a
+        // blank beat than a cascade of draws into a null device.
+        if !mem.is_null() {
+            windows_sys::Win32::Graphics::Gdi::DeleteDC(mem);
+        }
+        if !bmp.is_null() {
+            DeleteObject(bmp as HGDIOBJ);
+        }
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let old_bmp = SelectObject(mem, bmp as HGDIOBJ);
     fill(mem, &client, BG);
     let font = GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ;

@@ -202,8 +202,10 @@ pub fn wanted() -> bool {
     let Some(at) = view(false) else {
         return false;
     };
-    // SAFETY: the mapped wire, read as the struct it is.
-    unsafe { (*at).wanted != 0 }
+    // SAFETY: the mapped wire, read as the struct it is — volatile:
+    // the other side is another process, and the compiler must never
+    // cache or drop what it cannot see changing.
+    unsafe { std::ptr::addr_of!((*at).wanted).read_volatile() != 0 }
 }
 
 #[cfg(not(windows))]
@@ -221,8 +223,8 @@ pub fn want(on: bool) {
         let Some(at) = view(false) else {
             return;
         };
-        // SAFETY: the mapped wire's flag.
-        unsafe { (*at).wanted = u32::from(on) };
+        // SAFETY: the mapped wire's flag, volatile as `wanted`'s read.
+        unsafe { std::ptr::addr_of_mut!((*at).wanted).write_volatile(u32::from(on)) };
     }
     #[cfg(not(windows))]
     let _ = on;
@@ -234,16 +236,21 @@ pub fn snapshot() -> Option<Wire> {
     #[cfg(windows)]
     {
         let at = view(false)?;
-        // SAFETY: the mapped wire; the copy is a plain struct of integers.
+        // SAFETY: the mapped wire; the copy is a plain struct of
+        // integers. Every access volatile with fences at the seqlock's
+        // edges: plain reads could be reordered, merged or torn by the
+        // compiler against writes it cannot see — the other process's.
         unsafe {
             for _ in 0..4 {
-                let s1 = (*at).seq;
+                let s1 = std::ptr::addr_of!((*at).seq).read_volatile();
                 if s1 & 1 == 1 {
                     std::hint::spin_loop();
                     continue;
                 }
-                let copy = *at;
-                let s2 = (*at).seq;
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let copy = at.read_volatile();
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let s2 = std::ptr::addr_of!((*at).seq).read_volatile();
                 if s1 == s2 {
                     return Some(copy);
                 }
@@ -267,23 +274,29 @@ pub fn publish_slow(fields: &Slow) {
         let n = text.len().min(field.len() - 1);
         field[..n].copy_from_slice(&text.as_bytes()[..n]);
     };
-    // SAFETY: the producer's own mapping; fields written between the two seq stores.
+    // SAFETY: the producer's own mapping; fields written between the
+    // two seq stores. Volatile and fenced as the reader's side: the
+    // seqlock's whole point is that neither seq store may drift across
+    // the data writes it brackets.
     unsafe {
-        (*at).seq = (*at).seq.wrapping_add(1);
+        let seq = std::ptr::addr_of_mut!((*at).seq);
+        seq.write_volatile(seq.read_volatile().wrapping_add(1));
+        std::sync::atomic::fence(Ordering::SeqCst);
         put(&mut (*at).console, &fields.console);
         put(&mut (*at).upscaler, &fields.upscaler);
         put(&mut (*at).framegen, &fields.framegen);
-        (*at).rt = fields.rt;
-        (*at).scene = fields.scene;
-        (*at).output = fields.output;
-        (*at).gpu_busy_ms = fields.gpu_busy_ms;
-        (*at).gpu_wait_ms = fields.gpu_wait_ms;
-        (*at).submit_ms = fields.submit_ms;
-        (*at).draws = fields.draws;
-        (*at).dropped = fields.dropped;
-        (*at).vram_used_gb = fields.vram_used_gb;
-        (*at).vram_budget_gb = fields.vram_budget_gb;
-        (*at).seq = (*at).seq.wrapping_add(1);
+        std::ptr::addr_of_mut!((*at).rt).write_volatile(fields.rt);
+        std::ptr::addr_of_mut!((*at).scene).write_volatile(fields.scene);
+        std::ptr::addr_of_mut!((*at).output).write_volatile(fields.output);
+        std::ptr::addr_of_mut!((*at).gpu_busy_ms).write_volatile(fields.gpu_busy_ms);
+        std::ptr::addr_of_mut!((*at).gpu_wait_ms).write_volatile(fields.gpu_wait_ms);
+        std::ptr::addr_of_mut!((*at).submit_ms).write_volatile(fields.submit_ms);
+        std::ptr::addr_of_mut!((*at).draws).write_volatile(fields.draws);
+        std::ptr::addr_of_mut!((*at).dropped).write_volatile(fields.dropped);
+        std::ptr::addr_of_mut!((*at).vram_used_gb).write_volatile(fields.vram_used_gb);
+        std::ptr::addr_of_mut!((*at).vram_budget_gb).write_volatile(fields.vram_budget_gb);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        seq.write_volatile(seq.read_volatile().wrapping_add(1));
     }
 }
 

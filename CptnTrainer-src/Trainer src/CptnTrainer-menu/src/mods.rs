@@ -191,8 +191,19 @@ pub fn request_reload() {
 
 /// A label or id kept for the menu's life: items name themselves with
 /// `&'static str`, and the same few strings come back at every reload.
+///
+/// Bounded, because interned memory never comes back: a mod generating
+/// fresh labels in a loop would otherwise grow the process without end.
+/// Strings past the cap are truncated, and a full table reuses one
+/// shared overflow label — the menu degrades to a mark, never to a leak.
 fn intern(text: &str) -> &'static str {
     static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    /// One string's cap — far past any real label or help line.
+    const TEXT_CAP: usize = 512;
+    /// The table's cap — far past the few hundred ids and labels a
+    /// large mod set carries. Past it everything shares one mark.
+    const SEEN_CAP: usize = 8192;
+    static FULL: &str = "…";
     let mut seen = SEEN
         .get_or_init(Default::default)
         .lock()
@@ -200,7 +211,15 @@ fn intern(text: &str) -> &'static str {
     if let Some(&known) = seen.get(text) {
         return known;
     }
-    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    if seen.len() >= SEEN_CAP {
+        return FULL;
+    }
+    // A boundary the utf8 keeps whole: truncate on a char edge.
+    let mut end = text.len().min(TEXT_CAP);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let leaked: &'static str = Box::leak(text[..end].to_owned().into_boxed_str());
     seen.insert(leaked);
     leaked
 }

@@ -1084,8 +1084,10 @@ unsafe fn patch_module(
                     patched[target_index] += 1;
                     break;
                 }
-                if let Some(current) = read_u64_at(slot) {
-                    if write_slot(slot, target.detour) {
+                if let Some(current) = read_u64_at(slot)
+                    && write_slot(slot, target.detour)
+                {
+
                         patched[target_index] += 1;
                         // Tracked for the restore: the slot, the detour
                         // put there and what the loader had written — a

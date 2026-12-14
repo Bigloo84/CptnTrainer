@@ -138,6 +138,8 @@ pub struct Tr {
     pub nothing_installed: &'static str,
     pub no_runner_exe: &'static str,
     pub pick_folder_title: &'static str,
+    pub confirm_inject_fmt: &'static str,
+    pub confirm_inject_title: &'static str,
 }
 
 /// English — the fallback every other language is measured against.
@@ -195,6 +197,8 @@ pub const EN: Tr = Tr {
     nothing_installed: "nothing is installed",
     no_runner_exe: "no runner exe in that folder",
     pick_folder_title: "Pick the runner's folder — the one holding vodka.exe / larp.exe",
+    confirm_inject_fmt: "{c} is not a known game port — inject the trainer into it anyway?",
+    confirm_inject_title: "Unrecognized target",
 };
 
 /// Français — même couverture, mot pour mot à sa place.
@@ -253,6 +257,8 @@ pub const FR: Tr = Tr {
     nothing_installed: "rien n'est installé",
     no_runner_exe: "aucun exe de runner dans ce dossier",
     pick_folder_title: "Choisis le dossier du runner — celui qui contient vodka.exe / larp.exe",
+    confirm_inject_fmt: "{c} n'est pas un port de jeu connu — injecter le trainer quand même ?",
+    confirm_inject_title: "Cible non reconnue",
 };
 
 /// Türkçe — aynı kapsam, yerli yerinde. Düğme adları öteki dillerle
@@ -312,6 +318,8 @@ pub const TR_TR: Tr = Tr {
     nothing_installed: "hiçbir şey kurulu değil",
     no_runner_exe: "o klasörde runner exe'si yok",
     pick_folder_title: "Runner'ın klasörünü seç — vodka.exe / larp.exe dosyasını içeren klasörü",
+    confirm_inject_fmt: "{c} bilinen bir oyun portu değil — trainer yine de enjekte edilsin mi?",
+    confirm_inject_title: "Tanınmayan hedef",
 };
 
 /// Español — la misma cobertura, en su lugar.
@@ -369,6 +377,8 @@ pub const ES: Tr = Tr {
     nothing_installed: "nada está instalado",
     no_runner_exe: "ningún exe de runner en esa carpeta",
     pick_folder_title: "Elige la carpeta del runner — la que contiene vodka.exe / larp.exe",
+    confirm_inject_fmt: "{c} no es un port de juego conocido — ¿inyectar el trainer de todos modos?",
+    confirm_inject_title: "Objetivo no reconocido",
 };
 
 /// 简体中文 — 同样的覆盖范围。
@@ -424,6 +434,8 @@ pub const ZH: Tr = Tr {
     nothing_installed: "未安装任何内容",
     no_runner_exe: "该文件夹中没有运行器 exe",
     pick_folder_title: "选择运行器文件夹 — 即包含 vodka.exe / larp.exe 的文件夹",
+    confirm_inject_fmt: "{c} 不是已知的游戏端口 — 仍要注入 trainer 吗？",
+    confirm_inject_title: "未识别的目标",
 };
 
 /// 繁體中文 — 同樣的覆蓋範圍。
@@ -479,6 +491,8 @@ pub const ZH_HANT: Tr = Tr {
     nothing_installed: "未安裝任何內容",
     no_runner_exe: "該資料夾中沒有運行器 exe",
     pick_folder_title: "選擇運行器資料夾 — 即包含 vodka.exe / larp.exe 的資料夾",
+    confirm_inject_fmt: "{c} 不是已知的遊戲端口 — 仍要注入 trainer 嗎？",
+    confirm_inject_title: "未識別的目標",
 };
 
 /// The current language's strings.
