@@ -20,6 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     FillRect, GetStockObject, HDC, HGDIOBJ, InvalidateRect, NULL_PEN, PAINTSTRUCT, SelectObject,
     SetBkMode, SetTextColor, TRANSPARENT, TextOutW, UpdateWindow,
 };
+use windows_sys::Win32::Graphics::Gdi as gdi;
 use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -49,55 +50,66 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 // ---------------------------------------------------------------------
 
 const W: i32 = 620;
-const H: i32 = 560;
+const H: i32 = 580;
+const PAD: i32 = 24;
 
 // The header: language top-left, branding centered.
-const LANG_X: i32 = 16;
-const LANG_Y: i32 = 11;
-const LANG_W: i32 = 102;
-const LANG_H: i32 = 27;
-const DROP_W: i32 = 150;
-const DROP_ROW: i32 = 30;
-const DROP_TOP: i32 = LANG_Y + LANG_H + 2;
+const LANG_X: i32 = PAD;
+const LANG_Y: i32 = 18;
+const LANG_W: i32 = 78;
+const LANG_H: i32 = 28;
+const DROP_W: i32 = 156;
+const DROP_ROW: i32 = 32;
+const DROP_PAD: i32 = 4;
+const DROP_TOP: i32 = LANG_Y + LANG_H + 6;
 
 // The tab strip.
-const TAB_Y: i32 = 52;
-const TAB_H: i32 = 32;
-const TAB_W: i32 = 186;
-const TAB_INJ_X: i32 = 16;
-const TAB_INS_X: i32 = 210;
+const TAB_Y: i32 = 84;
+const TAB_H: i32 = 34;
+const TAB_W: i32 = 150;
+const TAB_INJ_X: i32 = PAD;
+const TAB_INS_X: i32 = PAD + TAB_W + 8;
 
 // The Injection page.
-const ROW_H: i32 = 38;
-const LIST_TOP: i32 = 118;
-const LIST_BOTTOM: i32 = 346;
+const ROW_H: i32 = 40;
+const LIST_TOP: i32 = 160;
+const LIST_BOTTOM: i32 = 400;
 const ROWS_SHOWN: usize = ((LIST_BOTTOM - LIST_TOP) / ROW_H) as usize;
-const STATUS_TOP: i32 = 356;
-const STATUS_BOTTOM: i32 = 402;
-const INJBTN_Y: i32 = 414;
-const INJBTN_H: i32 = 46;
+const STATUS_TOP: i32 = 412;
+const STATUS_BOTTOM: i32 = 452;
+const INJBTN_Y: i32 = 470;
+const INJBTN_H: i32 = 54;
 
 // The Installation page.
-const HOW_TOP: i32 = 96;
-const HOW_BOTTOM: i32 = 210;
-const DO_TOP: i32 = 220;
-const DO_BOTTOM: i32 = 326;
-const NOTE_Y: i32 = 334;
-const ISTATUS_TOP: i32 = 368;
-const ISTATUS_BOTTOM: i32 = 450;
-const IBTN_Y: i32 = 462;
+const HOW_TOP: i32 = 132;
+const DO_TOP: i32 = 256;
+const NOTE_Y: i32 = 370;
+const ISTATUS_TOP: i32 = 412;
+const IBTN_Y: i32 = 498;
 const IBTN_H: i32 = 44;
+const INSTALL_X: i32 = PAD;
+const INSTALL_W: i32 = 190;
+const UNINSTALL_X: i32 = PAD + INSTALL_W + 12;
+const UNINSTALL_W: i32 = 170;
 
-const ACCENT: COLORREF = rgb(255, 174, 89);
-const WARM: COLORREF = rgb(255, 174, 89);
-const BG: COLORREF = rgb(15, 17, 23);
-const PANEL: COLORREF = rgb(24, 27, 35);
-const ROW: COLORREF = rgb(29, 33, 42);
-const ROW_SELECTED: COLORREF = rgb(88, 58, 32);
-const WHITE: COLORREF = rgb(240, 241, 245);
-const MUTED: COLORREF = rgb(151, 158, 171);
-const GREEN: COLORREF = rgb(102, 210, 156);
-const RED: COLORREF = rgb(242, 123, 123);
+// Palette — a Vice City dusk: night violet, hot pink, sunset orange.
+const BG: COLORREF = rgb(12, 9, 22);
+const DUSK_MID: COLORREF = rgb(70, 20, 82);
+const PANEL_EDGE: COLORREF = rgb(44, 34, 68);
+const POPUP: COLORREF = rgb(30, 22, 50);
+const ROW: COLORREF = rgb(24, 18, 41);
+const ROW_SELECTED: COLORREF = rgb(52, 22, 62);
+const BTN_IDLE: COLORREF = rgb(38, 29, 60);
+const PINK: COLORREF = rgb(255, 56, 142);
+const ORANGE: COLORREF = rgb(255, 146, 61);
+const WHITE: COLORREF = rgb(246, 244, 252);
+const SOFT: COLORREF = rgb(190, 176, 216);
+const MUTED: COLORREF = rgb(140, 129, 168);
+const GREEN: COLORREF = rgb(72, 226, 178);
+const RED: COLORREF = rgb(255, 98, 112);
+
+const SEMI: i32 = 600;
+const BOLD: i32 = 700;
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
@@ -339,15 +351,26 @@ fn inside(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
     (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y)
 }
 
+/// Whether a logical point is inside the open language dropdown.
+fn in_dropdown(x: i32, y: i32) -> bool {
+    inside(x, y, LANG_X, DROP_TOP, DROP_W, DROP_ROW * lang::COUNT as i32 + DROP_PAD * 2)
+}
+
+/// The dropdown row under a logical y.
+fn dropdown_row(y: i32) -> usize {
+    ((y - DROP_TOP - DROP_PAD) / DROP_ROW).clamp(0, lang::COUNT as i32 - 1) as usize
+}
+
 /// The interactive zone under a logical point — the hit-test both the
 /// hover and the click share, so what lights up is always what fires.
 fn zone_at(app: &App, x: i32, y: i32) -> Hover {
     // The open dropdown covers the page — its rows answer first.
     if app.lang_open {
-        if inside(x, y, LANG_X, DROP_TOP, DROP_W, DROP_ROW * lang::COUNT as i32) {
-            return Hover::Drop(((y - DROP_TOP) / DROP_ROW).clamp(0, lang::COUNT as i32 - 1) as usize);
-        }
-        return Hover::None;
+        return if in_dropdown(x, y) {
+            Hover::Drop(dropdown_row(y))
+        } else {
+            Hover::None
+        };
     }
     if inside(x, y, LANG_X, LANG_Y, LANG_W, LANG_H) {
         return Hover::Lang;
@@ -362,7 +385,7 @@ fn zone_at(app: &App, x: i32, y: i32) -> Hover {
     }
     match app.tab {
         Tab::Inject => {
-            if inside(x, y, 16, INJBTN_Y, W - 32, INJBTN_H) {
+            if inside(x, y, PAD, INJBTN_Y, W - PAD * 2, INJBTN_H) {
                 Hover::InjectBtn
             } else if (LIST_TOP..LIST_BOTTOM).contains(&y) {
                 let i = app.scroll + ((y - LIST_TOP) / ROW_H) as usize;
@@ -372,11 +395,9 @@ fn zone_at(app: &App, x: i32, y: i32) -> Hover {
             }
         }
         Tab::Install => {
-            if !(IBTN_Y..IBTN_Y + IBTN_H).contains(&y) {
-                Hover::None
-            } else if (16..196).contains(&x) {
+            if inside(x, y, INSTALL_X, IBTN_Y, INSTALL_W, IBTN_H) {
                 Hover::InstallBtn
-            } else if (206..386).contains(&x) {
+            } else if inside(x, y, UNINSTALL_X, IBTN_Y, UNINSTALL_W, IBTN_H) {
                 Hover::UninstallBtn
             } else {
                 Hover::None
@@ -548,9 +569,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 fn click(hwnd: HWND, app: &mut App, x: i32, y: i32) {
     // The open dropdown swallows the click wherever it lands.
     if app.lang_open {
-        if inside(x, y, LANG_X, DROP_TOP, DROP_W, DROP_ROW * lang::COUNT as i32) {
-            let row = (y - DROP_TOP) / DROP_ROW;
-            lang::set_index(row as usize);
+        if in_dropdown(x, y) {
+            lang::set_index(dropdown_row(y));
         }
         app.lang_open = false;
         return;
@@ -585,7 +605,7 @@ fn click_inject(app: &mut App, x: i32, y: i32) {
         if i < app.shown.len() {
             app.selected = i;
         }
-    } else if inside(x, y, 16, INJBTN_Y, W - 32, INJBTN_H) {
+    } else if inside(x, y, PAD, INJBTN_Y, W - PAD * 2, INJBTN_H) {
         inject_selected(app);
     }
 }
@@ -595,7 +615,7 @@ fn click_install(hwnd: HWND, app: &mut App, x: i32, y: i32) {
     if !(IBTN_Y..IBTN_Y + IBTN_H).contains(&y) {
         return;
     }
-    if (16..196).contains(&x) {
+    if (INSTALL_X..INSTALL_X + INSTALL_W).contains(&x) {
         match pick_folder(hwnd) {
             // A cancelled picker says nothing — the user cancelled on purpose.
             None => return,
@@ -613,7 +633,7 @@ fn click_install(hwnd: HWND, app: &mut App, x: i32, y: i32) {
                 }
             }
         }
-    } else if (206..386).contains(&x) {
+    } else if (UNINSTALL_X..UNINSTALL_X + UNINSTALL_W).contains(&x) {
         match uninstall() {
             Ok(msg) => {
                 app.install_status = msg;
@@ -777,6 +797,7 @@ unsafe fn draw(hwnd: HWND, app: &App) {
     let old = SelectObject(mem, font);
     SetBkMode(mem, TRANSPARENT as i32);
     let s = app.scale;
+    draw_backdrop(mem, &client, s);
 
     draw_header(mem, client.right, s, app);
     draw_tabs(mem, s, app);
@@ -807,18 +828,25 @@ unsafe fn draw(hwnd: HWND, app: &App) {
     EndPaint(hwnd, &ps);
 }
 
-/// The header: the language button at the top-left, the branding
-/// centered — flag, language name and a chevron for the dropdown.
+/// The backdrop: one soft dusk gradient behind the header, nothing else.
+unsafe fn draw_backdrop(dc: HDC, client: &RECT, s: f32) {
+    let sky = RECT { left: 0, top: 0, right: client.right, bottom: px(s, 150) };
+    gradient(dc, &sky, blend(DUSK_MID, BG, 0.3), BG, true);
+}
+
+/// The header: the language pill at the top-left, the branding centered.
 unsafe fn draw_header(dc: HDC, width: i32, s: f32, app: &App) {
-    // The language button — the panel lightens as the hover fade comes in.
-    let rect = RECT {
-        left: px(s, LANG_X),
-        top: px(s, LANG_Y),
-        right: px(s, LANG_X + LANG_W),
-        bottom: px(s, LANG_Y + LANG_H),
-    };
-    fill(dc, &rect, blend(PANEL, WHITE, 0.10 * app.fades[FADE_LANG]));
-    draw_flag(dc, s, LANG_X + 8, LANG_Y + 7, lang::current());
+    let fade = app.fades[FADE_LANG];
+    if fade > 0.0 {
+        let pill = RECT {
+            left: px(s, LANG_X),
+            top: px(s, LANG_Y),
+            right: px(s, LANG_X + LANG_W),
+            bottom: px(s, LANG_Y + LANG_H),
+        };
+        round_fill(dc, &pill, px(s, LANG_H / 2), blend(BG, WHITE, 0.14 * fade));
+    }
+    draw_flag(dc, s, LANG_X + 11, LANG_Y + 8, lang::current());
     let word = match lang::current() {
         Lang::En => "EN",
         Lang::Fr => "FR",
@@ -827,49 +855,73 @@ unsafe fn draw_header(dc: HDC, width: i32, s: f32, app: &App) {
         Lang::Zh => "简",
         Lang::ZhHant => "繁",
     };
-    text_scaled(dc, s, LANG_X + 32, LANG_Y + 4, word, 14, WHITE);
-    text_scaled(dc, s, LANG_X + LANG_W - 22, LANG_Y + 6, "▾", 12, MUTED);
+    put(dc, s, LANG_X + 35, LANG_Y + 7, word, 13, SEMI, 1, Align::Left, blend(SOFT, WHITE, fade));
+    put(dc, s, LANG_X + LANG_W - 11, LANG_Y + 8, "▾", 11, 400, 0, Align::Right, SOFT);
 
-    // The branding, centered over the window's width.
-    let center = width / 2;
-    centered(dc, s, center, 5, "CptnTrainer", 26, WHITE);
-    centered(dc, s, center, 33, tr().tagline, 12, ACCENT);
+    // The branding: wide-tracked caps, the second half in pink.
+    let size = px(s, 30);
+    let track = px(s, 6);
+    let (left, right) = ("CPTN", "TRAINER");
+    let wl = measure(dc, left, size, BOLD, track);
+    let wr = measure(dc, right, size, BOLD, track);
+    let x0 = width / 2 - (wl + wr) / 2;
+    put_px(dc, x0, px(s, 14), left, size, BOLD, track, Align::Left, WHITE);
+    put_px(dc, x0 + wl, px(s, 14), right, size, BOLD, track, Align::Left, PINK);
+    put_px(
+        dc,
+        width / 2,
+        px(s, 54),
+        &caps(tr().tagline),
+        px(s, 11),
+        SEMI,
+        px(s, 3),
+        Align::Center,
+        SOFT,
+    );
 }
 
-/// The tab strip — active tab bright with the accent underline, the
-/// other muted.
+/// The tab strip — spaced caps, a hairline, and a sunset underline that
+/// slides under the active tab.
 unsafe fn draw_tabs(dc: HDC, s: f32, app: &App) {
+    let line = RECT {
+        left: px(s, PAD),
+        top: px(s, TAB_Y + TAB_H - 1),
+        right: px(s, W - PAD),
+        bottom: px(s, TAB_Y + TAB_H),
+    };
+    fill(dc, &line, PANEL_EDGE);
     for (tx, label, active, zone) in [
         (TAB_INJ_X, tr().tab_inject, app.tab == Tab::Inject, Hover::TabInj),
         (TAB_INS_X, tr().tab_install, app.tab == Tab::Install, Hover::TabIns),
     ] {
-        let cx = px(s, tx) + px(s, TAB_W) / 2;
-        centered(
+        put(
             dc,
             s,
-            cx,
-            TAB_Y + 5,
-            label,
-            15,
+            tx + TAB_W / 2,
+            TAB_Y + 9,
+            &caps(label),
+            13,
+            SEMI,
+            2,
+            Align::Center,
             if active || app.hover == zone { WHITE } else { MUTED },
         );
     }
-    // The underline slides from tab to tab instead of jumping —
     // tab_pos eases between 0 (Injection) and 1 (Installation).
-    let slide = (TAB_INS_X - TAB_INJ_X) as f32 * app.tab_pos;
+    let slide = ((TAB_INS_X - TAB_INJ_X) as f32 * app.tab_pos) as i32;
     let bar = RECT {
-        left: px(s, TAB_INJ_X + 20 + slide as i32),
-        top: px(s, TAB_Y + TAB_H - 3),
-        right: px(s, TAB_INJ_X + TAB_W - 20 + slide as i32),
-        bottom: px(s, TAB_Y + TAB_H - 1),
+        left: px(s, TAB_INJ_X + 14 + slide),
+        top: px(s, TAB_Y + TAB_H - 2),
+        right: px(s, TAB_INJ_X + TAB_W - 14 + slide),
+        bottom: px(s, TAB_Y + TAB_H),
     };
-    fill(dc, &bar, ACCENT);
+    gradient(dc, &bar, PINK, ORANGE, false);
 }
 
 /// The Injection page: the process list, the status strip, the big
 /// Inject button — the launcher's home.
 unsafe fn draw_inject_page(dc: HDC, client: &RECT, s: f32, app: &App) {
-    text_scaled(dc, s, 20, 94, tr().inject_explainer, 14, MUTED);
+    put(dc, s, PAD, 132, tr().inject_explainer, 13, 400, 0, Align::Left, MUTED);
 
     // The process rows.
     let end = (app.scroll + ROWS_SHOWN).min(app.shown.len());
@@ -877,89 +929,116 @@ unsafe fn draw_inject_page(dc: HDC, client: &RECT, s: f32, app: &App) {
         let p = &app.shown[i];
         let y = LIST_TOP + visible_i as i32 * ROW_H;
         let rect = RECT {
-            left: px(s, 20),
+            left: px(s, PAD),
             top: px(s, y),
-            right: client.right - px(s, 20),
-            bottom: px(s, y + ROW_H - 2),
+            right: client.right - px(s, PAD),
+            bottom: px(s, y + ROW_H - 4),
         };
-        fill(
-            dc,
-            &rect,
-            if i == app.selected {
-                ROW_SELECTED
-            } else if app.hover == Hover::Row(i) {
-                blend(ROW, WHITE, 0.10)
-            } else {
-                ROW
-            },
-        );
-        if i == app.selected {
+        let selected = i == app.selected;
+        let body = if selected {
+            ROW_SELECTED
+        } else if app.hover == Hover::Row(i) {
+            blend(ROW, WHITE, 0.05)
+        } else {
+            ROW
+        };
+        round_fill(dc, &rect, px(s, 8), body);
+        if selected {
             let marker = RECT {
-                left: px(s, 20),
-                top: px(s, y),
-                right: px(s, 23),
-                bottom: px(s, y + ROW_H - 2),
+                left: px(s, PAD + 10),
+                top: px(s, y + 8),
+                right: px(s, PAD + 13),
+                bottom: px(s, y + ROW_H - 12),
             };
-            fill(dc, &marker, ACCENT);
+            gradient(dc, &marker, PINK, ORANGE, true);
         }
-        let color = if favorite(&p.exe) {
-            WARM
-        } else if app.ports.contains(&p.pid) {
-            ACCENT
+        let fav = favorite(&p.exe);
+        let game = app.ports.contains(&p.pid);
+        let (glyph, tint) = if fav {
+            ("★", ORANGE)
+        } else if game {
+            ("◆", PINK)
+        } else {
+            ("·", MUTED)
+        };
+        let name_color = if selected {
+            WHITE
+        } else if fav {
+            ORANGE
+        } else if game {
+            SOFT
         } else {
             MUTED
         };
-        text(
+        let mid = y + (ROW_H - 4) / 2;
+        put(dc, s, PAD + 24, mid - 8, glyph, 15, 400, 0, Align::Left, tint);
+        put(
             dc,
-            px(s, 34),
-            px(s, y + 7),
-            if favorite(&p.exe) {
-                "★"
-            } else if app.ports.contains(&p.pid) {
-                "◆"
-            } else {
-                "·"
-            },
-            px(s, 17),
-            color,
-        );
-        text(
-            dc,
-            px(s, 58),
-            px(s, y + 8),
+            s,
+            PAD + 48,
+            mid - 8,
             &shorten(&p.exe, 44),
-            px(s, 17),
-            if i == app.selected { WHITE } else { color },
+            15,
+            if selected { SEMI } else { 400 },
+            0,
+            Align::Left,
+            name_color,
         );
-        text(
+        put(
             dc,
-            client.right - px(s, 92),
-            px(s, y + 9),
+            s,
+            W - PAD - 16,
+            mid - 6,
             &format!("PID {}", p.pid),
-            px(s, 14),
+            12,
+            400,
+            0,
+            Align::Right,
             MUTED,
         );
     }
     if app.shown.is_empty() {
-        text_scaled(dc, s, 28, LIST_TOP + 20, tr().no_processes, 16, MUTED);
+        put(dc, s, PAD + 8, LIST_TOP + 14, tr().no_processes, 15, 400, 0, Align::Left, MUTED);
+    }
+    // A slim scroll thumb, only when the list overflows.
+    if app.shown.len() > ROWS_SHOWN {
+        let track_h = LIST_BOTTOM - LIST_TOP - 4;
+        let thumb_h = ((track_h as f32 * ROWS_SHOWN as f32 / app.shown.len() as f32) as i32).max(24);
+        let max_scroll = (app.shown.len() - ROWS_SHOWN) as f32;
+        let top = LIST_TOP + ((track_h - thumb_h) as f32 * app.scroll as f32 / max_scroll) as i32;
+        let thumb = RECT {
+            left: px(s, W - 15),
+            top: px(s, top),
+            right: px(s, W - 12),
+            bottom: px(s, top + thumb_h),
+        };
+        round_fill(dc, &thumb, px(s, 2), blend(PANEL_EDGE, PINK, 0.45));
     }
 
-    // The status strip.
-    panel(dc, s, client, STATUS_TOP, STATUS_BOTTOM);
-    text(
+    // The status: a tone dot and one line, no box around it.
+    let dot = if app.busy { ORANGE } else { tone_color(&app.tone, MUTED) };
+    disc(
         dc,
-        px(s, 32),
-        px(s, STATUS_TOP + 14),
+        px(s, PAD + 6),
+        px(s, (STATUS_TOP + STATUS_BOTTOM) / 2),
+        px(s, 4),
+        dot,
+    );
+    put(
+        dc,
+        s,
+        PAD + 22,
+        STATUS_TOP + (STATUS_BOTTOM - STATUS_TOP - 13) / 2,
         &shorten(&app.status, 66),
-        px(s, 13),
-        match app.tone {
-            Tone::Ok => GREEN,
-            Tone::Err => RED,
-            Tone::Neutral => MUTED,
-        },
+        13,
+        400,
+        0,
+        Align::Left,
+        tone_color(&app.tone, SOFT),
     );
 
-    // The big Inject button — the launcher's primary action.
+    // The big Inject button — sunset gradient and a neon halo.
+    let enabled = app.injected.is_none();
     let label = if app.injected.is_some() {
         tr().injected_btn
     } else if app.busy {
@@ -967,125 +1046,149 @@ unsafe fn draw_inject_page(dc: HDC, client: &RECT, s: f32, app: &App) {
     } else {
         tr().inject_btn
     };
-    big_button(
+    let rect = RECT {
+        left: px(s, PAD),
+        top: px(s, INJBTN_Y),
+        right: client.right - px(s, PAD),
+        bottom: px(s, INJBTN_Y + INJBTN_H),
+    };
+    let fade = app.fades[FADE_INJECT];
+    let pill = px(s, INJBTN_H / 2);
+    if enabled {
+        round_gradient(
+            dc,
+            &rect,
+            pill,
+            blend(PINK, WHITE, 0.14 * fade),
+            blend(ORANGE, WHITE, 0.14 * fade),
+        );
+    } else {
+        round_fill(dc, &rect, pill, BTN_IDLE);
+    }
+    put_px(
+        dc,
+        (rect.left + rect.right) / 2,
+        px(s, INJBTN_Y + (INJBTN_H - 17) / 2),
+        &caps(label),
+        px(s, 17),
+        BOLD,
+        px(s, 3),
+        Align::Center,
+        if enabled { WHITE } else { MUTED },
+    );
+    put(
         dc,
         s,
-        16,
-        INJBTN_Y,
-        W - 32,
-        INJBTN_H,
-        label,
-        app.injected.is_none(),
-        app.fades[FADE_INJECT],
+        W / 2,
+        INJBTN_Y + INJBTN_H + 14,
+        tr().inject_hint,
+        12,
+        400,
+        0,
+        Align::Center,
+        MUTED,
     );
-    text_scaled(dc, s, 20, INJBTN_Y + INJBTN_H + 10, tr().inject_hint, 13, MUTED);
 }
 
 /// The Installation page: how it works, what to do, the compatibility
 /// note, the status, and the two action buttons.
 unsafe fn draw_install_page(dc: HDC, client: &RECT, s: f32, app: &App) {
-    // HOW IT WORKS
-    panel(dc, s, client, HOW_TOP, HOW_BOTTOM);
-    text_scaled(dc, s, 34, HOW_TOP + 10, tr().install_how_title, 12, ACCENT);
+    let x = PAD;
+
+    section(dc, s, client, HOW_TOP, tr().install_how_title);
     for (i, line) in tr().install_how.iter().enumerate() {
-        text_scaled(dc, s, 34, HOW_TOP + 32 + i as i32 * 19, line, 13, MUTED);
+        put(dc, s, x, HOW_TOP + 32 + i as i32 * 19, line, 13, 400, 0, Align::Left, SOFT);
     }
 
-    // WHAT YOU DO
-    panel(dc, s, client, DO_TOP, DO_BOTTOM);
-    text_scaled(dc, s, 34, DO_TOP + 10, tr().install_do_title, 12, ACCENT);
+    section(dc, s, client, DO_TOP, tr().install_do_title);
     for (i, line) in tr().install_steps.iter().enumerate() {
-        text_scaled(dc, s, 34, DO_TOP + 32 + i as i32 * 17, line, 13, MUTED);
+        put(dc, s, x, DO_TOP + 32 + i as i32 * 17, line, 13, 400, 0, Align::Left, SOFT);
     }
 
     // The compatibility note — the honest caveat about ports.
     for (i, line) in tr().install_note.iter().enumerate() {
-        text_scaled(dc, s, 20, NOTE_Y + i as i32 * 17, line, 13, WARM);
+        put(dc, s, PAD, NOTE_Y + i as i32 * 17, line, 13, 400, 0, Align::Left, ORANGE);
     }
 
-    // STATUS
-    panel(dc, s, client, ISTATUS_TOP, ISTATUS_BOTTOM);
-    text_scaled(dc, s, 34, ISTATUS_TOP + 10, tr().install_status_title, 12, ACCENT);
+    section(dc, s, client, ISTATUS_TOP, tr().install_status_title);
     match &app.dir {
         Some(dir) if installed_in(dir) => {
-            text_scaled(dc, s, 34, ISTATUS_TOP + 28, tr().installed_status, 13, GREEN);
-            text_scaled(
+            put(dc, s, x, ISTATUS_TOP + 28, tr().installed_status, 13, SEMI, 0, Align::Left, GREEN);
+            put(
                 dc,
                 s,
-                34,
+                x,
                 ISTATUS_TOP + 46,
                 &shorten(&dir.to_string_lossy(), 68),
                 13,
+                400,
+                0,
+                Align::Left,
                 WHITE,
             );
             if app.carriers.is_empty() {
-                text_scaled(dc, s, 34, ISTATUS_TOP + 62, tr().no_loaders, 12, WARM);
+                put(dc, s, x, ISTATUS_TOP + 62, tr().no_loaders, 12, 400, 0, Align::Left, ORANGE);
             } else {
-                text_scaled(
+                put(
                     dc,
                     s,
-                    34,
-                    ISTATUS_TOP + 60,
+                    x,
+                    ISTATUS_TOP + 62,
                     &shorten(&tr().loaders_fmt.replace("{c}", &app.carriers.join(", ")), 68),
                     12,
+                    400,
+                    0,
+                    Align::Left,
                     GREEN,
                 );
             }
         }
         Some(dir) => {
-            text_scaled(dc, s, 34, ISTATUS_TOP + 28, tr().missing_status, 13, WARM);
-            text_scaled(
+            put(dc, s, x, ISTATUS_TOP + 28, tr().missing_status, 13, SEMI, 0, Align::Left, ORANGE);
+            put(
                 dc,
                 s,
-                34,
+                x,
                 ISTATUS_TOP + 46,
                 &shorten(&dir.to_string_lossy(), 68),
                 13,
+                400,
+                0,
+                Align::Left,
                 MUTED,
             );
-            text_scaled(dc, s, 34, ISTATUS_TOP + 62, tr().place_again, 12, MUTED);
+            put(dc, s, x, ISTATUS_TOP + 62, tr().place_again, 12, 400, 0, Align::Left, MUTED);
         }
         None => {
-            text_scaled(dc, s, 34, ISTATUS_TOP + 28, tr().install_not_installed, 13, MUTED);
+            put(dc, s, x, ISTATUS_TOP + 28, tr().install_not_installed, 13, 400, 0, Align::Left, MUTED);
         }
     }
 
     // ACTIONS
+    button(dc, s, INSTALL_X, IBTN_Y, INSTALL_W, IBTN_H, tr().install_btn, true, app.fades[FADE_INSTALL]);
     button(
         dc,
         s,
-        16,
+        UNINSTALL_X,
         IBTN_Y,
-        180,
-        IBTN_H,
-        tr().install_btn,
-        true,
-        app.fades[FADE_INSTALL],
-    );
-    button(
-        dc,
-        s,
-        206,
-        IBTN_Y,
-        180,
+        UNINSTALL_W,
         IBTN_H,
         tr().uninstall_btn,
         false,
         app.fades[FADE_UNINSTALL],
     );
     if !app.install_status.is_empty() {
-        text_scaled(
+        put(
             dc,
             s,
-            20,
+            PAD,
             IBTN_Y + IBTN_H + 10,
             &shorten(&app.install_status, 74),
             12,
-            match app.install_tone {
-                Tone::Ok => GREEN,
-                Tone::Err => RED,
-                Tone::Neutral => MUTED,
-            },
+            400,
+            0,
+            Align::Left,
+            tone_color(&app.install_tone, SOFT),
         );
     }
 }
@@ -1094,42 +1197,42 @@ unsafe fn draw_install_page(dc: HDC, client: &RECT, s: f32, app: &App) {
 /// flag, name — the current one highlighted.
 unsafe fn draw_dropdown(dc: HDC, s: f32, app: &App) {
     let rows = lang::COUNT as i32;
-    // The cascade: the panel grows into its full height while the rows
-    // drop in one after another — a row appears when the panel's edge
-    // passes it.
-    let full = DROP_ROW * rows + 2;
+    // The cascade: the card grows into its full height while the rows
+    // drop in one after another.
+    let full = DROP_ROW * rows + DROP_PAD * 2;
     let grown = (full as f32 * app.drop_anim).round() as i32;
     let rect = RECT {
         left: px(s, LANG_X),
         top: px(s, DROP_TOP),
         right: px(s, LANG_X + DROP_W),
-        bottom: px(s, DROP_TOP + grown.max(2)),
+        bottom: px(s, DROP_TOP + grown.max(4)),
     };
-    fill(dc, &rect, rgb(34, 38, 48));
+    round_fill(dc, &rect, px(s, 10), POPUP);
     for (row, name) in lang::NAMES.iter().enumerate() {
-        if DROP_ROW * (row as i32 + 1) + 2 > grown {
+        let offset = DROP_PAD + row as i32 * DROP_ROW;
+        if offset + DROP_ROW > grown {
             break;
         }
         let lang = lang::at(row);
-        let y = DROP_TOP + 1 + row as i32 * DROP_ROW;
-        let highlighted = if lang::current() == lang {
+        let y = DROP_TOP + offset;
+        let highlight = if lang::current() == lang {
             Some(ROW_SELECTED)
         } else if app.hover == Hover::Drop(row) {
-            Some(blend(rgb(34, 38, 48), WHITE, 0.12))
+            Some(blend(POPUP, WHITE, 0.10))
         } else {
             None
         };
-        if let Some(color) = highlighted {
+        if let Some(color) = highlight {
             let hl = RECT {
-                left: px(s, LANG_X + 1),
+                left: px(s, LANG_X + 4),
                 top: px(s, y),
-                right: px(s, LANG_X + DROP_W - 1),
+                right: px(s, LANG_X + DROP_W - 4),
                 bottom: px(s, y + DROP_ROW),
             };
-            fill(dc, &hl, color);
+            round_fill(dc, &hl, px(s, 6), color);
         }
-        draw_flag(dc, s, LANG_X + 10, y + 9, lang);
-        text_scaled(dc, s, LANG_X + 38, y + 7, name, 14, WHITE);
+        draw_flag(dc, s, LANG_X + 14, y + 10, lang);
+        put(dc, s, LANG_X + 42, y + (DROP_ROW - 14) / 2, name, 14, 400, 0, Align::Left, WHITE);
     }
 }
 
@@ -1329,15 +1432,85 @@ unsafe fn disc(dc: HDC, cx: i32, cy: i32, radius: i32, color: COLORREF) {
     DeleteObject(brush as HGDIOBJ);
 }
 
-/// One of the section panels.
-unsafe fn panel(dc: HDC, s: f32, client: &RECT, top: i32, bottom: i32) {
-    let rect = RECT {
-        left: px(s, 20),
-        top: px(s, top),
-        right: client.right - px(s, 20),
-        bottom: px(s, bottom),
+/// A tone's text color — `neutral` is the caller's resting shade.
+fn tone_color(tone: &Tone, neutral: COLORREF) -> COLORREF {
+    match tone {
+        Tone::Ok => GREEN,
+        Tone::Err => RED,
+        Tone::Neutral => neutral,
+    }
+}
+
+/// Uppercase for the spaced-caps labels — Turkish keeps its own case,
+/// since a plain `to_uppercase` would turn the dotted i into a dotless one.
+fn caps(value: &str) -> String {
+    if matches!(lang::current(), Lang::Tr) {
+        value.to_string()
+    } else {
+        value.to_uppercase()
+    }
+}
+
+/// A flat rounded rectangle (radius in device pixels).
+unsafe fn round_fill(dc: HDC, rect: &RECT, radius: i32, color: COLORREF) {
+    let rgn = gdi::CreateRoundRectRgn(
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        radius * 2,
+        radius * 2,
+    );
+    let brush = CreateSolidBrush(color);
+    gdi::FillRgn(dc, rgn, brush);
+    DeleteObject(brush as HGDIOBJ);
+    DeleteObject(rgn as HGDIOBJ);
+}
+
+/// A linear gradient laid down in thin strips — no msimg32 needed.
+unsafe fn gradient(dc: HDC, rect: &RECT, from: COLORREF, to: COLORREF, vertical: bool) {
+    let (start, end) = if vertical {
+        (rect.top, rect.bottom)
+    } else {
+        (rect.left, rect.right)
     };
-    fill(dc, &rect, PANEL);
+    let len = (end - start).max(1) as f32;
+    let mut a = start;
+    while a < end {
+        let b = (a + 4).min(end);
+        let t = ((a + b) as f32 / 2.0 - start as f32) / len;
+        let strip = if vertical {
+            RECT { left: rect.left, top: a, right: rect.right, bottom: b }
+        } else {
+            RECT { left: a, top: rect.top, right: b, bottom: rect.bottom }
+        };
+        fill(dc, &strip, blend(from, to, t));
+        a = b;
+    }
+}
+
+/// A horizontal gradient clipped to a rounded rectangle.
+unsafe fn round_gradient(dc: HDC, rect: &RECT, radius: i32, from: COLORREF, to: COLORREF) {
+    let rgn = gdi::CreateRoundRectRgn(
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        radius * 2,
+        radius * 2,
+    );
+    gdi::SelectClipRgn(dc, rgn);
+    gradient(dc, rect, from, to, false);
+    gdi::SelectClipRgn(dc, null_mut());
+    DeleteObject(rgn as HGDIOBJ);
+}
+
+/// A section heading: a hairline across the page and a spaced pink title.
+unsafe fn section(dc: HDC, s: f32, client: &RECT, top: i32, title: &str) {
+    let y = px(s, top);
+    let line = RECT { left: px(s, PAD), top: y, right: client.right - px(s, PAD), bottom: y + 1 };
+    fill(dc, &line, PANEL_EDGE);
+    put(dc, s, PAD, top + 12, &caps(title), 11, BOLD, 2, Align::Left, PINK);
 }
 
 unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
@@ -1346,13 +1519,20 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
     DeleteObject(brush as HGDIOBJ);
 }
 
-unsafe fn text(dc: HDC, x: i32, y: i32, value: &str, size: i32, color: COLORREF) {
-    let font = windows_sys::Win32::Graphics::Gdi::CreateFontW(
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+unsafe fn make_font(size: i32, weight: i32) -> HGDIOBJ {
+    gdi::CreateFontW(
         size,
         0,
         0,
         0,
-        400,
+        weight,
         0,
         0,
         0,
@@ -1362,60 +1542,82 @@ unsafe fn text(dc: HDC, x: i32, y: i32, value: &str, size: i32, color: COLORREF)
         5,
         0,
         wide("Segoe UI").as_ptr(),
-    );
-    let old = SelectObject(dc, font as HGDIOBJ);
-    SetTextColor(dc, color);
-    let s = wide(value);
-    TextOutW(dc, x, y, s.as_ptr(), s.len() as i32);
-    SelectObject(dc, old);
-    DeleteObject(font as HGDIOBJ);
+    ) as HGDIOBJ
 }
 
-/// Text centered horizontally on `cx` — the branding, the tabs and the
-/// big button all want true centering, not a guessed offset.
-unsafe fn centered(dc: HDC, s: f32, cx: i32, y: i32, value: &str, size: i32, color: COLORREF) {
-    let font = windows_sys::Win32::Graphics::Gdi::CreateFontW(
-        px(s, size),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
-    let old = SelectObject(dc, font as HGDIOBJ);
-    let wide_text = wide(value);
+/// Width in device pixels of a string at a size, weight and tracking.
+unsafe fn measure(dc: HDC, value: &str, size: i32, weight: i32, track: i32) -> i32 {
+    let font = make_font(size, weight);
+    let old = SelectObject(dc, font);
+    gdi::SetTextCharacterExtra(dc, track);
+    let w = wide(value);
+    let len = if w.last() == Some(&0) { w.len() - 1 } else { w.len() };
     let mut extent: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
-    windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W(
-        dc,
-        wide_text.as_ptr(),
-        wide_text.len() as i32,
-        &mut extent,
-    );
-    SetTextColor(dc, color);
-    TextOutW(
-        dc,
-        cx - extent.cx / 2,
-        px(s, y),
-        wide_text.as_ptr(),
-        wide_text.len() as i32,
-    );
+    gdi::GetTextExtentPoint32W(dc, w.as_ptr(), len as i32, &mut extent);
+    gdi::SetTextCharacterExtra(dc, 0);
     SelectObject(dc, old);
-    DeleteObject(font as HGDIOBJ);
+    DeleteObject(font);
+    extent.cx
 }
 
-/// A small action button — the Installation page's pair.
+/// Text at a device-pixel anchor: size and tracking in device pixels,
+/// the anchor being the left edge, the center or the right edge.
+#[allow(clippy::too_many_arguments)]
+unsafe fn put_px(
+    dc: HDC,
+    x: i32,
+    y: i32,
+    value: &str,
+    size: i32,
+    weight: i32,
+    track: i32,
+    align: Align,
+    color: COLORREF,
+) {
+    let font = make_font(size, weight);
+    let old = SelectObject(dc, font);
+    gdi::SetTextCharacterExtra(dc, track);
+    let w = wide(value);
+    let len = if w.last() == Some(&0) { w.len() - 1 } else { w.len() };
+    let mut extent: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
+    gdi::GetTextExtentPoint32W(dc, w.as_ptr(), len as i32, &mut extent);
+    // The tracking trails the last letter too — taken off so a centered
+    // label is truly centered.
+    let left = match align {
+        Align::Left => x,
+        Align::Center => x - (extent.cx - track) / 2,
+        Align::Right => x - (extent.cx - track),
+    };
+    SetTextColor(dc, color);
+    TextOutW(dc, left, y, w.as_ptr(), len as i32);
+    gdi::SetTextCharacterExtra(dc, 0);
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+/// Text at a logical anchor — the everyday call.
+#[allow(clippy::too_many_arguments)]
+unsafe fn put(
+    dc: HDC,
+    s: f32,
+    x: i32,
+    y: i32,
+    value: &str,
+    size: i32,
+    weight: i32,
+    track: i32,
+    align: Align,
+    color: COLORREF,
+) {
+    put_px(dc, px(s, x), px(s, y), value, px(s, size), weight, px(s, track), align, color);
+}
+
+/// An action button — the Installation page's pair. `primary` takes the
+/// sunset gradient; the other is a quiet outlined card.
 #[allow(clippy::too_many_arguments)]
 unsafe fn button(
     dc: HDC,
-    scale: f32,
+    s: f32,
     x: i32,
     y: i32,
     w: i32,
@@ -1425,54 +1627,24 @@ unsafe fn button(
     fade: f32,
 ) {
     let rect = RECT {
-        left: px(scale, x),
-        top: px(scale, y),
-        right: px(scale, x + w),
-        bottom: px(scale, y + h),
+        left: px(s, x),
+        top: px(s, y),
+        right: px(s, x + w),
+        bottom: px(s, y + h),
     };
-    let base = if primary { WARM } else { rgb(42, 46, 57) };
-    fill(dc, &rect, blend(base, WHITE, 0.14 * fade));
-    text(
-        dc,
-        px(scale, x + 14),
-        px(scale, y + 10),
-        label,
-        px(scale, 15),
-        if primary { rgb(30, 24, 23) } else { WHITE },
-    );
-}
-
-/// The launcher's big primary button — full width, centered label.
-/// `primary` false greys it out: the injection already happened.
-unsafe fn big_button(
-    dc: HDC,
-    scale: f32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: &str,
-    primary: bool,
-    fade: f32,
-) {
-    let rect = RECT {
-        left: px(scale, x),
-        top: px(scale, y),
-        right: px(scale, x + w),
-        bottom: px(scale, y + h),
-    };
-    let base = if primary { ACCENT } else { rgb(42, 46, 57) };
-    fill(dc, &rect, blend(base, WHITE, 0.14 * fade));
-    let cx = px(scale, x) + px(scale, w) / 2;
-    centered(
-        dc,
-        scale,
-        cx,
-        y + 12,
-        label,
-        18,
-        if primary { rgb(30, 24, 23) } else { MUTED },
-    );
+    let pill = px(s, h / 2);
+    if primary {
+        round_gradient(
+            dc,
+            &rect,
+            pill,
+            blend(PINK, WHITE, 0.14 * fade),
+            blend(ORANGE, WHITE, 0.14 * fade),
+        );
+    } else {
+        round_fill(dc, &rect, pill, blend(BTN_IDLE, WHITE, 0.08 * fade));
+    }
+    put(dc, s, x + w / 2, y + (h - 13) / 2, &caps(label), 13, BOLD, 2, Align::Center, WHITE);
 }
 
 fn screen_scale() -> f32 {
@@ -1503,8 +1675,4 @@ fn shorten(value: &str, max_chars: usize) -> String {
     } else {
         clipped
     }
-}
-
-unsafe fn text_scaled(dc: HDC, scale: f32, x: i32, y: i32, value: &str, size: i32, color: COLORREF) {
-    text(dc, px(scale, x), px(scale, y), value, px(scale, size), color);
 }

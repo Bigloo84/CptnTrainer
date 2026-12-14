@@ -389,6 +389,7 @@ const FAVORITES: &[&str] = &[
     "jaxe.exe",
     "vesper.exe",
     "larp.exe",
+    "vodka.exe",
     "game_scarlett_master.exe",
 ];
 
@@ -396,6 +397,7 @@ const FAVORITES: &[&str] = &[
 /// windows…). A pid or exe name typed at the prompt still reaches them.
 const EXCLUDED: &[&str] = &[
     "explorer.exe",
+    "vodka-launcher.exe",
     "Youtube Music.exe",
     "textinputhost.exe",
     "discord.exe",
@@ -404,7 +406,7 @@ const EXCLUDED: &[&str] = &[
     "svhost.exe",
     "foxhound.exe",
     "ChatGPT.exe",
-    "Devin.exe",
+    "devin.exe",
     "code.exe",
     "notepad.exe",
     "chrome.exe",
@@ -432,6 +434,7 @@ const EXCLUDED: &[&str] = &[
     "startmenuexperiencehost.exe",
     "galaxyclient.exe",
     "curseforge.exe",
+    "fork.exe",
     "vortex.exe",
     "modorganizer.exe",
     "lghub.exe",
