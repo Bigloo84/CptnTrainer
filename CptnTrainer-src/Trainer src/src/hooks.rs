@@ -1087,20 +1087,18 @@ unsafe fn patch_module(
                 if let Some(current) = read_u64_at(slot)
                     && write_slot(slot, target.detour)
                 {
-
-                        patched[target_index] += 1;
-                        // Tracked for the restore: the slot, the detour
-                        // put there and what the loader had written — a
-                        // slot already known keeps its first original,
-                        // never a chain through ourselves.
-                        let mut slots = PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-                        if !slots.iter().any(|s| s.slot == slot) {
-                            slots.push(PatchedSlot {
-                                slot,
-                                detour: target.detour,
-                                original: current as usize,
-                            });
-                        }
+                    patched[target_index] += 1;
+                    // Tracked for the restore: the slot, the detour
+                    // put there and what the loader had written — a
+                    // slot already known keeps its first original,
+                    // never a chain through ourselves.
+                    let mut slots = PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !slots.iter().any(|s| s.slot == slot) {
+                        slots.push(PatchedSlot {
+                            slot,
+                            detour: target.detour,
+                            original: current as usize,
+                        });
                     }
                 }
                 break;
