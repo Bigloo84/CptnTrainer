@@ -98,6 +98,7 @@ const MOUSE_VKS: [i32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 static REAL_SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW_INPUT: AtomicUsize = AtomicUsize::new(0);
+static REAL_RAW_INPUT_BUFFER: AtomicUsize = AtomicUsize::new(0);
 /// The user32 imports the New PC menu's mouse detours stand in for.
 const MOUSE_HOOKS: [&str; 3] = ["SetCursorPos", "ClipCursor", "GetRawInputData"];
 
@@ -116,7 +117,7 @@ pub fn ensure() {
     unsafe {
         let mut gaks = 0usize;
         let mut xinput = 0usize;
-        let mut targets = [ImportTarget { name: "", detour: 0 }; 5];
+        let mut targets = [ImportTarget { name: "", detour: 0 }; 6];
         let mut target_count = 0usize;
         if let Some(addr) = proc("user32.dll", "GetAsyncKeyState") {
             gaks = addr;
@@ -147,7 +148,7 @@ pub fn ensure() {
         // The New PC menu's mouse: the title must neither re-centre
         // nor confine the pointer, nor see its moves and clicks, while
         // that menu is open.
-        let mut mouse_targets = [usize::MAX; 3];
+        let mut mouse_targets = [usize::MAX; 4];
         for (mouse_index, (name, real, detour)) in [
             (
                 "SetCursorPos",
@@ -164,6 +165,11 @@ pub fn ensure() {
                 &REAL_RAW_INPUT,
                 raw_input_detour as *const () as usize,
             ),
+            (
+                "GetRawInputBuffer",
+                &REAL_RAW_INPUT_BUFFER,
+                raw_input_buffer_detour as *const () as usize,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -175,9 +181,9 @@ pub fn ensure() {
                 target_count += 1;
             }
         }
-        let mut patched = [0usize; 5];
+        let mut patched = [0usize; 6];
         patch_imports_many(&targets[..target_count], &mut patched[..target_count]);
-        for (mouse_index, name) in ["SetCursorPos", "ClipCursor", "GetRawInputData"]
+        for (mouse_index, name) in ["SetCursorPos", "ClipCursor", "GetRawInputData", "GetRawInputBuffer"]
             .into_iter()
             .enumerate()
         {
@@ -664,6 +670,72 @@ const RIM_TYPEMOUSE: u32 = 0;
 /// no camera turn, no shot, no scroll behind the menu. Keyboards and
 /// everything else pass untouched.
 #[inline(never)]
+/// One raw keyboard packet, hollowed when the menu owns the key: the
+/// make code zeroed and the vkey pushed out of every table, so no
+/// reader can map it back to a key. Presses only — releases pass
+/// always, or a key held when the menu opened would stay down in the
+/// title forever — the stuck keys this split kills. (RAWKEYBOARD:
+/// MakeCode +0, Flags +2, VKey +6 after the header; RI_KEY_BREAK is
+/// the flags' low bit.)
+unsafe fn hollow_keyboard(kb: *mut u8) {
+    unsafe {
+        let flags = kb.add(2).cast::<u16>().read_unaligned();
+        let vkey = kb.add(6).cast::<u16>().read_unaligned() as i32;
+        if flags & 1 == 0 && menu_key_blocked(vkey) {
+            kb.cast::<u16>().write_unaligned(0);
+            kb.add(6).cast::<u16>().write_unaligned(0xFF);
+        }
+    }
+}
+
+/// One raw mouse packet, hollowed while the New PC menu is open:
+/// presses, wheel and moves die here — but the RELEASE bits survive:
+/// a button held when the menu opened must still deliver its release
+/// to the title, or the title keeps firing forever. (usButtonFlags:
+/// the ups are 0x0002/0x0008/0x0020/0x0080/0x0200 — the fifth
+/// button's included, its release is as real as the others';
+/// writing them back alone clears the downs, the wheel bits and the
+/// wheel delta in one pass.)
+unsafe fn hollow_mouse(mouse: *mut u8) {
+    unsafe {
+        // Relative moves only: an absolute packet (a tablet, a remote
+        // desktop) keeps its place, a zero there would jump to the corner.
+        let absolute = mouse.cast::<u16>().read_unaligned() & 1 != 0;
+        let buttons = mouse.add(4).cast::<u16>().read_unaligned();
+        mouse
+            .add(4)
+            .cast::<u32>()
+            .write_unaligned(u32::from(buttons & 0x02AA));
+        // ulRawButtons carries the same transition bits for the readers
+        // that take them there: the ups survive in it too.
+        let raw_buttons = mouse.add(8).cast::<u32>().read_unaligned();
+        mouse
+            .add(8)
+            .cast::<u32>()
+            .write_unaligned(raw_buttons & 0x02AA);
+        if !absolute {
+            mouse.add(12).cast::<i32>().write_unaligned(0);
+            mouse.add(16).cast::<i32>().write_unaligned(0);
+        }
+    }
+}
+
+/// The shared hollow verdict for one raw packet lying at `data` with
+/// the header's type field at its start: keyboard packets through the
+/// menu's keys, mouse packets through the pc menu's state. Both read
+/// paths — the single-packet `GetRawInputData` and the batched
+/// `GetRawInputBuffer` — hollow by the exact same rules.
+unsafe fn hollow_packet(data: *mut u8) {
+    unsafe {
+        let kind = data.cast::<u32>().read_unaligned();
+        if kind == 1 {
+            hollow_keyboard(data.add(RAW_HEADER));
+        } else if kind == RIM_TYPEMOUSE && cptn_trainer_menu::knobs::pc_open() {
+            hollow_mouse(data.add(RAW_HEADER));
+        }
+    }
+}
+
 unsafe extern "system" fn raw_input_detour(
     raw: *mut c_void,
     command: u32,
@@ -674,72 +746,51 @@ unsafe extern "system" fn raw_input_detour(
     let real: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32 =
         std::mem::transmute(REAL_RAW_INPUT.load(Ordering::Relaxed));
     let result = real(raw, command, data, size, header_size);
-    // A keyboard packet: the port reads the keyboard through raw input
-    // (the translated image itself imports no input API at all), so this
-    // is THE keyboard channel into the title. While the menu is open the
-    // menu's keys are emptied here — the same set `gak_detour` masks —
-    // so navigating the menu never steers the game. Presses only:
-    // releases pass always, or a key held when the menu opened would
-    // stay down in the title forever — the stuck keys this split kills.
-    // (RAWKEYBOARD: MakeCode +0, Flags +2, VKey +6 after the header;
-    // RI_KEY_BREAK is the flags' low bit.)
+    // A packet through the single-read path: the port reads input
+    // through raw input (the translated image itself imports no input
+    // API at all), so this is one of the two input channels into the
+    // title. While the menu is open its keys are emptied here — the
+    // same set `gak_detour` masks — so navigating the menu never
+    // steers the game.
     if command == RID_INPUT
         && !data.is_null()
         && result != u32::MAX
         && (result as usize) >= RAW_HEADER + 16
-        && data.cast::<u32>().read_unaligned() == 1
     {
-        let kb = data.cast::<u8>().add(RAW_HEADER);
-        let flags = kb.add(2).cast::<u16>().read_unaligned();
-        let vkey = kb.add(6).cast::<u16>().read_unaligned() as i32;
-        if flags & 1 == 0 && menu_key_blocked(vkey) {
-            kb.cast::<u16>().write_unaligned(0);
-            kb.add(6).cast::<u16>().write_unaligned(0xFF);
-        }
-        return result;
-    }
-    if command != RID_INPUT
-        || data.is_null()
-        || result == u32::MAX
-        || (result as usize) < RAW_HEADER + 24
-        || !cptn_trainer_menu::knobs::pc_open()
-    {
-        return result;
-    }
-    let bytes = data.cast::<u8>();
-    if bytes.cast::<u32>().read_unaligned() != RIM_TYPEMOUSE {
-        return result;
-    }
-    // RAWMOUSE after the header: usFlags +0, usButtonFlags +4,
-    // usButtonData +6, ulRawButtons +8, lLastX +12, lLastY +16.
-    let mouse = bytes.add(RAW_HEADER);
-    // Relative moves only: an absolute packet (a tablet, a remote
-    // desktop) keeps its place, a zero there would jump to the corner.
-    let absolute = mouse.cast::<u16>().read_unaligned() & 1 != 0;
-    // Presses, wheel and moves die here — but the RELEASE bits survive:
-    // a button held when the menu opened must still deliver its release
-    // to the title, or the title keeps firing forever. (usButtonFlags:
-    // the ups are 0x0002/0x0008/0x0020/0x0080/0x0200 — the fifth
-    // button's included, its release is as real as the others';
-    // writing them back alone clears the downs, the wheel bits and the
-    // wheel delta in one pass.)
-    let buttons = mouse.add(4).cast::<u16>().read_unaligned();
-    mouse
-        .add(4)
-        .cast::<u32>()
-        .write_unaligned(u32::from(buttons & 0x02AA));
-    // ulRawButtons carries the same transition bits for the readers that
-    // take them there: the ups survive in it too.
-    let raw_buttons = mouse.add(8).cast::<u32>().read_unaligned();
-    mouse
-        .add(8)
-        .cast::<u32>()
-        .write_unaligned(raw_buttons & 0x02AA);
-    if !absolute {
-        mouse.add(12).cast::<i32>().write_unaligned(0);
-        mouse.add(16).cast::<i32>().write_unaligned(0);
+        hollow_packet(data.cast::<u8>());
     }
     result
+}
+
+/// `GetRawInputBuffer`: the batched read — the one SDL3's dedicated
+/// raw input thread actually uses, so the channel most of the title's
+/// input really flows through. Every packet in the batch is hollowed
+/// by the shared rules: masked key presses die, mouse presses and
+/// moves die while the pc menu is up, every release passes untouched.
+unsafe extern "system" fn raw_input_buffer_detour(
+    data: *mut c_void,
+    size: *mut u32,
+    header_size: u32,
+) -> u32 {
+    let real: unsafe extern "system" fn(*mut c_void, *mut u32, u32) -> u32 =
+        std::mem::transmute(REAL_RAW_INPUT_BUFFER.load(Ordering::Relaxed));
+    let count = real(data, size, header_size);
+    if count == 0 || count == u32::MAX || data.is_null() {
+        return count;
+    }
+    // The return is the count of RAWINPUT structures written — walk it
+    // by NEXTRAWINPUTBLOCK strides: the next entry starts at the first
+    // pointer-aligned address past this one's dwSize.
+    let mut at = data as usize;
+    for _ in 0..count {
+        hollow_packet(at as *mut u8);
+        let entry_size = (at as *const u32).add(1).read_unaligned() as usize;
+        if entry_size == 0 {
+            break;
+        }
+        at = (at + entry_size + 7) & !7;
+    }
+    count
 }
 
 #[derive(Clone, Copy)]
@@ -872,7 +923,10 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImportTarget, PAD_MASK, patch_module};
+    use super::{
+        ImportTarget, PAD_MASK, RAW_HEADER, REAL_RAW_INPUT_BUFFER, patch_module,
+        raw_input_buffer_detour,
+    };
     use cptn_trainer_menu::input::{PAD_MENU, PAD_R3, PAD_Y};
     use std::ffi::c_void;
     use windows_sys::Win32::System::Memory::{
@@ -958,6 +1012,130 @@ mod tests {
         assert_eq!(PAD_MASK, PAD_MENU);
         assert_ne!(PAD_MASK & PAD_R3, 0);
         assert_eq!(PAD_MASK & PAD_Y, 0);
+    }
+
+    /// A staged fake for the real `GetRawInputBuffer`: copies the bytes
+    /// the test prepared into the out buffer and answers the count they
+    /// were built with.
+    use std::sync::atomic::Ordering as TestOrdering;
+
+    static mut STAGED: [u8; 512] = [0; 512];
+    static STAGED_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STAGED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_raw_input_buffer(
+        data: *mut c_void,
+        size: *mut u32,
+        _header_size: u32,
+    ) -> u32 {
+        unsafe {
+            let len = STAGED_LEN.load(TestOrdering::Relaxed);
+            if len > size.read_unaligned() as usize {
+                return u32::MAX;
+            }
+            std::ptr::copy_nonoverlapping(std::ptr::addr_of!(STAGED).cast::<u8>(), data.cast::<u8>(), len);
+            STAGED_COUNT.load(TestOrdering::Relaxed) as u32
+        }
+    }
+
+    /// Writes one keyboard packet at `at`: type 1, the given dwSize,
+    /// flags and vkey.
+    unsafe fn stage_keyboard(at: usize, size: u32, flags: u16, vkey: u16) {
+        unsafe {
+            (at as *mut u32).write_unaligned(1);
+            (at as *mut u32).add(1).write_unaligned(size);
+            let kb = (at + RAW_HEADER) as *mut u8;
+            kb.cast::<u16>().write_unaligned(0x30);
+            kb.add(2).cast::<u16>().write_unaligned(flags);
+            kb.add(6).cast::<u16>().write_unaligned(vkey);
+        }
+    }
+
+    #[test]
+    fn buffer_detour_hollows_masked_presses_and_passes_releases() {
+        cptn_trainer_menu::knobs::set_typing(true);
+        unsafe {
+            REAL_RAW_INPUT_BUFFER.store(
+                fake_raw_input_buffer as *const () as usize,
+                TestOrdering::Relaxed,
+            );
+            // Three keyboard entries, 40 bytes each (24 header + 16
+            // data, already aligned): a typing-key press, its release,
+            // and a key the menu never consumes.
+            stage_keyboard(std::ptr::addr_of_mut!(STAGED) as usize, 40, 0, 0x1B);
+            stage_keyboard(std::ptr::addr_of_mut!(STAGED) as usize + 40, 40, 1, 0x1B);
+            stage_keyboard(std::ptr::addr_of_mut!(STAGED) as usize + 80, 40, 0, 0x70);
+            STAGED_LEN.store(120, TestOrdering::Relaxed);
+            STAGED_COUNT.store(3, TestOrdering::Relaxed);
+
+            let mut out = [0u8; 256];
+            let mut size = 256u32;
+            let count = raw_input_buffer_detour(
+                out.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+                RAW_HEADER as u32,
+            );
+            assert_eq!(count, 3);
+
+            let first = out.as_ptr() as usize;
+            // The press died: make code zeroed, vkey pushed out of the
+            // tables.
+            let kb = (first + RAW_HEADER) as *const u8;
+            assert_eq!(kb.cast::<u16>().read_unaligned(), 0);
+            assert_eq!(kb.add(6).cast::<u16>().read_unaligned(), 0xFF);
+            // The release passed whole: same make code, same vkey, the
+            // break bit still on.
+            let second = first + 40;
+            let kb = (second + RAW_HEADER) as *const u8;
+            assert_eq!(kb.cast::<u16>().read_unaligned(), 0x30);
+            assert_eq!(kb.add(6).cast::<u16>().read_unaligned(), 0x1B);
+            assert_eq!(kb.add(2).cast::<u16>().read_unaligned() & 1, 1);
+            // The key the menu never touches passed whole too.
+            let third = first + 80;
+            let kb = (third + RAW_HEADER) as *const u8;
+            assert_eq!(kb.cast::<u16>().read_unaligned(), 0x30);
+            assert_eq!(kb.add(6).cast::<u16>().read_unaligned(), 0x70);
+
+            cptn_trainer_menu::knobs::set_typing(false);
+        }
+    }
+
+    #[test]
+    fn buffer_detour_walks_entries_by_the_aligned_next_block_formula() {
+        cptn_trainer_menu::knobs::set_typing(true);
+        unsafe {
+            REAL_RAW_INPUT_BUFFER.store(
+                fake_raw_input_buffer as *const () as usize,
+                TestOrdering::Relaxed,
+            );
+            // The first entry claims a size that is NOT pointer-aligned
+            // (41): the next must start at the first aligned address
+            // past it, at 48 — NEXTRAWINPUTBLOCK's exact rule. A walker
+            // that strides by the bare size would look for the second
+            // entry at 41 and miss it entirely.
+            let base = std::ptr::addr_of_mut!(STAGED) as usize;
+            stage_keyboard(base, 41, 0, 0x1B);
+            stage_keyboard(base + 48, 40, 0, 0x1B);
+            STAGED_LEN.store(88, TestOrdering::Relaxed);
+            STAGED_COUNT.store(2, TestOrdering::Relaxed);
+
+            let mut out = [0u8; 256];
+            let mut size = 256u32;
+            let count = raw_input_buffer_detour(
+                out.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+                RAW_HEADER as u32,
+            );
+            assert_eq!(count, 2);
+            // Both presses died — the second only if the walk landed on
+            // the aligned 48 exactly.
+            let first_kb = (out.as_ptr() as usize + RAW_HEADER) as *const u8;
+            assert_eq!(first_kb.add(6).cast::<u16>().read_unaligned(), 0xFF);
+            let second_kb = (out.as_ptr() as usize + 48 + RAW_HEADER) as *const u8;
+            assert_eq!(second_kb.add(6).cast::<u16>().read_unaligned(), 0xFF);
+
+            cptn_trainer_menu::knobs::set_typing(false);
+        }
     }
 
     #[test]
