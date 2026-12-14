@@ -885,6 +885,10 @@ lang!(tr_tr,
     "The secondary colour's blue channel." => "İkincil rengin mavi kanalı.",
     "Restore the car's paint" => "Aracın boyasını geri yükle",
     "Puts back the paint the car wore the first time the shop touched it." => "Atölyenin ilk dokunduğunda aracın taşıdığı boyayı geri getirir.",
+    "Factory Versions" => "Fabrika Sürümleri",
+    "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets." => "Bu aracın polis, taksi, servis ve özel sürümleri — içinde olduğunuz arabaya uygulanır, oyunun kendi presetleri.",
+    "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones." => "Araba anında bu sürüme dönüşür — mod kiti, parçaları ve kaplaması, oyunun polis ve servis sürümlerini yaptığı gibi.",
+    "The version goes on — the car re-reads itself a moment later." => "Sürüm uygulanıyor — araba biraz sonra kendini yeniden okur.",
 );
 
 lang!(fr,
@@ -1528,6 +1532,10 @@ lang!(fr,
     "The secondary colour's blue channel." => "Le canal bleu de la couleur secondaire.",
     "Restore the car's paint" => "Restaurer la peinture",
     "Puts back the paint the car wore the first time the shop touched it." => "Remet la peinture que le vehicule portait la premiere fois que l'atelier l'a touche.",
+    "Factory Versions" => "Versions d'usine",
+    "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets." => "Versions police, taxi, service et speciales de ce vehicule — appliquees a la voiture ou vous etes, les presets du jeu lui-meme.",
+    "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones." => "La voiture devient cette version aussitot — son kit, ses pieces et sa livree, comme le jeu construit les versions police et service.",
+    "The version goes on — the car re-reads itself a moment later." => "La version s'applique — la voiture se relit un instant apres.",
 );
 
 lang!(es,
@@ -2172,6 +2180,10 @@ lang!(es,
     "The secondary colour's blue channel." => "El canal azul del color secundario.",
     "Restore the car's paint" => "Restaurar la pintura",
     "Puts back the paint the car wore the first time the shop touched it." => "Devuelve la pintura que el coche llevaba la primera vez que el taller lo toco.",
+    "Factory Versions" => "Versiones de fabrica",
+    "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets." => "Versiones policia, taxi, servicio y especiales de este vehiculo — aplicadas al coche en el que estas, los presets del propio juego.",
+    "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones." => "El coche se convierte en esta version al instante — su kit, piezas y pintura, como el juego construye las de policia y servicio.",
+    "The version goes on — the car re-reads itself a moment later." => "La version se aplica — el coche se relee un momento despues.",
 );
 
 lang!(zh,
@@ -2912,6 +2924,10 @@ lang!(zh,
     "The secondary colour's blue channel." => "副色的 B 通道。",
     "Restore the car's paint" => "恢复原本车色",
     "Puts back the paint the car wore the first time the shop touched it." => "复原改装店第一次改动前这辆车的原本车色。",
+    "Factory Versions" => "出厂版本",
+    "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets." => "这辆车的警车、服务、军用与特别版本——应用到你所坐的车上,用的是游戏自身的预设。",
+    "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones." => "车立刻变成这个版本——套件、部件与涂装一起换上,与游戏生成警车和服务版本的方式相同。",
+    "The version goes on — the car re-reads itself a moment later." => "版本正在换装——车辆稍后会重新读取自身。",
 );
 
 lang!(zh_hant,
@@ -3652,6 +3668,10 @@ lang!(zh_hant,
     "The secondary colour's blue channel." => "副色的 B 通道。",
     "Restore the car's paint" => "恢復原本車色",
     "Puts back the paint the car wore the first time the shop touched it." => "復原改裝店第一次改動前這輛車的原本車色。",
+    "Factory Versions" => "出廠版本",
+    "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets." => "這輛車的警車、服務、軍用與特別版本——應用到你所坐的車上,用的是遊戲自身的預設。",
+    "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones." => "車立刻變成這個版本——套件、部件與塗裝一起換上,與遊戲生成警車和服務版本的方式相同。",
+    "The version goes on — the car re-reads itself a moment later." => "版本正在換裝——車輛稍後會重新讀取自身。",
 );
 
 #[cfg(test)]

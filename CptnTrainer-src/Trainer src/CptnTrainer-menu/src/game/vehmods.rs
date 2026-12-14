@@ -242,6 +242,40 @@ pub(crate) fn kit(info: &Info) -> u32 {
     mem::read_u32(c + 0x2E0).unwrap_or(0)
 }
 
+/// The parts fitted now: component +0x304 count, +0x308 the array of
+/// item definition pointers, each definition's hash at +0x20 — the
+/// layout the game's own apply-preset routine walks. Reads only, and
+/// every one through the memory helpers, so a torn frame ends the
+/// list early instead of faulting.
+pub(crate) fn parts(info: &Info) -> Vec<(usize, u32)> {
+    let mut out = Vec::new();
+    if info.comp_c1e == 0 {
+        return out;
+    }
+    let (Some(n), Some(arr)) = (
+        mem::read_u32(info.comp_c1e + 0x304),
+        mem::read_u64(info.comp_c1e + 0x308),
+    ) else {
+        return out;
+    };
+    if n > 1024 || (n > 0 && !mem::plausible_ptr(arr as usize)) {
+        return out;
+    }
+    for i in 0..n {
+        let Some(d) = mem::read_u64(arr as usize + i as usize * 8) else {
+            break;
+        };
+        if !mem::plausible_ptr(d as usize) {
+            break;
+        }
+        let Some(h) = mem::read_u32(d as usize + 0x20) else {
+            break;
+        };
+        out.push((d as usize, h));
+    }
+    out
+}
+
 /// Fits one item definition on the car — the game's own add-part
 /// routine, the one its apply-preset calls for each part. There is no
 /// kit check here, unlike the fit native; if the item is waiting to be

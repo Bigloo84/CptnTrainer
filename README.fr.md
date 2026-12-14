@@ -275,6 +275,9 @@ Dans `Véhicule → Atelier tuning` — le port de la recherche Kerosene, pilot�
 - **Retour stock** — tout ce que l'atelier a changé sur le véhicule revient exactement comme c'était.
 - **Peinture custom RGB en direct** — couleurs primaire et secondaire en curseurs rouge/vert/bleu, chaque changement matché instantanément sur la plus proche des ~4 000 peintures du jeu et posé ; **Restaurer** remet la peinture que le véhicule portait avant.
 
+- **Versions d'usine** — versions police, taxi, coast guard, militaire, lifeguard et spéciales : le jeu les construit depuis des presets (une Lowline police est le modèle de base sur son kit police), et l'atelier les applique à la voiture où vous êtes — 3 344 presets d'usine sur 327 modèles, les versions de service nommées. Le rare preset qui laisserait la voiture sans carrosserie est surveillé et la carrosserie remise.
+- **Pièces de ce véhicule** — chaque pièce des autres versions du modèle (rampe lumineuse, pare-buffle, livrées de service…) rejoint automatiquement la liste du slot, montée comme toute autre pièce.
+
 ### Sandbox
 
 Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les piétons et véhicules autour de vous sont scannés sur les pools du jeu, et poussés avec l'impulsion native du jeu (scalée par la masse, donc le même chiffre déplace une personne et un camion).

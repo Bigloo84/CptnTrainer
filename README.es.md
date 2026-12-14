@@ -275,6 +275,9 @@ En `Vehículo → Taller de tuning` — el port de la investigación de Kerosene
 - **Vuelta a stock** — todo lo que el taller cambió en el coche vuelve exactamente como estaba.
 - **Pintura custom RGB en vivo** — colores primario y secundario en deslizadores rojo/verde/azul, cada cambio emparejado al instante con la más cercana de las ~4.000 pinturas del juego y aplicado; **Restaurar** devuelve la pintura que el coche llevaba antes.
 
+- **Versiones de fábrica** — versiones policía, taxi, guardacostas, militar, lifeguard y especiales: el juego las construye desde presets (una Lowline policial es el modelo base en su kit policial), y el taller las aplica al coche en el que estás — 3.344 presets de fábrica sobre 327 modelos, las de servicio con nombre. El raro preset que dejaría el coche sin carrocería es vigilado y la carrocería se repone.
+- **Piezas de este vehículo** — cada pieza de las demás versiones del modelo (barras de luces, defensas, pinturas de servicio…) se une automáticamente a la lista del hueco, montada como cualquier otra pieza.
+
 ### Sandbox
 
 En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo: los peatones y vehículos cercanos se escanean en los pools del juego y se empujan con el impulso nativo del juego (escalado por masa, así que el mismo número mueve a una persona y a un camión).

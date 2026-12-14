@@ -273,6 +273,9 @@ Found in `Vehicle → Mod Shop` — the port of Kerosene's research, driven thro
 - **Back to Stock** — everything the shop changed on the car goes back exactly as it was.
 - **Custom paint, live RGB** — primary and secondary colours as red/green/blue sliders, every change matched instantly to the nearest of the game's own ~4,000 paints and fitted; **Restore** puts back the paint the car wore before the shop first touched it.
 
+- **Factory Versions** — police, taxi, coast guard, military, lifeguard and special versions: the game builds them from presets (a police Lowline is the plain model on its police kit), and the shop applies them to the car you're in — 3,344 factory presets over 327 models, the service ones by name. The rare preset that would leave the car without a body is watched and the body put back on.
+- **Parts for This Vehicle** — every part the model's other versions carry (light bars, push bars, service liveries…) joins the slot's list automatically, fitted like any other part.
+
 ### Sandbox
 
 Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and vehicles around you are scanned on the game's own pools, and pushed with the game's own impulse native (mass-scaled, so one strength number moves a person and a truck alike).

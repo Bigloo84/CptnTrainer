@@ -275,6 +275,9 @@ Ek seçenekler:
 - **Stoka dönüş** — atölyenin araçta değiştirdiği her şey tam olarak eski haline döner.
 - **Canlı RGB özel boya** — ana ve ikincil renkler kırmızı/yeşil/mavi kaydırıcılarla, her değişiklik oyunun ~4.000 boyasından en yakınına anında eşlenip uygulanır; **Geri yükle** aracın atölyeye ilk değdiği andaki boyasını geri getirir.
 
+- **Fabrika Sürümleri** — polis, taksi, sahil güvenlik, askeri, lifeguard ve özel sürümler: oyun bunları presetlerden kurar (polis Lowline, düz modelin polis kiti üzerinde halidir) ve atölye bunları içinde olduğunuz arabaya uygular — 327 modelde 3.344 fabrika preseti, servis olanları adıyla. Nadiren arabayı gövdesiz bırakacak bir preset izlenir ve gövde geri takılır.
+- **Bu Aracın Parçaları** — modelin diğer sürümlerinin taşıdığı her parça (ışık barları, itme barları, servis kaplamaları…) slotun listesine otomatik katılır, herhangi bir parça gibi takılır.
+
 ### Kum Havuzu
 
 `Eğlence → Kum Havuzu` altında — fizik oyuncakları, tek bir çekirdek üstünde: çevrenizdeki yaya ve araçlar oyunun kendi havuzlarından taranır ve oyunun kendi itişiyle itilir (kütleyle orantılı — aynı sayı bir insanı da bir kamyonu da oynatır).

@@ -27,6 +27,112 @@ pub(crate) mod data {
     include!("game/vehshop_data.inc");
 }
 
+pub(crate) mod presets {
+    include!("game/vehshop_presets.inc");
+}
+
+/// The model key is the game's own: the low 64 bits of
+/// MurmurHash3_x64_128 (seed 0) of the lower-case model name. The
+/// tables are keyed by it ahead of time; this is here so the tests
+/// can prove the keys right.
+#[cfg(test)]
+pub(crate) fn model_key(name: &str) -> u64 {
+    fn rotl(x: u64, r: u32) -> u64 {
+        x.rotate_left(r)
+    }
+    let data = name.to_lowercase();
+    let bytes = data.as_bytes();
+    let len = bytes.len();
+    let mut h1: u64 = 0;
+    let mut h2: u64 = 0;
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    for block in bytes.chunks_exact(16) {
+        let mut k1 = u64::from_le_bytes(block[..8].try_into().unwrap());
+        let mut k2 = u64::from_le_bytes(block[8..].try_into().unwrap());
+        k1 = k1.wrapping_mul(C1);
+        k1 = rotl(k1, 31);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = rotl(h1, 27);
+        h1 = h1.wrapping_add(h2);
+        h1 = h1.wrapping_mul(5).wrapping_add(0x52dc_e729);
+        k2 = k2.wrapping_mul(C2);
+        k2 = rotl(k2, 33);
+        k2 = k2.wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = rotl(h2, 31);
+        h2 = h2.wrapping_add(h1);
+        h2 = h2.wrapping_mul(5).wrapping_add(0x3849_5ab5);
+    }
+    let tail = &bytes[bytes.len() / 16 * 16..];
+    let rem = len & 15;
+    let mut k1: u64 = 0;
+    let mut k2: u64 = 0;
+    for (j, &b) in tail.iter().enumerate() {
+        if j < 8 {
+            k1 ^= (b as u64) << (8 * j);
+        } else {
+            k2 ^= (b as u64) << (8 * (j - 8));
+        }
+    }
+    if rem > 8 {
+        k2 = k2.wrapping_mul(C2);
+        k2 = rotl(k2, 33);
+        k2 = k2.wrapping_mul(C1);
+        h2 ^= k2;
+    }
+    if rem > 0 {
+        k1 = k1.wrapping_mul(C1);
+        k1 = rotl(k1, 31);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+    }
+    h1 ^= len as u64;
+    h2 ^= len as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^= k >> 33;
+        k
+    }
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h1
+}
+
+/// The kits of a model key, when the game files list any for it.
+pub(crate) fn kits_of(model: u64) -> &'static [presets::KitRow] {
+    presets::MODEL_KITS
+        .binary_search_by_key(&model, |(k, _)| *k)
+        .ok()
+        .map(|i| presets::MODEL_KITS[i].1)
+        .unwrap_or(&[])
+}
+
+/// A preset's service name when vehicles.txt gives one (police,
+/// taxi, military versions).
+pub(crate) fn preset_name(hash: u32) -> Option<&'static str> {
+    presets::PRESET_NAMES
+        .binary_search_by_key(&hash, |(h, _)| *h)
+        .ok()
+        .map(|i| presets::PRESET_NAMES[i].1)
+}
+
+/// The parts a model's other versions carry, by its key.
+pub(crate) fn model_parts(model: u64) -> &'static [u32] {
+    presets::MODEL_PARTS
+        .binary_search_by_key(&model, |(k, _)| *k)
+        .ok()
+        .map(|i| presets::MODEL_PARTS[i].1)
+        .unwrap_or(&[])
+}
+
 /// The part names by hash, looked up in the generated table.
 pub fn part_name(hash: u32) -> Option<&'static str> {
     data::PART_NAMES
@@ -60,6 +166,9 @@ pub struct CarState {
     pub fitted: Vec<u32>,
     /// The mod kit the car was made with.
     pub kit: u32,
+    /// The car's model key — the factory versions and the parts of
+    /// its other versions are looked up by it.
+    pub model: u64,
 }
 
 /// What the menu thread asks the game thread to do.
@@ -75,6 +184,9 @@ pub enum Request {
     FullUpgrade,
     /// Put back everything the shop changed on this car.
     BackToStock,
+    /// Turn the car into one of its factory versions: the preset's
+    /// kit, parts and livery at once.
+    ApplyPreset { preset: u32 },
 }
 
 /// The shared state: written on the game thread, read on the menu
@@ -86,6 +198,7 @@ pub static SHARED: Mutex<CarState> = Mutex::new(CarState {
     parts: Vec::new(),
     fitted: Vec::new(),
     kit: 0,
+    model: 0,
 });
 
 /// The custom paint channels the menu edits — the game thread reads
@@ -305,10 +418,43 @@ pub fn pages(first: usize) -> Vec<Page> {
         slot_pages.push((slot, idx));
         n += 1;
     }
+    // Factory Versions: the presets of the model's kits — police,
+    // taxi, service and special versions the game builds from them.
+    let mut version_rows: Vec<Item> = Vec::new();
+    let kits = kits_of(car.model);
+    for kit in kits {
+        for (n, &preset) in kit.presets.iter().enumerate() {
+            let label = match preset_name(preset) {
+                Some(name) => intern(name),
+                None if kit.presets.len() == 1 => intern(kit.name),
+                None => intern(&format!("{} — version {}", kit.name, n + 1)),
+            };
+            version_rows.push(Item::new(
+                intern(&format!("vshop.preset.{preset:x}")),
+                label,
+                "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones.",
+                Kind::Action,
+            ));
+        }
+    }
+    let versions_page = if version_rows.is_empty() {
+        None
+    } else {
+        Some(first + 1 + n)
+    };
+    if let Some(page_index) = versions_page {
+        root_items.push(Item::new(
+            "go.vshop.versions",
+            "Factory Versions",
+            "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets.",
+            Kind::Submenu(page_index),
+        ));
+    }
     out.push(Page {
         title: "Mod Shop",
         items: root_items,
     });
+
     // The slot pages: one choice row with the parts the game lists —
     // index 0 is always "Stock / nothing", then the parts in the game's
     // own order, named from the catalog.
@@ -346,6 +492,14 @@ pub fn pages(first: usize) -> Vec<Page> {
                     Kind::Action,
                 ),
             ],
+        });
+    }
+    // The versions page is the last: the slot pages before it keep
+    // their first+1..first+n positions.
+    if versions_page.is_some() {
+        out.push(Page {
+            title: "Factory Versions",
+            items: version_rows,
         });
     }
     out
@@ -411,6 +565,11 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
         PAINT_ASKED.store(true, Ordering::Relaxed);
         return Ok(None);
     }
+    if let Some(hash) = id.strip_prefix("vshop.preset.") {
+        let preset = u32::from_str_radix(hash, 16).map_err(|_| "Not a preset.".to_string())?;
+        ask(Request::ApplyPreset { preset });
+        return Ok(Some("The version goes on — the car re-reads itself a moment later.".into()));
+    }
     if let Some(slot) = id.strip_prefix("vshop.fit.") {
         let hash = u32::from_str_radix(slot, 16).map_err(|_| "Not a slot.".to_string())?;
         let Value::Index(i) = value else {
@@ -447,5 +606,52 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
             Ok(Some("Back to stock asked.".into()))
         }
         _ => Err("Not a mod shop row.".into()),
+    }
+}
+
+
+// The keys in the generated tables are the game's own — proven here
+// against the models vehicles.txt keys explicitly, and every table
+// sorted, or the binary searches would lie.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_keys_are_the_games_own() {
+        // vehicles.txt keys these models explicitly.
+        assert_eq!(model_key("lowline"), 0xE72C_8698_3FEF_4C16);
+        assert_eq!(model_key("apc"), 0x3E44_C05A_19E2_EBBD);
+        assert_eq!(model_key("blast"), 0xFDA9_BEA1_D416_F987);
+        assert_eq!(model_key("bison1800"), 0x0900_32E0_9079_F6FE);
+    }
+
+    #[test]
+    fn the_preset_tables_are_sorted_for_the_binary_searches() {
+        let keys: Vec<u64> = presets::MODEL_KITS.iter().map(|(k, _)| *k).collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        let names: Vec<u32> = presets::PRESET_NAMES.iter().map(|(h, _)| *h).collect();
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+        let parts: Vec<u64> = presets::MODEL_PARTS.iter().map(|(k, _)| *k).collect();
+        assert!(parts.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn the_kits_cover_the_research_numbers() {
+        // Kerosene's extraction on this build: 365 kits and 3 344
+        // presets over the models.
+        let kits: usize = presets::MODEL_KITS.iter().map(|(_, k)| k.len()).sum();
+        let count: usize = presets::MODEL_KITS
+            .iter()
+            .flat_map(|(_, k)| k.iter())
+            .map(|k| k.presets.len())
+            .sum();
+        assert_eq!(kits, 365);
+        assert_eq!(count, 3344);
+        // lowline is in there with its police kit.
+        let lowline = kits_of(model_key("lowline"));
+        assert!(!lowline.is_empty());
+        // The police Lowline's presets are named.
+        assert_eq!(preset_name(0x25A2_17E7), Some("Police Lowline"));
     }
 }

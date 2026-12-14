@@ -2747,6 +2747,51 @@ const GET_ENTITY_COORDS_SBX: u64 = 0x6C66_0BB2_5792_A0F9;
 /// trailing zero their notes describe).
 const VSHOP_GET_SLOT: u64 = 0x5F92_5840_40AF_FA8B;
 const VSHOP_FIT: u64 = 0xF8D9_720A_B963_3C40;
+/// VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH (letilav0/VISE's reading of
+/// this build, the first two checked in game by Kerosene): the preset's
+/// kit, parts and livery at once — how the game builds a police car
+/// from the plain model.
+const VSHOP_PRESET_APPLY: u64 = 0x6641_A3E9_5C5A_9BCF;
+/// VEHICLE::_GET_POSSIBLE_PRESETS_FOR_VEHICLE — the presets of the
+/// car's current kit.
+#[allow(dead_code)]
+const VSHOP_PRESET_POSSIBLE: u64 = 0xC16C_62D9_131B_10A7;
+/// The item-goes-in-which-slot native, for the other versions' parts.
+const VSHOP_ITEM_SLOT: u64 = 0xAC7E_989C_A030_3B7A;
+/// The presets that leave the car without a body (Kerosene 0.10.0):
+/// every preset of two police kits, and what each must keep — the
+/// parts of the model's plain kit its police kit doesn't have at all.
+const PRESET_BODYLESS: [(u32, &[u32]); 3] = [
+    (
+        0x526B_C3A0,
+        &[
+            0xD4F4_F125, 0x8820_1601, 0xF4E5_9FE4, 0x44FD_5428, 0x4115_8B4C, 0x720D_918D, 0xF53E_76AD,
+            0xBE10_1AAD, 0xE2FF_D230, 0x004D_ED54, 0x7633_AF9D,
+        ],
+    ),
+    (
+        0x6459_677B,
+        &[
+            0xD4F4_F125, 0x8820_1601, 0xF4E5_9FE4, 0x44FD_5428, 0x4115_8B4C, 0x720D_918D, 0xF53E_76AD,
+            0xBE10_1AAD, 0xE2FF_D230, 0x004D_ED54, 0x7633_AF9D,
+        ],
+    ),
+    (0x691E_2C3B, &[0x5CB3_6189, 0xF459_4156]),
+];
+
+/// The preset being watched: the game swaps the parts over the frames
+/// after the apply, and a bodyless one's body goes back on once the
+/// swap is done — never a wait on this thread.
+struct PresetJob {
+    veh: [u64; 2],
+    preset: u32,
+    /// The parts before the apply (def, hash) — empty for the presets
+    /// that keep their body themselves.
+    before: Vec<(usize, u32)>,
+    /// The frame the apply happened; the watch gives up after forty.
+    at: u64,
+}
+static VSHOP_PRESET_JOB: Mutex<Option<PresetJob>> = Mutex::new(None);
 const VSHOP_REMOVE: u64 = 0xBAF4_5734_DD93_7C4E;
 const SHAPE_TEST_LOS: u64 = 0x5CE1_AA79_C886_F927;
 const SHAPE_TEST_RESULT: u64 = 0xAEF7_04E2_1217_5383;
@@ -9982,6 +10027,50 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
                 *pending = keep;
             }
+            // ---- the preset watch: the parts swap over the frames
+            // after an apply, and a bodyless preset's body goes back
+            // on once the swap is done — never a wait here ----
+            {
+                let mut job = VSHOP_PRESET_JOB.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(j) = job.as_mut() {
+                    if frame >= j.at + 40 {
+                        *job = None;
+                    } else if !j.before.is_empty() {
+                        if let Some(info) = self.vshop_info(j.veh) {
+                            let now = crate::game::vehmods::parts(&info);
+                            let before_hashes: Vec<u32> = j.before.iter().map(|(_, h)| *h).collect();
+                            let now_hashes: Vec<u32> = now.iter().map(|(_, h)| *h).collect();
+                            let changed = before_hashes.iter().any(|h| !now_hashes.contains(h))
+                                || now_hashes.iter().any(|h| !before_hashes.contains(h));
+                            if changed {
+                                // The swap is done: what the preset
+                                // took off that it must keep goes back
+                                // through the game's own add routine.
+                                let keeps = PRESET_BODYLESS
+                                    .iter()
+                                    .find(|(p, _)| *p == j.preset)
+                                    .map(|(_, k)| *k)
+                                    .unwrap_or(&[]);
+                                let mut back = 0;
+                                for (def, hash) in j.before.iter() {
+                                    if now_hashes.contains(hash) || !keeps.contains(hash) {
+                                        continue;
+                                    }
+                                    if crate::game::vehmods::add_part(self.base, &info, *def) {
+                                        back += 1;
+                                    }
+                                }
+                                if back > 0 {
+                                    log("mod shop: the preset kept the car's body");
+                                }
+                                j.before.clear();
+                            }
+                        }
+                    } else {
+                        *job = None;
+                    }
+                }
+            }
             // ---- the paint catalog, a few hundred probes a frame ----
             if frame.is_multiple_of(2) {
                 self.vshop_paint_tick();
@@ -10013,6 +10102,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                     crate::vehshop::Request::BackToStock => {
                         self.vshop_back_to_stock(frame);
+                    }
+                    crate::vehshop::Request::ApplyPreset { preset } => {
+                        self.vshop_apply_preset(preset, frame);
                     }
                 }
             }
@@ -10088,10 +10180,41 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             fitted.push(item);
         }
+        // The model key, for the factory versions and the parts of
+        // the model's other versions.
+        let model = unsafe { self.native(ENTITY_MODEL, &[veh[0], veh[1]]) }
+            .map(|r| r[0])
+            .unwrap_or(0);
+        // Parts for This Vehicle: what the model's other versions
+        // carry (police bars, service liveries) — classified into the
+        // car's slots by the game's own item-slot native, appended
+        // after the parts the shop lists, each once. The fit of one
+        // is the ordinary path: the native first, the game's own add
+        // routine when it refuses — the same check Kerosene does.
+        let extra = crate::vehshop::model_parts(model);
+        if !extra.is_empty() {
+            for &item in extra {
+                let slot_of = unsafe { self.native(VSHOP_ITEM_SLOT, &[u64::from(item)]) }
+                    .map(|r| r[0] as u32)
+                    .unwrap_or(0);
+                if slot_of == 0 || slot_of == item {
+                    continue;
+                }
+                let Some(idx) = slots.iter().position(|sl| *sl == slot_of) else {
+                    continue;
+                };
+                if let Some(list) = parts.get_mut(idx) {
+                    if !list.contains(&item) {
+                        list.push(item);
+                    }
+                }
+            }
+        }
         let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
         shared.vehicle = veh;
         shared.readable = true;
         shared.kit = crate::game::vehmods::kit(&info);
+        shared.model = model;
         shared.slots = slots;
         shared.parts = parts;
         shared.fitted = fitted;
@@ -10116,6 +10239,37 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// One fit, the mod shop's way: what's there off first, the new one
     /// on, the check queued.
     #[allow(unused_unsafe)]
+    /// Turns the car into one of its factory versions: the preset's
+    /// kit, parts and livery at once, the game's own routine — the
+    /// way the game itself builds a police Lowline from the plain
+    /// one. A bodyless preset is watched so the body goes back on.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_apply_preset(&self, preset: u32, frame: u64) {
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        // SAFETY: as above.
+        let bodyless = PRESET_BODYLESS.iter().any(|(p, _)| *p == preset);
+        let mut before = Vec::new();
+        if bodyless {
+            if let Some(info) = unsafe { self.vshop_info(veh) } {
+                before = crate::game::vehmods::parts(&info);
+            }
+        }
+        // SAFETY: as above; the preset is one of the model's own.
+        let _ = unsafe { self.native(VSHOP_PRESET_APPLY, &[veh[0], veh[1], u64::from(preset)]) };
+        *VSHOP_PRESET_JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some(PresetJob {
+            veh,
+            preset,
+            before,
+            at: frame,
+        });
+        // The kit and the parts change with the version: the car is
+        // read again so the pages show the new truth.
+        VSHOP_INSPECTED_AT.store(0, Ordering::Relaxed);
+        crate::vehshop::ask(crate::vehshop::Request::Inspect);
+    }
+
     unsafe fn vshop_fit(&self, slot: u32, item: u32, frame: u64) {
         let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
             return;
