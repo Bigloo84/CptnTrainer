@@ -54,6 +54,7 @@ pub mod discord;
 #[cfg(windows)]
 pub mod poll;
 pub mod previews;
+pub mod vstats;
 pub mod probe;
 pub mod settings;
 pub mod spots;

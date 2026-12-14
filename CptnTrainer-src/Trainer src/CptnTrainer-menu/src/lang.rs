@@ -107,6 +107,10 @@ macro_rules! lang {
 }
 
 lang!(tr_tr,
+    "Speed" => "Hız",
+    "Accel." => "İvme",
+    "Handling" => "Yol tutuş",
+    "Braking" => "Fren",
     // Turkish (tr-TR). Every page title, label, help line and choice value of the menu.
     // Turkish letters are drawn through the atlas' Latin fallback (font.rs), so the
     // text keeps its Turkish spelling here and shows its base letters in the menu.
@@ -726,6 +730,10 @@ lang!(tr_tr,
 );
 
 lang!(fr,
+    "Speed" => "Vitesse",
+    "Accel." => "Accél.",
+    "Handling" => "Tenue",
+    "Braking" => "Freinage",
     // The main menu and the structure every user sees first.
     "Search" => "Recherche",
     "Favourites" => "Favoris",
@@ -1206,6 +1214,10 @@ lang!(fr,
 );
 
 lang!(es,
+    "Speed" => "Velocidad",
+    "Accel." => "Acel.",
+    "Handling" => "Manejo",
+    "Braking" => "Frenado",
 
     "Search" => "Busqueda",
     "Favourites" => "Favoritos",
@@ -1687,6 +1699,10 @@ lang!(es,
 );
 
 lang!(zh,
+    "Speed" => "速度",
+    "Accel." => "加速",
+    "Handling" => "操控",
+    "Braking" => "制动",
     // The main menu and the structure every user sees first.
     "Search" => "搜索",
     "Favourites" => "收藏",
@@ -2265,6 +2281,10 @@ lang!(zh,
 );
 
 lang!(zh_hant,
+    "Speed" => "速度",
+    "Accel." => "加速",
+    "Handling" => "操控",
+    "Braking" => "制動",
     // The main menu and the structure every user sees first.
     "Search" => "搜尋",
     "Favourites" => "收藏",
@@ -2911,6 +2931,31 @@ mod tests {
                 // Whatever the Chinese table translates, Turkish translates.
                 if zh(en) != en && !KEPT.contains(&en) {
                     assert_ne!(line, en, "tr {en:?} is not translated");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_vehicle_ratings_are_translated_and_drawable() {
+        for en in crate::vstats::LABELS {
+            for (table, name) in [
+                (fr as fn(&'static str) -> &'static str, "fr"),
+                (es, "es"),
+                (tr_tr, "tr"),
+                (zh, "zh"),
+                (zh_hant, "zh-tw"),
+            ] {
+                let line = table(en);
+                assert_ne!(line, en, "{name} {en:?} is not translated");
+                for c in line.chars().filter(|c| {
+                    let c = crate::font::Atlas::latin(*c);
+                    (c as u32) > 126 && !crate::font::EXTRA.contains(&c)
+                }) {
+                    assert!(
+                        crate::font::CJK.binary_search(&c).is_ok(),
+                        "no glyph for {c:?} in the {name} line for {en:?}"
+                    );
                 }
             }
         }

@@ -2483,7 +2483,32 @@ fn paint_pc(view: &View, fonts: &Fonts) -> Layers {
             // The card was sized for this picture: it fills it exactly.
             let iw = pic_w;
             let ih = (iw as usize * pic.h / pic.w.max(1)) as i32;
-            let ch = ih + 2 * inset;
+            // The vehicle's ratings under its picture, the known ones
+            // only — no line for an unknown rating, no block at all for
+            // a vehicle without any.
+            let stats: Vec<(&str, u8)> = view
+                .preview
+                .and_then(crate::vstats::of)
+                .map(|known| {
+                    crate::vstats::LABELS
+                        .iter()
+                        .zip(known)
+                        .filter_map(|(label, v)| v.map(|v| (crate::lang::tr(label), v)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A line: the label and the rating, then the ten-step bar
+            // under them across the card — the bar keeps its room at
+            // any picture size.
+            let text_h = fonts.body.height();
+            let bar_h = px(4.0).max(2);
+            let stat_line = text_h + bar_h + px(7.0);
+            let stats_h = if stats.is_empty() {
+                0
+            } else {
+                inset + stats.len() as i32 * stat_line
+            };
+            let ch = ih + 2 * inset + stats_h;
             let hl = if view.highlight == usize::MAX {
                 0
             } else {
@@ -2510,6 +2535,37 @@ fn paint_pc(view: &View, fonts: &Fonts) -> Layers {
                 x0 + inset + iw_fit,
                 y0 + inset + (iw_fit as usize * pic.h / pic.w.max(1)) as i32,
             );
+            // Vitesse                5/10
+            // ■■■■■□□□□□
+            let (lx, rx) = (x0 + inset, x1 - inset);
+            let seg_gap = px(2.0).max(1);
+            let seg_w = (rx - lx - 9 * seg_gap) / 10;
+            for (k, (label, v)) in stats.iter().enumerate() {
+                let ly = y0 + inset + ih + inset + k as i32 * stat_line;
+                let base = baseline(&fonts.body, ly, text_h);
+                c.text(&fonts.body, lx, base, label, theme.dim);
+                let value = format!("{v}/10");
+                c.text(
+                    &fonts.body,
+                    rx - fonts.body.measure(&value),
+                    base,
+                    &value,
+                    theme.text,
+                );
+                // Too narrow a card keeps the numbers alone.
+                if seg_w >= 2 {
+                    let by = ly + text_h + px(2.0);
+                    for seg in 0..10 {
+                        let sx = lx + seg * (seg_w + seg_gap);
+                        let colour = if seg < i32::from(*v) {
+                            theme.accent
+                        } else {
+                            theme.track
+                        };
+                        c.fill(sx, by, sx + seg_w, by + bar_h, colour);
+                    }
+                }
+            }
         }
 
         // The help, under a hairline.
