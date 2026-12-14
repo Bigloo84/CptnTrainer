@@ -1,0 +1,324 @@
+<div align="center">
+
+[English](README.md) | [Türkçe](README.tr.md) | [Français](README.fr.md) | **Español** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
+# CptnTrainer
+
+**Un trainer dentro del juego, autónomo, para Windows.**
+
+Inyecta, pulsa `F4`, `INSERT` o `RB + A` en un mando y controla el juego desde un menú completo dentro del juego.
+
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Stars](https://img.shields.io/github/stars/CptnMathh/CptnTrainer?style=flat-square)
+![Issues](https://img.shields.io/github/issues/CptnMathh/CptnTrainer?style=flat-square)
+
+Si este proyecto te sirve, considera dejar una estrella. Mantiene el trabajo en marcha.
+
+Discord : [https://discord.gg/YJQW9bHbxh](https://discord.gg/3skm5dxXZq)
+
+# DEMO
+
+**[▶ Ver el trainer en la demo interactiva en línea](https://cptnmathh.github.io/CptnTrainer/)**
+
+Puedes previsualizar todo el menú aquí; perdón, no da dinero en la vida real... WIP
+
+</div>
+
+# EL PROYECTO AHORA ES DE CÓDIGO ABIERTO, ¡HAGÁMOSLO JUNTOS!
+> [!WARNING]
+> Para toda merge request, ten en cuenta:
+> Optimizado, seguro frente a cierres, funcionando en todos los ports, la navegación del menú sigue organizada y manteniendo esta lógica: lo útil primero, lo inútil debajo (no olvides la etiqueta [WIP] si hace falta, traduce para todos los idiomas).
+> Explica qué hay en tu merge request y cómo — me resulta más fácil entender rápido lo que hiciste.
+---
+
+## Índice
+
+- [Visión general](#visión-general)
+- [Uso](#uso)
+- [Soporte de mandos](#soporte-de-mandos)
+- [Características](#características)
+  - [Menú](#menú)
+  - [Jugador](#jugador)
+  - [NPC](#npc)
+  - [Armas](#armas)
+  - [Vehículos](#vehículos)
+  - [Teletransporte](#teletransporte)
+  - [Mundo](#mundo)
+  - [Paneles superpuestos](#paneles-superpuestos)
+  - [Inyector](#inyector)
+- [Estado](#estado)
+- [Comentarios](#comentarios)
+
+---
+
+## Visión general
+
+CptnTrainer es un inyector autónomo que carga una DLL de trainer en un `.exe` en ejecución y abre un menú completo directamente dentro del juego.
+
+- Ningún archivo del juego que modificar.
+- La carpeta del juego no se toca.
+- No se requiere instalación tradicional.
+- Ajustes, posiciones guardadas y logs almacenados aparte.
+- Menú completo en **inglés, francés, español, turco, chino simplificado y chino tradicional**.
+
+---
+
+## Uso
+
+0. Pon `CptnTrainer-Injector.exe` y `CptnTrainer.dll` en la misma carpeta — cualquier carpeta, solo tienen que permanecer juntos. La DLL junto al inyector es siempre la que se inyecta (el inyector también lleva una copia de reserva en su interior, usada solo cuando no hay ninguna DLL a su lado).
+1. Ejecuta `CptnTrainer-Injector.exe`.
+2. Selecciona el proceso del juego en ejecución con las flechas.
+3. Pulsa `Enter` para inyectar `CptnTrainer.dll`.
+4. Abre el menú dentro del juego:
+
+| Dispositivo | Entrada |
+|---|---|
+| Teclado | `F4` o `Insert` |
+| Mando | `RB + A` |
+
+> [!NOTE]
+> Todos los archivos escritos por el trainer (ajustes, posiciones guardadas, logs) se almacenan en:
+>
+> `%LOCALAPPDATA%\victory\CptnTrainer\`
+>
+> Los ajustes viven en `CptnTrainer-Setting.toml` — un archivo TOML estructurado, editable a mano, con valores tipados y secciones. Las escrituras son atómicas (un cierre en mitad del guardado jamás puede truncarlo), un archivo corrupto se aparta como copia de seguridad en lugar de perderse, y los archivos planos `clave=valor` de versiones antiguas migran automáticamente en el primer arranque — nada se pierde.
+
+---
+
+## Soporte de mandos
+
+**Automático** (por defecto): la primera entrada decide. Un mando XInput — mandos de Xbox y cualquier cosa que emule uno (Steam Input, DS4Windows) — mantiene el juego en XInput; un mando que XInput no puede ver — PlayStation **DualSense**, DualShock 4, Switch Pro, por Bluetooth o USB, **sin necesidad de Steam Input ni DS4Windows** — se detecta en su primer toque y el cambio de backend se recuerda entre sesiones. Los jugadores de teclado y ratón nunca pagan el coste de la detección: mientras ningún mando responde, queda en reposo a un escaneo por segundo.
+
+`Ajustes → Entrada de mando` siempre puede forzar un backend, en vivo, sin reinyección:
+
+| Opción | Qué hace |
+|---|---|
+| **Automático** | La detección anterior. |
+| **Mando DualSens** | Ambos backends fusionados: los mandos XInput conservan su mapeo XInput correcto, los demás mandos HID responden a través de Windows.Gaming.Input. |
+| **Mando Xbox** | Solo XInput. |
+
+- Dentro del menú todo funciona con el mando: navegación, `RB + A` para abrir/cerrar, clic del stick derecho para marcar favoritos, desplazamiento con stick y zonas muertas correctas.
+- Conectar el mando después de inyectar no es problema — los mandos se redetectan continuamente.
+
+---
+
+## Características
+
+### Menú
+
+Un menú reorganizado en torno a las características más usadas:
+
+**Favoritos → Jugador → Vehículo → NPC → Armas → Teletransporte → Mundo → Clima y hora → Diversión → Varios → Ajustes**
+
+La navegación, como prefieras:
+
+- **Teclado** — flechas, Enter, Retroceso y Suprimir.
+- **Mando** — cruceta y A/B, `Y` para favoritos, `RB + A` para abrir/cerrar.
+- **Ratón** — soporte completo: pasar por encima, clic, desplazamiento con la rueda, deslizadores. Los clics destinados a tus otras ventanas pasan con normalidad — el trainer nunca atrapa tu cursor.
+
+Herramientas integradas:
+
+- **Búsqueda** — `Ctrl+F` busca cada truco, vehículo, arma y lugar desde cualquier parte.
+- **Favoritos** — marca cualquier fila con `F3`, `F`, el `Y` del mando o un clic del botón central: encabeza su página y llega a la página de Favoritos, conservado entre sesiones.
+- **Tres diseños** — la lista clásica, el estilo de riel de iconos hecho para el mando, y el panel de PC (columnas, deslizadores, pensado para el ratón).
+- **Personalización profunda** — temas de color, tamaño del menú, densidad de filas, opacidad, banner, estilo de interruptores y un deslizador de tamaño de imagen (50–300 %) con vista previa en vivo.
+- **Imágenes en alta definición** — vehículos, armas, retratos de NPC y animales renderizados desde fuentes de resolución completa, nítidos incluso en tamaños grandes.
+- **Seis idiomas** — todo el menú (páginas, botones, interruptores, textos de ayuda, valores de opciones) en inglés, francés, español, turco, chino simplificado y chino tradicional. Los iconos nunca cambian con el idioma.
+- Con el menú abierto, el juego no recibe nada — las entradas de teclado, ratón y mando se filtran todas (el mando se enmascara justo en el punto donde el juego fusiona cada fuente de controladores: XInput, SDL y HID nativo quedan cubiertos por igual) — mientras los clics y teclas destinados a tus otras aplicaciones siguen funcionando.
+- **Discord Rich Presence** — muestra el juego en tu estado de Discord: a quién interpretas, a pie o conduciendo qué, la hora dentro del juego. Activado por defecto, un interruptor en Ajustes, necesita la app de Discord en ejecución.
+- **Sin coste de entrada** — el filtrado de entradas y los escaneos de hooks están diseñados para cero microtirones: nada pesado corre en la ruta de renderizado, y el ratón nunca se enruta por el trainer mientras juegas.
+
+### Jugador
+
+- **Modo Dios** — evita el daño del jugador.
+- **Curación y armadura** — restaura salud y armadura.
+- **Invisible** — oculta el modelo del jugador y evita las reacciones de los NPC.
+- **Sin ruido** — los NPC ignoran por completo al jugador.
+- **Sin ragdoll** — evita los efectos de ragdoll.
+- **Resistencia ilimitada**.
+- **Nivel de búsqueda** — controla el nivel de búsqueda.
+- **Atributos del personaje** — edita los atributos de Lucia y Jason:
+  - Salud máxima
+  - Resistencia máxima
+  - Concentración máxima
+  - Valores de 0 a 100, en pasos de 10.
+- **Noclip** — muévete libremente por el mundo.
+  - Controles de teclado.
+  - Soporte de mando: stick izquierdo para el movimiento, stick derecho y gatillos para lo vertical.
+
+#### Figura corporal
+
+Un editor de cuerpo completo para Jason y Lucia, en `Jugador → Personaje y dinero → Figura corporal`:
+
+- **36 controles individuales** en seis páginas de partes del cuerpo — Pecho, Vientre y cintura, Caderas y trasero, Piernas, Brazos y hombros, Espalda y cuello — grasa y músculo por parte, además de formas que las macros no alcanzan (tamaño/altura/separación/redondez del pecho, anchura de caderas, tamaño del trasero, bíceps, tríceps…).
+- **Macros de grasa / músculo corporal** — un deslizador mueve juntos todos los controles de su clase; las páginas de partes afinan después. La macro siempre muestra la media honesta de su clase.
+- Ajuste en vivo con Izquierda/Derecha, en pasos del 5 % de **-100 % a +150 %** — aplicado sobre la figura propia del personaje, que se captura una vez y se restaura parte a parte cuando un deslizador vuelve a cero.
+- **Todo persiste entre sesiones, por personaje** — la figura de Jason y la de Lucia son independientes, escritas en el archivo de ajustes en el momento en que se mueve un deslizador; una reinyección jamás confunde un cuerpo modelado con el natural.
+- **Restablecer cuerpo** — todos los deslizadores de ambos personajes de vuelta a cero en una pulsación.
+- Solo Jason y Lucia — un modelo intercambiado nunca se modela.
+
+#### Gestión del dinero
+
+- **Efectivo** — el número mostrado es el objetivo; Enter lo sincroniza a través del sistema de recompensas nativo del juego.
+- **Saldo bancario** — hasta **$999.999.999**, depositado a través del **propio sistema de transacciones del juego**: nada se escribe a mano en la memoria, así que el dinero es real — puede gastarse, retirarse en el cajero y transferirse al ahorro familiar, y el HUD y el teléfono lo siguen por su cuenta. Enter completa la cuenta hasta el número mostrado; **el saldo aquí solo sube** — bajarlo a mano es exactamente lo que hace que el juego rechace las transacciones bancarias hasta recargar, así que es el propio juego quien lo baja cuando gastas o transfieres. El límite de nivel de la cuenta crece con la historia, y el depósito lo respeta. (Si una versión antigua escribió tu saldo a mano, recarga la partida una vez y la cuenta vuelve a estar limpia.)
+
+### NPC
+
+- **Jugar como NPC** — toma el control de cualquier personaje del catálogo, incluidos Lucia y Jason.
+- **Generar NPC** — genera gente del catálogo en el mundo.
+- **Intercambio de cuerpo bien hecho** — dejar un cuerpo lo devuelve a ser un peatón ordinario; los dobles de los protagonistas se limpian en lugar de vagar por el mundo como tu copia.
+- **Guardar intercambio de cuerpo** — restaura opcionalmente tu cuerpo intercambiado en la siguiente sesión. Apagar el interruptor borra de inmediato todo intercambio guardado. Lucia y Jason mismos nunca se guardan — son los protagonistas del juego, no intercambios reales.
+- **Guardaespaldas** — genera, gestiona y despide guardias.
+- **Extras divertidos** — modo Cabeza grande y más.
+- Retratos de NPC en alta definición en el catálogo.
+
+### Armas
+
+Un sistema completo de gestión de armas que cubre todo el catálogo del juego, organizado en 14 categorías:
+
+| Categoría | Categoría |
+|---|---|
+| Pistolas | Revólveres |
+| Subfusiles | Escopetas |
+| Rifles de asalto | Rifles tácticos |
+| Francotiradores | Ametralladoras |
+| Lanzadores | Explosivos |
+| Especial | Cuerpo a cuerpo |
+| Deportes | Equipo |
+
+- Los nombres de armas reales del juego.
+- Imágenes en alta definición para la mayoría del catálogo.
+- Los huecos de armas se vacían antes de conceder un arma nueva para evitar conflictos al reemplazar una existente.
+- Opciones de munición.
+- Opciones de daño de armas.
+
+### Vehículos
+
+#### Generación de vehículos
+
+- Coches
+- Motos y bicicletas
+- Barcos
+- Aeronaves
+- Camiones, furgonetas y utilitarios
+- Vehículos de emergencia
+- Vehículos militares
+
+Los vehículos aparecen a unos 4 metros delante del jugador, en el suelo, para los coches, motos y bicis soportados. Los demás tipos conservan su comportamiento de generación nativo.
+
+- **Calificaciones de rendimiento** — bajo la vista previa del vehículo, las calificaciones sobre 10 de Velocidad / Aceleración / Agarre / Frenado (de los datos de [Palmshift](https://github.com/Piixell/Palmshift) ajustados por la comunidad), mostradas solo para los vehículos que los datos cubren — una calificación desconocida simplemente deja fuera su fila.
+
+#### Modificaciones de vehículos
+
+Todo para tu montura en un submenú:
+
+- **Coche indestructible** — la protección todo en uno: mientras está activo, el vehículo se repara continuamente (carrocería, piezas), se limpia (suciedad, calcomanías, humedad), se mantiene con la salud de motor/carrocería/gasolina al completo y se remarca como invencible cada segundo — de verdad se queda como recién salido de fábrica, y se aplica incluso a un vehículo al que entras *después* de activarlo.
+- **Quitar rastreador** — quita el rastreador antirrobo del coche en el que estás o junto a ti: es tuyo para quedarlo o venderlo.
+- **Desbloquear velocidad punta** — un simple ON/OFF: ON multiplica por diez el límite de velocidad punta — sin límite en la práctica — aplicado continuamente, así que te sigue a cada vehículo nuevo; OFF restaura el límite propio del juego en una pasada.
+- **Impulso de velocidad** — multiplicador de aceleración con elección real: Off / x1.5 / x2 / x3 / x5, independiente del límite de velocidad. Combínalos a tu manera: contundente pero limitado, o cohete.
+- **Nitro, Cinturón, Combustible infinito, Neumáticos que nunca revientan**.
+- **Neumáticos de drift y nivel de drift** — comportamiento de drift arcade con intensidad ajustable, para los vehículos que lo aceptan.
+- **Traer el vehículo más cercano** — el vehículo más cercano en 60 m se mueve frente a ti, sobre sus ruedas.
+- **Puertas abiertas/cerradas** — si alguna puerta está abierta se cierran todas, si no se abren todas — capó y maletero incluidos.
+
+### Teletransporte
+
+Listas de coordenadas incluidas, organizadas por categoría:
+
+- Ciudades
+- Cartas de colección
+- Puntos de WAiNK Scan
+- Vehículos únicos
+- Tiendas de Vice City
+- Easter eggs
+
+Opciones adicionales:
+
+- **10 espacios de posiciones guardadas** — guarda, recarga y renombra tus propios puntos.
+- Teletransporte al waypoint del mapa.
+- Teletransporte al objetivo de la misión.
+- Salto hacia adelante.
+- Seguimiento del progreso de la colección, guardado entre sesiones.
+
+### Mundo
+
+- **ESP** — ve peones y vehículos a través de las paredes, con varios modos y alcances.
+- **Limpiar zona** — quita el tráfico, los peatones o todo a tu alrededor.
+- Hora del día y velocidad del mundo.
+- Control del clima.
+- Desactivar tráfico y peatones.
+- Gravedad lunar.
+- Revelar mapa.
+- Opciones de mundo adicionales.
+
+### Paneles superpuestos
+
+En `Ajustes → Overlay`:
+
+| Panel | Descripción |
+|---|---|
+| **FPS** | La tasa de imágenes real en el juego, más la tasa de generación de imágenes mientras está activa. |
+| **Detalles de CptnTrainer** | Uso de CPU, GPU y RAM, carga 3D y VRAM de la GPU, información de consola y build, estado del upscaler, la generación de imágenes y el ray-tracing, resolución de la ventana y coste de rendimiento del panel. |
+| **Velocímetro** | Una barra de velocidad receptiva al conducir. |
+| **Logs** | Escribe `CptnTrainer.log` mientras está activado. |
+| **Captura de pantalla** | Captura el siguiente fotograma como PNG, sin el menú del trainer. |
+
+El panel de Detalles se ajusta automáticamente a su contenido y siempre se renderiza debajo del menú principal.
+
+El menú del trainer y los paneles superpuestos quedan excluidos de los métodos de captura de pantalla soportados.
+
+### Inyector
+
+Un inyector simple y honesto:
+
+- Lee `CptnTrainer.dll` desde su propia carpeta, dondequiera que esté — mueve la pareja a cualquier parte, solo tienen que permanecer juntos. La DLL junto al inyector es siempre la que se inyecta.
+- Lleva dentro una copia de reserva de la DLL: si no hay DLL a su lado, la copia integrada se extrae junto al log y se usa — el juego nunca recibe una copia vieja en silencio, el log dice exactamente qué se cargó.
+- Selecciona el proceso del juego en ejecución con `↑ / ↓`, pulsa `Enter` para inyectar.
+- Solo se listan las ventanas de aplicación visibles; los procesos de sistema y de fondo quedan excluidos.
+- Protección contra doble inyección — se niega a inyectar dos veces en el mismo proceso, o en un segundo proceso mientras otro ya ejecuta el trainer.
+- Códigos de error precisos (`INJ-01` a `INJ-11`) escritos en el log cuando algo falla.
+- Visor de logs integrado: `CptnTrainer-Injector.exe logs`.
+- Soporta distintos ports y cargadores del juego, incluidos FoxHound y Darner.
+- Desinyección y reinyección sin reiniciar el juego — la secuencia de cierre está endurecida: los hilos de trabajo se unen correctamente, los hooks se restauran, y la DLL prefiere quedarse cargada-pero-inerte antes que descargarse bajo código en ejecución.
+
+---
+
+## Estado
+
+> [!WARNING]
+> Este proyecto es un trabajo en progreso. Algunas características son experimentales y pueden cambiar entre builds del juego.
+
+- Las características marcadas **[WIP]** dependen de suposiciones sobre el interior del juego. Pueden no tener efecto o, en casos raros, cerrar el juego.
+- Las características que se sabe que causan cierres aparecen atenuadas, pero aún pueden ocurrir problemas inesperados.
+- Algunos paneles pueden mostrar `-` cuando el juego no expone la información requerida a un trainer inyectado (por ejemplo, la resolución de escena/salida o los contadores de GPU en vivo).
+- Las actualizaciones del juego pueden romper características existentes o requerir correcciones de compatibilidad.
+- El backend **Mando DualSens** es recién llegado — si tu mando de PlayStation se queda mudo en ese modo, repórtalo (ver abajo), nada ayuda más que eso.
+
+---
+
+## Comentarios
+
+Si algo se cierra, funciona mal o parece incorrecto, [abre un issue](../../issues) describiendo:
+
+- Qué estabas haciendo.
+- Qué característica estabas usando.
+- Qué esperabas que ocurriera.
+- Qué ocurrió en realidad.
+
+### Logs
+
+Incluir tu archivo de log ayuda considerablemente.
+
+Primero, activa el registro en:
+
+`Menú principal → Ajustes → Otros → Logs`
+
+Luego adjunta el siguiente archivo a tu issue:
+
+```text
+%LOCALAPPDATA%\victory\CptnTrainer\CptnTrainer.log
+```
+- Selección e inyección del proceso del juego.
+- Desinyección y reinyección del trainer.
+
+Los comentarios y reportes de errores ayudan a mejorar CptnTrainer y su compatibilidad con los builds futuros del juego.

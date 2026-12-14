@@ -1,6 +1,6 @@
 <div align="center">
 
-[English](README.md) | **Türkçe**
+[English](README.md) | **Türkçe** | [Français](README.fr.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # CptnTrainer
 
@@ -65,7 +65,7 @@ CptnTrainer, çalışan bir `.exe` içine trainer DLL'i yükleyen ve oyunun içi
 
 ## Kullanım
 
-0. `CptnTrainer-Injector.exe` ve `CptnTrainer.dll` dosyalarını aynı klasöre koyun — herhangi bir klasör olabilir, yeter ki birlikte dursunlar. Injector sade bir injector'dır: yanındaki DLL'i okur, içinde hiçbir şey gömülü değildir.
+0. `CptnTrainer-Injector.exe` ve `CptnTrainer.dll` dosyalarını aynı klasöre koyun — herhangi bir klasör olabilir, yeter ki birlikte dursunlar. Enjekte edilen her zaman injector'ün yanındaki DLL'dir (injector ayrıca kendi içinde bir yedek kopya taşır, yalnızca yanında DLL olmadığında kullanılır).
 1. `CptnTrainer-Injector.exe` dosyasını çalıştırın.
 2. Ok tuşlarıyla çalışan oyun işlemini seçin.
 3. `CptnTrainer.dll` dosyasını enjekte etmek için `Enter` tuşuna basın.
@@ -124,7 +124,9 @@ Yerleşik araçlar:
 - **Derin özelleştirme** — renk temaları, menü boyutu, satır yoğunluğu, opaklık, banner, anahtar stili ve canlı önizlemeli bir resim boyutu kaydırıcısı (%50–300).
 - **Yüksek çözünürlüklü resimler** — araçlar, silahlar, NPC portreleri ve hayvanlar tam çözünürlüklü kaynaklardan çizilir, büyük boyutlarda bile keskin kalır.
 - **Altı dil** — menünün tamamı (sayfalar, düğmeler, anahtarlar, yardım metinleri, seçenek değerleri) İngilizce, Fransızca, İspanyolca, Türkçe, Basitleştirilmiş Çince ve Geleneksel Çince. Simgeler dile göre değişmez.
-- Menü açıkken yalnızca menünün girdileri yakalanır — diğer uygulamalara yönelik tıklamalar ve tuşlar çalışmaya devam eder.
+- Menü açıkken oyun hiçbir şey almaz — klavye, fare ve kumanda girdilerinin tamamı süzülür (kumanda, oyunun tüm kumanda kaynaklarını birleştirdiği noktada maskelenir; XInput, SDL ve yerel HID kumandalar aynı şekilde kapsanır) — diğer uygulamalarınıza yönelik tıklamalar ve tuşlar ise çalışmaya devam eder.
+- **Discord Rich Presence** — oyunu Discord durumunuzda gösterir: kimi oynadığınız, yaya olarak ya da ne sürdüğünüz, oyun içi saat. Varsayılan olarak açık, Ayarlar'da tek anahtar, Discord uygulamasının çalışması gerekir.
+- **Girdi bedeli yok** — girdi süzme ve hook taramaları sıfır mikro takılma için tasarlandı: çizim yolunda ağır hiçbir şey çalışmaz ve siz oynarken fare asla trainer üzerinden geçirilmez.
 
 ### Oyuncu
 
@@ -158,7 +160,7 @@ Yerleşik araçlar:
 #### Para yönetimi
 
 - **Nakit bakiye** — gösterilen sayı hedeftir; Enter onu oyunun kendi yerel ödül sistemi üzerinden eşitler.
-- **Banka bakiyesi** — tamamen yazılabilir, **999.999.999 $**'a kadar. Gösterilen sayı hedeftir, Enter eşitler: trainer, karakterin gerçek envanterini oyunun kendi işlevleriyle dolaşır, dokunmadan önce her para yığınını doğrular ve sonucu oyunun kendisinin yaptığı gibi geri okur. Çok yığınlı bankalar desteklenir — azaltmalar yığınlara dağıtılır, hiçbir yığın 1 $'ın altına boşaltılmaz.
+- **Banka bakiyesi** — **999.999.999 $**'a kadar, oyunun **kendi işlem sistemi** üzerinden yatırılır: belleğe elle hiçbir şey yazılmaz, yani para gerçektir — harcanabilir, ATM'den çekilebilir ve aile birikimlerine aktarılabilir; HUD ve telefon kendiliğinden izler. Enter hesabı gösterilen sayıya tamamlar; **bakiye burada yalnızca yükselir** — elle düşürmek, oyunun yeniden yüklemeye kadar banka işlemlerini reddetmesine yol açan şeyin ta kendisidir, bu yüzden bakiyeyi siz harcadıkça ya da aktardıkça oyunun kendisi düşürür. Hesabın kademe sınırı hikâyeyle birlikte büyür ve yatırma buna uyar. (Eski bir sürüm bakiyenizi elle yazdıysa, kaydı bir kez yeniden yükleyin; hesap yeniden temiz olur.)
 
 ### NPC
 
@@ -203,6 +205,8 @@ Oyunun tüm kataloğunu kapsayan, 14 kategoriye ayrılmış eksiksiz bir silah y
 - Askerî araçlar
 
 Araçlar, desteklenen arabalar, bisikletler ve motosikletler için oyuncunun yaklaşık 4 metre önünde, yerde oluşur. Diğer araç türleri kendi yerel oluşma davranışını korur.
+
+- **Performans değerleri** — araç önizlemesinin altında 10 üzerinden Hız / İvme / Yol tutuş / Fren değerleri (toplulukça ayarlanmış [Palmshift](https://github.com/Piixell/Palmshift) verilerinden) — yalnızca verinin kapsadığı araçlar için gösterilir; bilinmeyen bir değer kendi satırını dışarıda bırakır.
 
 #### Araç modları
 
@@ -265,10 +269,10 @@ Trainer menüsü ve overlay panelleri, desteklenen ekran yakalama yöntemlerinin
 
 ### Injector
 
-Sade ve dürüst bir injector — 350 KB, gömülü içerik yok:
+Sade ve dürüst bir injector:
 
-- `CptnTrainer.dll` dosyasını kendi klasöründen okur, o klasör nerede olursa olsun — çifti istediğiniz yere taşıyın, yeter ki birlikte kalsınlar.
-- DLL eksikse, eski bir gömülü kopyayı sessizce enjekte etmek yerine bunu söyler.
+- `CptnTrainer.dll` dosyasını kendi klasöründen okur, o klasör nerede olursa olsun — çifti istediğiniz yere taşıyın, yeter ki birlikte kalsınlar. Enjekte edilen her zaman injector'ün yanındaki DLL'dir.
+- Kendi içinde bir yedek DLL kopyası taşır: yanında DLL yoksa, gömülü olan logun yanına çıkarılıp kullanılır — oyuna asla sessizce eski bir kopya verilmez, log neyin yüklendiğini açıkça söyler.
 - `↑ / ↓` ile çalışan oyun işlemini seçin, enjekte etmek için `Enter` tuşuna basın.
 - Yalnızca görünür uygulama pencereleri listelenir; sistem ve arka plan işlemleri dışarıda bırakılır.
 - Çift enjeksiyon koruması — aynı işleme iki kez veya trainer'ı zaten çalıştıran bir işlem varken ikinci bir işleme enjekte etmeyi reddeder.

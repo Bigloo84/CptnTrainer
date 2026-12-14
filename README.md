@@ -1,6 +1,6 @@
 <div align="center">
 
-**English** | [Türkçe](README.tr.md)
+**English** | [Türkçe](README.tr.md) | [Français](README.fr.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # CptnTrainer
 
@@ -65,7 +65,7 @@ CptnTrainer is a standalone injector that loads a trainer DLL into a running `.e
 
 ## Usage
 
-0. Put `CptnTrainer-Injector.exe` and `CptnTrainer.dll` in the same folder — any folder, they just have to stay together. The injector is a plain injector: it reads the DLL sitting next to it, nothing is embedded inside it.
+0. Put `CptnTrainer-Injector.exe` and `CptnTrainer.dll` in the same folder — any folder, they just have to stay together. The DLL sitting next to the injector is always the one injected (the injector also carries a fallback copy inside itself, used only when no DLL sits beside it).
 1. Run `CptnTrainer-Injector.exe`.
 2. Select the running game process using the arrow keys.
 3. Press `Enter` to inject `CptnTrainer.dll`.
@@ -124,7 +124,9 @@ Built-in tools:
 - **Deep customization** — colour themes, menu size, row density, opacity, banner, toggle style, and a picture-size slider (50–300%) with a live preview.
 - **High-definition pictures** — vehicles, weapons, NPC portraits and animals rendered from full-resolution sources, sharp even at large sizes.
 - **Six languages** — the entire menu (pages, buttons, toggles, help texts, choice values) in English, French, Spanish, Turkish, Simplified Chinese and Traditional Chinese. Icons never change with the language.
-- While the menu is open, only the menu's inputs are captured — clicks and keys meant for other applications keep working.
+- While the menu is open, the game receives nothing — keyboard, mouse and controller inputs are all filtered out (the pad is masked right at the point where the game merges every controller source, so XInput, SDL and native-HID pads are covered alike), while clicks and keys meant for your other applications keep working.
+- **Discord Rich Presence** — shows the game in your Discord status: who you play, on foot or driving what, the in-game time. On by default, one toggle in Settings, needs the Discord app running.
+- **No input tax** — input filtering and the hook scans are engineered for zero micro-stutter: nothing heavy runs on the rendering path, and the mouse is never routed through the trainer while you play.
 
 ### Player
 
@@ -158,7 +160,7 @@ A complete body editor for Jason and Lucia, in `Player → Character & money →
 #### Money Management
 
 - **Cash balance** — the number shown is the target; Enter syncs it through the game's own native reward system.
-- **Bank balance** — fully writable, up to **$999,999,999**. The number shown is the target, Enter syncs it: the trainer walks the character's real inventory with the game's own functions, validates every money stack before touching it, and reads the result back the way the game itself does. Multi-stack banks are handled — reductions are spread across stacks, never emptying one below $1.
+- **Bank balance** — up to **$999,999,999**, deposited through the game's **own transaction system**: nothing is written into memory by hand, so the money is real — it can be spent, withdrawn at the ATM and moved to family savings, and the HUD and phone follow on their own. Enter tops the account up to the number shown; **the balance only goes up here** — lowering it by hand is exactly what makes the game refuse bank transactions until a reload, so the game itself lowers it when you spend or transfer. The account's tier limit grows with the story, and the deposit respects it. (If an older release hand-wrote your balance, reload the save once and the account is clean again.)
 
 ### NPC
 
@@ -203,6 +205,8 @@ A complete weapon management system covering the game's full catalog, organized 
 - Military vehicles
 
 Vehicles spawn approximately 4 meters in front of the player, on the ground, for supported cars, bikes and motorcycles. Other vehicle types retain their native spawning behaviour.
+
+- **Performance ratings** — under the vehicle preview, the Speed / Acceleration / Grip / Braking ratings out of 10 (from the community-tuned [Palmshift](https://github.com/Piixell/Palmshift) data), shown only for the vehicles the data covers — an unknown rating simply leaves its row out.
 
 #### Vehicle Mods
 
@@ -265,10 +269,10 @@ The trainer menu and overlay panels are excluded from supported screen-capture m
 
 ### Injector
 
-A plain, honest injector — 350 KB, no embedded payload:
+A plain, honest injector:
 
-- Reads `CptnTrainer.dll` from its own folder, wherever that folder is — move the pair anywhere, they just stay together.
-- If the DLL is missing, it says so instead of silently injecting a stale embedded copy.
+- Reads `CptnTrainer.dll` from its own folder, wherever that folder is — move the pair anywhere, they just stay together. The DLL sitting next to the injector is always the one injected.
+- Carries a fallback copy of the DLL inside itself: if no DLL sits beside it, the embedded one is staged next to the log and used — the game never gets a silent stale copy, the log says exactly what was loaded.
 - Select the running game process using `↑ / ↓`, press `Enter` to inject.
 - Only visible application windows are listed; system and background processes are excluded.
 - Double-injection protection — refuses to inject twice into the same process, or into a second process while one already runs the trainer.
