@@ -216,11 +216,35 @@ static HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// Installs the handler once. First in the chain: the trainer's faults
 /// are its own business, and anything not ours is passed on anyway.
 pub fn install() {
+    // DISABLED on purpose on this runtime — the guard stays in the
+    // source because its mechanism is sound on the console build
+    // Kerosene targets, but it must never enter this process's chain:
+    //
+    // the port's runtime uses first-chance access violations inside
+    // its own translated execution, with its own vectored handler
+    // answering them. Ours is added first in the chain, so while any
+    // guarded call is in flight on a thread, those routine internal
+    // faults reach us before the runtime — and redirecting them as
+    // "the callee failed" tears the call mid-flight and leaves the
+    // runtime's own state inconsistent. That is exactly what the
+    // first 3.4.1 build did: the game died within frames of the
+    // world appearing, every session, because the native invoker was
+    // guarded and the world ticks never let the windows close.
+    //
+    // With the handler never installed the guards below are plain
+    // direct calls — the execution model the trainer ran for months
+    // — and `enter`/`leave` degenerate to nothing observable.
+    // The unit tests exercise the mechanism itself — they need the
+    // real handler. Everything else on this runtime gets the passthrough.
+    if cfg!(not(test)) {
+        return;
+    }
     if INSTALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    // SAFETY: the handler is process-wide; `uninstall` takes it out
-    // before the dll can go away.
+    // SAFETY: unreachable on windows — kept for the tests, which run
+    // the mechanism itself on plain faults of their own making.
+    #[allow(unreachable_code)]
     unsafe {
         let h = AddVectoredExceptionHandler(1, Some(handler));
         HANDLE.store(h as usize, std::sync::atomic::Ordering::SeqCst);

@@ -4038,13 +4038,19 @@ pub(super) unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
         retc: 4,
         rest: [0; 22],
     };
-    // The handler runs inside the vehguard: a faulting one — an entity
-    // gone mid-call, a layout that is not what the hash promised on this
-    // build — answers zeros instead of taking the title down. Kerosene's
-    // own contract: every call into the title's code is wrapped, a fault
-    // is a failed answer, never a crash.
-    let at = (&mut context) as *mut CallContext as usize as u64;
-    let _ = unsafe { super::vehguard::guarded4(entry, at, 0, 0, 0) };
+    // NO vehguard here, ever: the port's runtime uses first-chance
+    // access violations inside its own translated execution — its
+    // handler is what they are for. A vectored guard of ours sitting
+    // ahead of it answers those routine faults as if the native had
+    // failed, tearing the call mid-flight and leaving the runtime
+    // inconsistent — the world-entry crashes of the first 3.4.1 build.
+    // Kerosene's SEH wrapping only ever covers their direct calls to
+    // the title's internal functions (the wallet, the mod shop), never
+    // the native invoker: natives are already the marshalled boundary.
+    // SAFETY: the caller's contract: a handler, which takes one call context.
+    let handler: unsafe extern "win64" fn(*mut CallContext) = unsafe { std::mem::transmute(entry) };
+    // SAFETY: as above; the context and its slots live through the call.
+    unsafe { handler(&mut context) };
     [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
 }
 
