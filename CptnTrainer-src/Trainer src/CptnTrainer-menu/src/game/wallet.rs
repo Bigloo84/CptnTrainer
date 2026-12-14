@@ -63,26 +63,21 @@ const BANK_GETTER_RVA: usize = 0x00B7_C910; // int64 ()
 /// class pointer, in the scripts' memory — and the phone and HUD show
 /// that copy, not the inventory. A write the copy never hears of is a
 /// bank that "did not change" on screen. After the write the copy gets
-/// the new totals, and the UI is told the field changed, under the
-/// scripts' UI command lock.
+/// the new totals. No UI notification is sent: the title's field
+/// notifier (0x44CC9A0) takes a UI binding object, not a cell — handed
+/// the bank cell, it read the new balance as a pointer and crashed the
+/// game (16000 -> read 0x3E80).
 const QUANTITY_SUM_RVA: usize = 0x00B1_EF00; // int64 (inventory, item, pathset)
 const SCRIPT_MEMORY_CHECK_RVA: usize = 0x03E8_9870; // sub rcx, [rip + d]: the scripts' memory base
 const SCRIPT_MEMORY_SIZE: usize = 0x0100_0000;
 const MONEY_CLASS_TYPE: u32 = 0x8DEB_FB98;
 const CLASS_TYPE_OFF: usize = 0x18;
-const UI_LOCK_RVA: usize = 0x0000_4B40; // void (lock*)
-const UI_UNLOCK_RVA: usize = 0x04D9_DAB0; // void (lock*)
-const UI_LOCK_OBJECT_RVA: usize = 0x0AAD_44E0;
-const UI_NOTIFY_FIELD_RVA: usize = 0x044C_C9A0; // void (field*)
 
 /// The display refresh's routines, checked like the walk's: a mismatch
 /// leaves the display alone — the write itself still stands.
-const DISPLAY_SIGS: [(usize, &[u8]); 5] = [
+const DISPLAY_SIGS: [(usize, &[u8]); 2] = [
     (QUANTITY_SUM_RVA, &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0]),
     (SCRIPT_MEMORY_CHECK_RVA, &[0x48, 0x2B, 0x0D]),
-    (UI_LOCK_RVA, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C]),
-    (UI_UNLOCK_RVA, &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]),
-    (UI_NOTIFY_FIELD_RVA, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x28]),
 ];
 
 /// The currency hash of each bucket (VISE's PATHSET_PLAYER_CURRENCY
@@ -423,8 +418,8 @@ impl Wallet {
     }
 
     /// Gives the money display the new totals, when it still holds the
-    /// old ones, and tells the UI the field changed. Nothing is written
-    /// unless the pair and the money object's class both match.
+    /// old ones. Nothing is written unless the pair and the money
+    /// object's class both match.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -446,24 +441,6 @@ impl Wallet {
         if !mem::write(field - 4, &pair) {
             super::actions::log("bank: the money display write failed");
             return;
-        }
-        type LockFn = unsafe extern "win64" fn(usize);
-        type NotifyFn = unsafe extern "win64" fn(usize);
-        let lock: LockFn = unsafe { std::mem::transmute(self.base + UI_LOCK_RVA) };
-        let unlock: LockFn = unsafe { std::mem::transmute(self.base + UI_UNLOCK_RVA) };
-        let notify: NotifyFn = unsafe { std::mem::transmute(self.base + UI_NOTIFY_FIELD_RVA) };
-        let object = self.base + UI_LOCK_OBJECT_RVA;
-        // SAFETY: verified title routines; the field is the display's
-        // own, matched by value and class just above.
-        unsafe {
-            lock(object);
-            if after.0 != before.0 {
-                notify(field - 4);
-            }
-            if after.1 != before.1 {
-                notify(field);
-            }
-            unlock(object);
         }
         super::actions::log(&format!(
             "bank: money display {} / {} -> {} / {}",
