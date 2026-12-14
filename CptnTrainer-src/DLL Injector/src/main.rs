@@ -1243,7 +1243,10 @@ fn uninstall() -> Result<String, String> {
             continue;
         }
         match std::fs::remove_file(&proxy) {
-            Ok(()) => log_line(&format!("uninstall: {name} proxy removed")),
+            Ok(()) => {
+                log_line(&format!("uninstall: {name} proxy removed"));
+                gone = true;
+            }
             Err(e) => log_line(&format!("uninstall: {name} proxy could not be removed: {e}")),
         }
     }
