@@ -9,7 +9,7 @@
 [package]
 name = "CptnTrainer-trainer"
 description = "The standalone trainer DLL: injected into the running title it draws the CptnTrainer-menu over the game."
-version = "3.7.1"
+version = "3.7.2"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"

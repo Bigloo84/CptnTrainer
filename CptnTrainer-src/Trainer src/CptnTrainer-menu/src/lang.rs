@@ -918,6 +918,7 @@ lang!(tr_tr,
     "Money" => "Para",
     "Ground slam" => "Yere çarpma",
     "In the air on foot: straight down fast, and everything around the landing is thrown away." => "Havada, yürüyerek: dümdüz aşağı, hızlı — ve inişin etrafındaki her şey savrulur.",
+    "Slingshot" => "Sapan",
 );
 
 lang!(fr,
@@ -1594,6 +1595,7 @@ lang!(fr,
     "Money" => "Argent",
     "Ground slam" => "Impact au sol",
     "In the air on foot: straight down fast, and everything around the landing is thrown away." => "En l'air, a pied : tout droit vers le bas, vite — et tout ce qui entoure l'atterrissage est projete.",
+    "Slingshot" => "Lance-pierre",
 );
 
 lang!(es,
@@ -2271,6 +2273,7 @@ lang!(es,
     "Money" => "Dinero",
     "Ground slam" => "Golpe al suelo",
     "In the air on foot: straight down fast, and everything around the landing is thrown away." => "En el aire, a pie: directo hacia abajo, rapido — y todo alrededor del aterrizaje sale despedido.",
+    "Slingshot" => "Tirachinas",
 );
 
 lang!(zh,
@@ -3044,6 +3047,7 @@ lang!(zh,
     "Money" => "现金",
     "Ground slam" => "落地冲击",
     "In the air on foot: straight down fast, and everything around the landing is thrown away." => "在空中时:快速直落——落地时周围的物体都被击飞。",
+    "Slingshot" => "弹射",
 );
 
 lang!(zh_hant,
@@ -3817,6 +3821,7 @@ lang!(zh_hant,
     "Money" => "現金",
     "Ground slam" => "落地衝擊",
     "In the air on foot: straight down fast, and everything around the landing is thrown away." => "在空中時:快速直落——落地時周圍的物體都被擊飛。",
+    "Slingshot" => "彈射",
 );
 
 #[cfg(test)]

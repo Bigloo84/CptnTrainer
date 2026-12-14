@@ -307,6 +307,7 @@ En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo:
 - **Estela de fuego** — fuegos detrás de ti al moverte.
 - **Toque incendiario** — la gente que rozas prende fuego.
 - **Money Gun**: cae dinero donde aterrizan tus tiros — los props de botin que pagan al recogerlos. **Golpe al suelo**: en el aire a pie, directo hacia abajo, y todo alrededor del aterrizaje sale despedido, sin dano de caida.
+- **Tirachinas**: lo que disparas sale lanzado hacia donde miras. **Teletransporte**: un disparo te lleva a lo que toca, una vez por segundo.
 
 Los juguetes no arrancan solos tras reiniciar (solo se recuerda el modo de arma elegido) — como en los demás menús, los destructivos piden opt-in cada sesión.
 

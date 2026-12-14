@@ -11203,6 +11203,39 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         SBX_DOWNED.lock().unwrap_or_else(|e| e.into_inner()).push((ent[0], ent[1], hp, frame + 180));
                     }
                 }
+                6 => {
+                    // Slingshot gun (chiev-vi's numbers): the target is
+                    // thrown along the camera's own direction, fifty-five
+                    // metres a second, the up part clamped so a level aim
+                    // still lifts it clear of the ground.
+                    let Some((_, fwd)) = (unsafe { self.sbx_cam() }) else {
+                        return;
+                    };
+                    let vz = (fwd[2] * 55.0 + 12.0).clamp(4.0, 48.0);
+                    let vxy = u64::from((fwd[0] * 55.0).to_bits()) | (u64::from((fwd[1] * 55.0).to_bits()) << 32);
+                    let _ = unsafe { self.native(SET_ENTITY_VELOCITY, &[ent[0], ent[1], vxy, u64::from(vz.to_bits())]) };
+                }
+                7 => {
+                    // Teleport to what you shoot: once a second at most —
+                    // a burst is many frames of shooting. The move goes
+                    // through the warp machinery, never a direct write:
+                    // the game's own job-pending hang is its lesson.
+                    static LAST_TP: AtomicU64 = AtomicU64::new(0);
+                    let last = LAST_TP.load(Ordering::Relaxed);
+                    if frame > last + 60 {
+                        LAST_TP.store(frame, Ordering::Relaxed);
+                        if let Ok(here) = unsafe { self.native(GET_ENTITY_COORDS, &[ent[0], ent[1], 0]) } {
+                            let x = f32::from_bits(here[0] as u32);
+                            let y = f32::from_bits((here[0] >> 32) as u32);
+                            let z = f32::from_bits(here[1] as u32);
+                            ask(Request::Warp {
+                                to: [x, y, z + 1.0],
+                                relative: false,
+                                frames: 1,
+                            });
+                        }
+                    }
+                }
                 5 => {
                     // Money gun: cash where the shot lands, backed off
                     // the surface a little toward the camera (Kerosene's
@@ -19148,7 +19181,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             }))
         }
         ("sbx.gun", Value::Index(i)) => {
-            let i = i.min(5);
+            let i = i.min(7);
             SBX_GUN.store(i, Ordering::Relaxed);
             crate::settings::save_current();
             Ok(Some(match i {
@@ -19157,6 +19190,8 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 3 => "Ragdoll gun: people you shoot fall over, then get back up.".into(),
                 4 => "Delete gun: what you shoot is gone — careful, no undo.".into(),
                 5 => "Money gun: cash drops where your shots land — pick it up.".into(),
+                6 => "Slingshot gun: what you shoot is thrown the way you look.".into(),
+                7 => "Teleport gun: a shot takes you to what it hits, once a second.".into(),
                 _ => "The fun guns are off.".into(),
             }))
         }
