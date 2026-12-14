@@ -258,9 +258,35 @@ Opciones adicionales:
 - **Clima completo** — los 166 tipos de clima del juego: los 33 principales más la lista clásica, las variantes de las cuatro estaciones y los climas de misión, cada uno forzado como el juego lo mantiene (sin derivas al minuto). **Lluvia, viento y nieve se controlan independientemente** del tipo — seis niveles de lluvia, seis velocidades de viento, cinco niveles de nieve hasta ventisca — más **relámpagos** a demanda, **Mantener este clima** (una misión que impone su cielo es rechazada), la **congelación** total, y **volver a la normalidad** devolviendo el ciclo al juego.
 - **Velocidad del mundo hasta x2 o pausa completa** — el tiempo del mundo, de tortuga a doble, o detenido.
 - Desactivar tráfico y peatones.
+- **Densidades de tráfico y peatones, en deslizadores** — de calles vacías al doble de la gente habitual, en siete pasos (Nada / x0.25 / x0.5 / x0.75 / Normal / x1.5 / x2), en vez de solo encendido y apagado.
+- **Congelar tráfico / congelar peatones** — cada vehículo (o peatón) a tu alrededor queda clavado donde está; tu vehículo, sus pasajeros y tus guardaespaldas nunca se congelan, y apagar lo suelta todo.
+- **Gravedad ajustable** — Normal, Baja, Muy baja o Nula, para todo el mundo (la gravedad lunar sigue como preset aparte).
+- **Nivel del mar** — el propio océano subido o bajado en nueve pasos, de -50 m bajo la tierra a +120 m sobre la ciudad, restaurado exactamente al apagar.
 - Gravedad lunar.
 - Revelar mapa.
 - Opciones de mundo adicionales.
+
+### Sandbox
+
+En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo: los peatones y vehículos cercanos se escanean en los pools del juego y se empujan con el impulso nativo del juego (escalado por masa, así que el mismo número mueve a una persona y a un camión).
+
+- **Onda de choque** — una pulsación lanza todo en 15 m lejos de ti.
+- **Campo de fuerza** — el mismo empujón, varias veces por segundo, para lo que entre en 6 m.
+- **Terremoto** — diez segundos: la cámara sacude, los vehículos saltan y derrapan, la gente se agita.
+- **Inversor de gravedad** — lo que te rodea pierde su gravedad y flota hacia arriba; apagar la devuelve.
+- **Coches en gravedad reducida** — los vehículos conservan un cuarto de su gravedad como empuje hacia abajo: flotan sobre los baches en vez de salir volando.
+- **Lluvia de meteoros** — explosiones en puntos aleatorios a tu alrededor, nunca a menos de doce metros.
+- **Explosiones en cadena** — un vehículo destrozado hace explotar los de al lado.
+- **Arma fun** — lo que disparas, a elegir: clavado en el sitio (dispara de nuevo para soltar), flotando unos segundos, derribado (la gente se levanta después) — o borrado, sin deshacer.
+- **Telequinesis** — lo que miras flota frente a ti y sigue tu apuntado; una línea lo lanza hacia donde miras.
+- **Tornado** — un embudo deambula a tu alrededor: lo que alcanza gira, sube y sale despedido.
+- **Agujero negro** — un punto delante de ti lo atrae todo; lo que llega al centro desaparece.
+- **Dash** — un salto corto hacia donde miras, frenado antes de los muros.
+- **Asiento eyectable** — fuera del vehículo y directo hacia arriba.
+- **Estela de fuego** — fuegos detrás de ti al moverte.
+- **Toque incendiario** — la gente que rozas prende fuego.
+
+Los juguetes no arrancan solos tras reiniciar (solo se recuerda el modo de arma elegido) — como en los demás menús, los destructivos piden opt-in cada sesión.
 
 ### Paneles superpuestos
 

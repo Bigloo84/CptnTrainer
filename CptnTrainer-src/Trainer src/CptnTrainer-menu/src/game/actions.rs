@@ -482,6 +482,80 @@ static FLAGS_AT: AtomicU64 = AtomicU64::new(0);
 /// No traffic: the title's "this frame" density natives are given a zero
 /// multiplier on every update while on (they forget it otherwise).
 static NO_TRAFFIC: AtomicBool = AtomicBool::new(false);
+/// The density choices (Kerosene's seven levels, per-frame natives):
+/// index into DENSITY_STEPS, 4 = the game's own. The binary No
+/// traffic toggle is the same state at the None end, kept for the
+/// row's wording.
+static TRAFFIC_DENSITY: AtomicUsize = AtomicUsize::new(4);
+static PED_DENSITY: AtomicUsize = AtomicUsize::new(4);
+/// The world gravity choice, 0 the game's own.
+static WORLD_GRAVITY: AtomicUsize = AtomicUsize::new(0);
+/// Freeze traffic / freeze peds: the scans' frozen entities are
+/// re-frozen once a second (newcomers joining the radius), and let go
+/// in one pass when the toggle flips off.
+static FREEZE_TRAFFIC: AtomicBool = AtomicBool::new(false);
+static FREEZE_PEDS: AtomicBool = AtomicBool::new(false);
+/// The latches armed when a freeze toggle flips off: the next scan
+/// lifts everything instead of pinning it.
+static FREEZE_LIFT_TRAFFIC: AtomicBool = AtomicBool::new(false);
+static FREEZE_LIFT_PEDS: AtomicBool = AtomicBool::new(false);
+/// The sea level's captured originals: the quad array's identity and
+/// count with its untouched z values, then the height cells' two z
+/// rows per manager identity.
+static SEA_KEPT: Mutex<(usize, usize, Vec<f32>)> = Mutex::new((0, 0, Vec::new()));
+static SEA_CELLZ: Mutex<(usize, Vec<f32>, Vec<f32>)> = Mutex::new((0, Vec::new(), Vec::new()));
+/// The sea level choice (index into SEA_LEVELS) and the arm flag.
+static SEA_LEVEL: AtomicUsize = AtomicUsize::new(0);
+static SEA_ARMED: AtomicBool = AtomicBool::new(false);
+/// A saved gravity level waiting for the script threads to open.
+static GRAVITY_REARM: AtomicBool = AtomicBool::new(false);
+
+// ---- The sandbox's state (Kerosene 0.12.0, ported to the pools'
+// scan). Radii and strengths are the tuned defaults from the notes.
+
+/// Shockwave/Force Field: the radius, strength, and whether the field
+/// pulses.
+static SBX_FIELD: AtomicBool = AtomicBool::new(false);
+/// Earthquake: armed as a one-shot with a duration in frames.
+static SBX_QUAKE_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Gravity Inverter / Low-Gravity Cars.
+static SBX_INVERTER: AtomicBool = AtomicBool::new(false);
+static SBX_LOWGRAV: AtomicBool = AtomicBool::new(false);
+/// The entities the inverter lifted: (handle, the height taken at) —
+/// gravity handed back when the toggle or the entity goes.
+static SBX_LIFTED: Mutex<Vec<(u64, u64, f32)>> = Mutex::new(Vec::new());
+/// Meteor Shower / Chain Explosions.
+static SBX_METEOR: AtomicBool = AtomicBool::new(false);
+static SBX_CHAIN: AtomicBool = AtomicBool::new(false);
+/// The gun mode: 0 off, 1 freeze, 2 gravity, 3 ragdoll, 4 delete.
+static SBX_GUN: AtomicUsize = AtomicUsize::new(0);
+/// The ragdoll gun's downed peds: (handle, health before, get-up frame).
+static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+/// The gun's frozen targets (freeze gun): shooting again lets go.
+static SBX_FROZEN_TARGETS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Fire Trail / Ignition Touch.
+static SBX_FIRETRAIL: AtomicBool = AtomicBool::new(false);
+static SBX_IGNITION: AtomicBool = AtomicBool::new(false);
+/// Tornado / Black Hole.
+static SBX_TORNADO: AtomicBool = AtomicBool::new(false);
+static SBX_HOLE: AtomicBool = AtomicBool::new(false);
+/// The tornado's wander point and the black hole's anchor, world
+/// coords packed as bits; the particle handles they run.
+static SBX_TORNADO_AT: Mutex<(f32, f32, f32, u64)> = Mutex::new((0.0, 0.0, 0.0, 0));
+static SBX_HOLE_AT: Mutex<(f32, f32, f32)> = Mutex::new((0.0, 0.0, 0.0));
+/// Telekinesis: the held entity, 0 none.
+static SBX_TK_HELD: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static SBX_TK_ARMED: AtomicUsize = AtomicUsize::new(0);
+/// The shockwave one-shot.
+static SBX_SHOCKWAVE_ARMED: AtomicBool = AtomicBool::new(false);
+static SBX_QUAKE_ARMED: AtomicBool = AtomicBool::new(false);
+/// The low-gravity cars' tracked vehicles and the gravity gun's
+/// pending restores.
+static SBX_LOWGRAV_SET: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static SBX_GUN_RESTORE: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+/// The dash/ejector one-shots.
+static SBX_DASH_ARMED: AtomicBool = AtomicBool::new(false);
+static SBX_EJECT_ARMED: AtomicBool = AtomicBool::new(false);
 /// Clear area's continuous mode: the sweep runs again twice a second
 /// while on, at the radius the slider holds.
 static CLEAR_LOOP: AtomicBool = AtomicBool::new(false);
@@ -1393,6 +1467,11 @@ pub(crate) fn extra_saves(s: &mut crate::settings::Settings) {
     s.set("kept.lock_bank", integer(LOCK_BANK.load(Ordering::Relaxed)));
     s.set("kept.weather_keep", boolean(WEATHER_KEEP.load(Ordering::Relaxed)));
     s.set("kept.weather_wind", integer(WEATHER_WIND.load(Ordering::Relaxed) as i64));
+    s.set("kept.traffic_density", integer(TRAFFIC_DENSITY.load(Ordering::Relaxed) as i64));
+    s.set("kept.ped_density", integer(PED_DENSITY.load(Ordering::Relaxed) as i64));
+    s.set("kept.world_gravity", integer(WORLD_GRAVITY.load(Ordering::Relaxed) as i64));
+    s.set("kept.sea_level", integer(SEA_LEVEL.load(Ordering::Relaxed) as i64));
+    s.set("kept.sbx_gun", integer(SBX_GUN.load(Ordering::Relaxed) as i64));
 }
 
 
@@ -1448,6 +1527,36 @@ pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
         WEATHER_KEEP.store(saved.boolean("kept.weather_keep"), Ordering::Relaxed);
         WEATHER_WIND.store(
             saved.integer("kept.weather_wind").unwrap_or(0).clamp(0, 5) as usize,
+            Ordering::Relaxed,
+        );
+        TRAFFIC_DENSITY.store(
+            saved.integer("kept.traffic_density").unwrap_or(4).clamp(0, 6) as usize,
+            Ordering::Relaxed,
+        );
+        if TRAFFIC_DENSITY.load(Ordering::Relaxed) == 0 {
+            NO_TRAFFIC.store(true, Ordering::Relaxed);
+        }
+        PED_DENSITY.store(
+            saved.integer("kept.ped_density").unwrap_or(4).clamp(0, 6) as usize,
+            Ordering::Relaxed,
+        );
+        WORLD_GRAVITY.store(
+            saved.integer("kept.world_gravity").unwrap_or(0).clamp(0, 3) as usize,
+            Ordering::Relaxed,
+        );
+        // Gravity is one-shot: re-ask it once the script threads open.
+        if WORLD_GRAVITY.load(Ordering::Relaxed) != 0 {
+            GRAVITY_REARM.store(true, Ordering::Relaxed);
+        }
+        SEA_LEVEL.store(
+            saved.integer("kept.sea_level").unwrap_or(0).clamp(0, 8) as usize,
+            Ordering::Relaxed,
+        );
+        if SEA_LEVEL.load(Ordering::Relaxed) != 0 {
+            SEA_ARMED.store(true, Ordering::Relaxed);
+        }
+        SBX_GUN.store(
+            saved.integer("kept.sbx_gun").unwrap_or(0).clamp(0, 4) as usize,
             Ordering::Relaxed,
         );
         if let Some(h) = saved.number("kept.jump_height") {
@@ -2576,12 +2685,65 @@ const SET_EVERYONE_IGNORE_PLAYER: u64 = 0x76DA_47AD_CB9C_F589;
 const SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xC6E0_04E4_798B_2EC7;
 /// _SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: the wandering
 /// pedestrians' spawn rate, per frame — 0 empties the streets.
-const SET_AMBIENT_PED_DENSITY_MULTIPLIER: u64 = 0x20E1_0293_D13A_DD21;
+const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
+const SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
+const SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x1DF5_91DA_54F2_AAC0;
+/// The world gravity levels (Kerosene's list): SET_GRAVITY_LEVEL 0 is
+/// the game's own, 1 low, 2 very low, 3 none — one-shot per change.
+const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
+/// The water manager (chiev-vi's Menyoo port): the quad array's z at
+/// stride 0x2C + 0x18, the height cells at +0x138 twelve bytes apart,
+/// the alive byte at +0x130, the invalidate byte at +0xC150. No native
+/// touches the sea — the offsets are validated on every write.
+const WATER_MANAGER_RVA: usize = 0x092D_B3B0;
+const WATER_MAX_QUADS: usize = 0x1C40;
+const WATER_CELLS: usize = 60 * 68;
 /// Natives of the noclip experiment (CptnTrainer's `trainer_features`):
 /// the vehicle the ped is in, the freeze/collision/velocity setters,
 /// the heading and the camera rotation the movement follows.
 const GET_VEHICLE_PED_IS_IN: u64 = 0xE5D1_5782_9F6B_52FE;
 const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
+/// IS_PED_IN_ANY_VEHICLE on a ped's reference: a riding ped is never
+/// frozen (he would freeze mid-animation in a moving car).
+const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+
+// ---- The sandbox's natives (Kerosene 0.12.0, verified against this
+// build's table). Every push is APPLY_FORCE_TO_ENTITY type 1: the
+// impulse is scaled by the entity's own mass, so one strength number
+// moves a ped and a truck alike.
+
+/// The camera's own line: coords, rotation, and the expensive
+/// synchronous line-of-sight probe with its unnamed result reader.
+const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+const SET_ENTITY_COORDS_NO_OFFSET_SBX: u64 = 0x53E2_5C7A_DC65_CCAE;
+const GET_ENTITY_COORDS_SBX: u64 = 0x6C66_0BB2_5792_A0F9;
+const SHAPE_TEST_LOS: u64 = 0x5CE1_AA79_C886_F927;
+const SHAPE_TEST_RESULT: u64 = 0xAEF7_04E2_1217_5383;
+/// The shot test and the aimed-at entity.
+const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
+/// Explosions, fires, the camera jolt.
+const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+const START_ENTITY_FIRE: u64 = 0x5BB2_97DD_3B23_8BE7;
+const START_SCRIPT_FIRE: u64 = 0xFBAF_C777_947C_9E81;
+const IS_ENTITY_ON_FIRE: u64 = 0x31DA_83C1_E428_3C8E;
+const SHAKE_GAMEPLAY_CAM: u64 = 0xAFAD_FAD6_264C_E4B9;
+/// Ragdolls, health, gravity, deletion.
+const TASK_KNOCKED_OUT: u64 = 0xF5B6_A5D7_06FB_D80F;
+const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
+const SET_ENTITY_HAS_GRAVITY: u64 = 0x5EF7_C058_F312_48D7;
+const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
+const DELETE_ENTITY_NATIVE: u64 = 0x42E6_5B68_B32C_7387;
+const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
+const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
+const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
+const SET_PED_CAN_RAGDOLL_SBX: u64 = 0xA95A_B1D5_4ED7_C88F;
+/// The particle effects (unnamed in the SDK, found and tested by
+/// Kerosene): a looped effect at a point, moved every frame with the
+/// offsets native — that is how the tornado's arms are drawn.
 const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
 /// CptnMath's follow teleport: the no-offset variant, the hidden
 /// original moved 25 m under the player once a second.
@@ -2793,7 +2955,6 @@ const IS_FIRST_PERSON_CAMERA_ACTIVE: u64 = 0xE391_F2AC_5DB3_E2CB;
 const ESP_CAMERA_RVA: usize = 0x0A02_CF40;
 const ESP_RENDER_SIZE_RVA: usize = 0x092D_7924;
 /// The classification natives of CptnMath's ESP.
-const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
 const IS_PED_A_COP: u64 = 0xCC53_2654_BF7A_E433;
 const IS_PED_IN_COMBAT: u64 = 0x9959_D871_B7A6_0E03;
 const GET_RELATIONSHIP_BETWEEN_PEDS: u64 = 0xF150_8EDE_145A_52C5;
@@ -2802,7 +2963,6 @@ const IS_PED_IN_VEHICLE: u64 = 0xD864_4624_5C11_B5F8;
 /// CptnMath's super strength: the melee target and the hit's proof.
 const GET_MELEE_TARGET_FOR_PED: u64 = 0xED68_02C6_E75C_1611;
 const HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY: u64 = 0xEEBC_5379_8491_8413;
-const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
 const APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS: u64 = 0xACCB_24C8_CE25_8313;
 /// The sandbox and physics controls (Kerosene's and chiev-vi's shapes,
 /// hashes from ScriptHook VI's native table of this build).
@@ -2814,7 +2974,6 @@ const APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS: u64 = 0xACCB_24C8_CE25_8313;
 /// high-fall flailing after a super jump's touchdown.
 const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
 /// GET_ENTITY_UPRIGHT_VALUE's reference: 1 upright, 0 flat.
-const GET_ENTITY_UPRIGHT_VALUE: u64 = 0xAE9F_3C41_A9C6_7419;
 /// SET_ENTITY_CAN_BE_DAMAGED: verified against the 1.0.2.1 native table.
 const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F1_79E0_F2F9_2ADD;
 const APPLY_FORCE_TO_ENTITY: u64 = 0xCCC0_F63B_0EA1_70A2;
@@ -2871,7 +3030,6 @@ const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
 const SET_VEHICLE_DOORS_SHUT: u64 = 0xA4EE_0DA5_5B00_329B;
 const GET_VEHICLE_DOOR_ANGLE_RATIO: u64 = 0x098A_5D55_219F_EBD4;
 const TASK_VEHICLE_DRIVE_TO_DESTINATION: u64 = 0xEBCA_BA7C_80DB_E5F2;
-const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 /// CptnMath's autopilot: 30 m/s, the careful driving style.
 const AUTOPILOT_SPEED: f32 = 30.0;
 const AUTOPILOT_STYLE: u64 = 0x0010_4017;
@@ -2905,12 +3063,10 @@ const GIVE_WEAPON_COLLECTION: u64 = 0x338D_A2FB_7665_FB50;
 const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
 const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
 /// CptnMath's people.rs set: blocking non-temporary events off and the
-const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
 const IS_ENTITY_A_MISSION_ENTITY: u64 = 0xB24B_442E_EC7E_6F09;
 /// CptnMath's teleport-to-objective and nuke: the mission route's end
 /// query and the explosion.
 const GET_ROUTE_END: u64 = 0x249A_764B_1F46_92DB;
-const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
 /// CptnMath's scriptspawn: peds come into the world through the
 /// title's own script task system — the task type and its create
 /// command, the pin and unpin that hold a task while it completes.
@@ -2921,7 +3077,6 @@ const TASK_UNPIN_RVA: u64 = 0x0205_D410;
 /// The bodyguards' soldier model and the dismissal's delete.
 const SOLDIER_MODEL: u64 = 0x3fdc_a8bf_d9f8_00ae;
 const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
-const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
 /// CptnMath's dismissal sequence (worldsmith by worldsmithh,
 /// GPL-3.0-or-later): out of the player's group, the guards' tasks
 /// cleared with their scenario hash, the ped's own reset.
@@ -3240,8 +3395,8 @@ static FLAGS: &[Flag] = &[
     Flag {
         id: "world.no_peds",
         target: NativeTarget::Global,
-        on: (SET_AMBIENT_PED_DENSITY_MULTIPLIER, &[F0]),
-        off: (SET_AMBIENT_PED_DENSITY_MULTIPLIER, &[F1]),
+        on: (SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[F0]),
+        off: (SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[F1]),
         keep: true,
     },
     // CptnMath's bullet mods (worldsmith by worldsmithh, GPL-3.0-or-later):
@@ -3757,9 +3912,7 @@ struct CriminalRecord {
 /// The criminal record changes in flight, one per character.
 static CRIMINAL_RECORDS: Mutex<[Option<CriminalRecord>; 2]> = Mutex::new([None, None]);
 
-/// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp,
-/// 28h; mov rcx, imm64` (the model's key), then `call rel32` (`code` from
-/// `at` on, 19 bytes or more).
+// The weather table itself, generated from the game's own names.
 include!("weather_types.inc");
 
 /// The weather groups' names, indexed by the table's group number.
@@ -3780,6 +3933,13 @@ pub(crate) const RAIN_MODS: [Option<&str>; 6] = [
 
 /// The wind choice's speeds in m/s; -1 hands it back to the weather.
 pub(crate) const WIND_SPEEDS: [f32; 6] = [-1.0, 0.0, 3.0, 6.0, 9.0, 12.0];
+
+/// The density choices' multipliers, None to x2 (Kerosene's list).
+pub(crate) const DENSITY_STEPS: [f32; 7] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0];
+
+/// The sea level choice's offsets in metres (chiev-vi's useful range,
+/// clamped -50..+120 there).
+pub(crate) const SEA_LEVELS: [f32; 9] = [0.0, 2.0, 5.0, 10.0, 20.0, 40.0, -2.0, -5.0, -10.0];
 
 /// The snow choice's levels: the precipitating weather it sits on, the
 /// hail module's strength, the snow level written to the game's own
@@ -9154,6 +9314,1121 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         let _ = unsafe { self.native(SET_ENTITY_VELOCITY, &[ent[0], ent[1], xy, u64::from(v[2].to_bits())]) };
     }
 
+    /// The sandbox's scan (Kerosene's `around`): the pools' peds and
+    /// vehicles within the radius, the player and his vehicle always
+    /// left out. Handle, position, distance.
+    unsafe fn sbx_scan(
+        &self,
+        at: [f32; 3],
+        radius: f32,
+        want_peds: bool,
+        want_vehs: bool,
+    ) -> Vec<([u64; 2], [f32; 3], f32)> {
+        let mut out = Vec::new();
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }
+            .ok()
+            .filter(|r| r[0] != 0);
+        let own_vehicle = me.and_then(|me| {
+            unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
+                .ok()
+                .filter(|r| r[0] != 0)
+        });
+        let r2 = radius * radius;
+        for (rva, want) in [(PED_POOL_RVA, want_peds), (VEHICLE_POOL_RVA, want_vehs)] {
+            if !want {
+                continue;
+            }
+            let Some((storage, stride, slots_addr, capacity)) = self.pool_at(rva) else {
+                continue;
+            };
+            let Some(slots) = self.pool_slots(capacity, slots_addr) else {
+                continue;
+            };
+            let cap = if rva == PED_POOL_RVA { 48 } else { 32 };
+            let mut taken = 0usize;
+            for (i, &slot) in slots.iter().enumerate() {
+                if taken >= cap {
+                    break;
+                }
+                if (slot & 0x1FFFF) != 0x1FFFF {
+                    continue;
+                }
+                let entity = storage + i * stride as usize;
+                let Some(pos) = self.entity_pos(entity) else {
+                    continue;
+                };
+                let d = sub3(pos, at);
+                let dist2 = dot3(d, d);
+                if dist2 > r2 {
+                    continue;
+                }
+                let h = unsafe { self.entity_guid(entity) };
+                if h[0] == 0 {
+                    continue;
+                }
+                if me.is_some_and(|me| me[0] == h[0] && me[1] == h[1]) {
+                    continue;
+                }
+                if own_vehicle.is_some_and(|own| own[0] == h[0] && own[1] == h[1]) {
+                    continue;
+                }
+                taken += 1;
+                out.push((h, pos, dist2.sqrt()));
+            }
+        }
+        out
+    }
+
+    /// The sandbox's push (Kerosene's `push`): APPLY_FORCE_TO_ENTITY
+    /// type 1, mass-scaled by the game itself — one strength number
+    /// moves a ped and a truck alike.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_push(&self, h: [u64; 2], fx: f32, fy: f32, fz: f32) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let fxy = u64::from(fx.to_bits()) | (u64::from(fy.to_bits()) << 32);
+            // SAFETY: forwarded from this function's contract; the slots as
+            // the native takes them (the super jump's shape).
+            let _ = unsafe {
+                self.native(
+                    APPLY_FORCE_TO_ENTITY,
+                    &[h[0], h[1], 1, fxy, u64::from(fz.to_bits()), 0, 0, 0, 0, 1, 1, 0, 1],
+                )
+            };
+    
+        }
+    }
+
+    /// The push away from a centre (Kerosene's pushAway): horizontal,
+    /// weaker toward the edge of the radius, a share of it up.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_push_away(&self, h: [u64; 2], pos: [f32; 3], c: [f32; 3], radius: f32, dist: f32, strength: f32, up_share: f32) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let (mut dx, mut dy) = (pos[0] - c[0], pos[1] - c[1]);
+            let l = (dx * dx + dy * dy).sqrt();
+            if l < 0.05 {
+                dx = 0.0;
+                dy = 1.0;
+            } else {
+                dx /= l;
+                dy /= l;
+            }
+            let k = strength * (1.0 - 0.5 * (dist / radius.max(0.1)).min(1.0));
+            // SAFETY: as above.
+            unsafe { self.sbx_push(h, dx * k, dy * k, k * up_share) };
+    
+        }
+    }
+
+    /// The camera's position and look direction (rotation order as the
+    /// title renders it).
+    unsafe fn sbx_cam(&self) -> Option<([f32; 3], [f32; 3])> {
+        // SAFETY: forwarded from this function's contract; the vectors
+        // come back in the result cells.
+        let pos = unsafe { self.native(GET_GAMEPLAY_CAM_COORD, &[]) }.ok()?;
+        let rot = unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }.ok()?;
+        // The vectors pack two floats to a cell — x low, y high in the
+        // first, z low in the second — the freecam's proven layout.
+        // The forward is the freecam's own math.
+        let rotation = [rot[0] as u32, (rot[0] >> 32) as u32, rot[1] as u32].map(f32::from_bits);
+        let (pitch, yaw) = (rotation[0].to_radians(), rotation[2].to_radians());
+        let dir = [
+            yaw.sin() * pitch.cos(),
+            yaw.cos() * pitch.cos(),
+            pitch.sin(),
+        ];
+        Some((
+            [
+                f32::from_bits(pos[0] as u32),
+                f32::from_bits((pos[0] >> 32) as u32),
+                f32::from_bits(pos[1] as u32),
+            ],
+            dir,
+        ))
+    }
+
+    /// The line-of-sight probe (Kerosene's probe): where the line first
+    /// hits and what it hit, the player ignored. The result reader is
+    /// the unnamed native the notes found; its outputs go through
+    /// pointers, the buffers on this frame's stack.
+    unsafe fn sbx_probe(&self, from: [f32; 3], to: [f32; 3]) -> Option<([f32; 3], [u64; 2])> {
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok()?;
+        let (fx, fy, fz) = (from[0].to_bits(), from[1].to_bits(), from[2].to_bits());
+        let (tx, ty, tz) = (to[0].to_bits(), to[1].to_bits(), to[2].to_bits());
+        // SAFETY: as above; the probe's slots: from, to, flags -1
+        // (everything), the entity to ignore, 7.
+        let probe = unsafe {
+            self.native(
+                SHAPE_TEST_LOS,
+                &[
+                    u64::from(fx) | (u64::from(fy) << 32),
+                    u64::from(fz),
+                    u64::from(tx) | (u64::from(ty) << 32),
+                    u64::from(tz),
+                    u64::MAX,
+                    me[0],
+                    me[1],
+                    7,
+                ],
+            )
+        }
+        .ok()?;
+        let h = probe[0] as u32;
+        if h == 0 {
+            return None;
+        }
+        // Four cells each, generously: the writes' exact cell count is
+        // not proven, and a short buffer would be stack corruption.
+        let mut hit = [0u64; 4];
+        let mut end = [0u64; 4];
+        let mut normal = [0u64; 4];
+        let mut ent = [0u64; 4];
+        // SAFETY: the four buffers live until the synchronous call
+        // returns; the native writes them through the passed pointers.
+        let st = unsafe {
+            self.native(
+                SHAPE_TEST_RESULT,
+                &[
+                    u64::from(h),
+                    hit.as_mut_ptr() as u64,
+                    end.as_mut_ptr() as u64,
+                    normal.as_mut_ptr() as u64,
+                    ent.as_mut_ptr() as u64,
+                    0,
+                ],
+            )
+        }
+        .ok()?;
+        if st[0] as u32 != 2 || hit[0] & 0xFF == 0 {
+            return None;
+        }
+        Some((
+            [
+                f32::from_bits(end[0] as u32),
+                f32::from_bits((end[0] >> 32) as u32),
+                f32::from_bits(end[1] as u32),
+            ],
+            [ent[0], ent[1]],
+        ))
+    }
+
+    /// Where the camera's line hits, and what it hit (Kerosene's
+    /// cameraHit).
+    unsafe fn sbx_camera_hit(&self, range: f32) -> Option<([f32; 3], [u64; 2])> {
+        let (pos, dir) = unsafe { self.sbx_cam() }?;
+        let to = [
+            pos[0] + dir[0] * range,
+            pos[1] + dir[1] * range,
+            pos[2] + dir[2] * range,
+        ];
+        // SAFETY: as above.
+        unsafe { self.sbx_probe(pos, to) }
+    }
+
+    /// The sandbox's per-frame dispatcher: every toy on its own pace,
+    /// none of them every frame.
+    #[allow(unused_unsafe)]
+    unsafe fn sandbox_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            // ---- one-shots ----
+            if SBX_SHOCKWAVE_ARMED.swap(false, Ordering::Relaxed) {
+                if let Some((h, at)) = self.sbx_me() {
+                    let _ = h;
+                    for (e, pos, dist) in unsafe { self.sbx_scan(at, 15.0, true, true) } {
+                        // SAFETY: as above.
+                        unsafe { self.sbx_push_away(e, pos, at, 15.0, dist, 40.0, 0.35) };
+                    }
+                    log("sandbox: shockwave");
+                }
+            }
+            if SBX_DASH_ARMED.swap(false, Ordering::Relaxed) {
+                unsafe { self.sbx_dash() };
+            }
+            if SBX_EJECT_ARMED.swap(false, Ordering::Relaxed) {
+                unsafe { self.sbx_eject() };
+            }
+            // ---- Force Field: the same push as the shockwave, gentler,
+            // every sixth frame ----
+            if SBX_FIELD.load(Ordering::Relaxed) && frame.is_multiple_of(6) {
+                if let Some((_, at)) = self.sbx_me() {
+                    for (e, pos, dist) in unsafe { self.sbx_scan(at, 6.0, true, true) } {
+                        // SAFETY: as above.
+                        unsafe { self.sbx_push_away(e, pos, at, 6.0, dist, 12.0, 0.15) };
+                    }
+                }
+            }
+            // ---- Earthquake: while it lasts, a jolt twice a second and a
+            // hop for the vehicles around ----
+            if SBX_QUAKE_ARMED.swap(false, Ordering::Relaxed) {
+                SBX_QUAKE_UNTIL.store(frame + 600, Ordering::Relaxed);
+            }
+            let quake_until = SBX_QUAKE_UNTIL.load(Ordering::Relaxed);
+            if quake_until != 0 {
+                if frame >= quake_until {
+                    SBX_QUAKE_UNTIL.store(0, Ordering::Relaxed);
+                } else {
+                    if frame.is_multiple_of(30) {
+                        // SAFETY: as above; joaat("JOLT_SHAKE"), the only
+                        // shake name that moves the camera (the notes).
+                        let _ = unsafe {
+                            self.native(SHAKE_GAMEPLAY_CAM, &[u64::from(joaat("JOLT_SHAKE")), 2.0f32.to_bits() as u64])
+                        };
+                    }
+                    if frame.is_multiple_of(12) {
+                        if let Some((_, at)) = self.sbx_me() {
+                            for (e, _, _) in unsafe { self.sbx_scan(at, 40.0, true, true) } {
+                                let (rx, rz) = sbx_random01(frame, e[0]);
+                                let (ry, _) = sbx_random01(frame, e[0] ^ 0x9E37);
+                                // SAFETY: as above.
+                                unsafe {
+                                    self.sbx_push(e, (rx - 0.5) * 4.0, (ry - 0.5) * 4.0, 3.0 + rz * 3.0)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            // ---- Gravity Inverter / Low-Gravity Cars ----
+            unsafe { self.sbx_gravity_tick(frame) };
+            // ---- Meteor Shower ----
+            if SBX_METEOR.load(Ordering::Relaxed) && frame.is_multiple_of(40) {
+                if let Some((_, at)) = self.sbx_me() {
+                    let (r1, r2) = sbx_random01(frame, 0x5EED);
+                    let ang = r1 * std::f32::consts::TAU;
+                    let dist = 12.0 + r2 * 48.0;
+                    let (x, y) = (at[0] + ang.cos() * dist, at[1] + ang.sin() * dist);
+                    let z = at[2];
+                    // SAFETY: as above; a small explosion type, damage on,
+                    // the sound audible.
+                    let _ = unsafe {
+                        self.native(
+                            ADD_EXPLOSION,
+                            &[
+                                u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32),
+                                u64::from(z.to_bits()),
+                                2,
+                                1.0f32.to_bits() as u64,
+                                1,
+                                1,
+                                1.0f32.to_bits() as u64,
+                            ],
+                        )
+                    };
+                }
+            }
+            // ---- Chain Explosions: a wrecked vehicle sets off its
+            // neighbours, once each ----
+            if SBX_CHAIN.load(Ordering::Relaxed) && frame.is_multiple_of(30) {
+                unsafe { self.sbx_chain_tick() };
+            }
+            // ---- the guns ----
+            if SBX_GUN.load(Ordering::Relaxed) != 0 {
+                unsafe { self.sbx_gun_tick(frame) };
+            }
+            // ---- Fire Trail / Ignition Touch ----
+            if SBX_FIRETRAIL.load(Ordering::Relaxed) && frame.is_multiple_of(8) {
+                if let Some((h, at)) = self.sbx_me() {
+                    let _ = h;
+                    // SAFETY: as above; a script fire behind, one child,
+                    // not a gas fire.
+                    let _ = unsafe {
+                        self.native(
+                            START_SCRIPT_FIRE,
+                            &[
+                                u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32),
+                                u64::from(at[2].to_bits()),
+                                1,
+                                0,
+                            ],
+                        )
+                    };
+                }
+            }
+            if SBX_IGNITION.load(Ordering::Relaxed) && frame.is_multiple_of(10) {
+                if let Some((_, at)) = self.sbx_me() {
+                    for (e, pos, _) in unsafe { self.sbx_scan(at, 2.5, true, false) } {
+                        let _ = pos;
+                        // SAFETY: as above.
+                        let lit = unsafe { self.native(IS_ENTITY_ON_FIRE, &[e[0], e[1]]) }
+                            .is_ok_and(|r| r[0] != 0);
+                        if !lit {
+                            let _ = unsafe { self.native(START_ENTITY_FIRE, &[e[0], e[1], 0, 0]) };
+                        }
+                    }
+                }
+            }
+            // ---- Tornado / Black Hole ----
+            if SBX_TORNADO.load(Ordering::Relaxed) {
+                unsafe { self.sbx_tornado_tick(frame) };
+            }
+            if SBX_HOLE.load(Ordering::Relaxed) {
+                unsafe { self.sbx_hole_tick(frame) };
+            }
+            // ---- Telekinesis ----
+            if SBX_TK_ARMED.load(Ordering::Relaxed) != 0 {
+                unsafe { self.sbx_tk_tick(frame) };
+            }
+    
+        }
+    }
+
+    /// The player's own handle and position for the sandbox's scans.
+    unsafe fn sbx_me(&self) -> Option<([u64; 2], [f32; 3])> {
+        // SAFETY: forwarded from this function's contract.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }
+            .ok()
+            .filter(|r| r[0] != 0)?;
+        let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
+            .filter(|&p| mem::plausible_ptr(p as usize))? as usize;
+        let at = self.entity_pos(ped_ptr)?;
+        Some(([me[0], me[1]], at))
+    }
+
+    /// The dash (Kerosene's, simplified): the line ahead is probed —
+    /// stopped 0.6 m before a wall — and the player (or his vehicle)
+    /// is moved there in one step.
+    unsafe fn sbx_dash(&self) {
+        let Some((me, at)) = (unsafe { self.sbx_me() }) else {
+            return;
+        };
+        let Some((_, dir)) = (unsafe { self.sbx_cam() }) else {
+            return;
+        };
+        let range = 12.0f32;
+        let to = [
+            at[0] + dir[0] * range,
+            at[1] + dir[1] * range,
+            at[2] + dir[2] * range,
+        ];
+        // SAFETY: as above.
+        let hit = unsafe { self.sbx_probe(at, to) };
+        let dist = hit
+            .map(|(end, _)| {
+                let d = sub3(end, at);
+                (dot3(d, d).sqrt() - 0.6).max(0.0)
+            })
+            .unwrap_or(range);
+        let dest = [
+            at[0] + dir[0] * dist,
+            at[1] + dir[1] * dist,
+            at[2] + dir[2] * dist + 0.3,
+        ];
+        // In a vehicle the vehicle moves and keeps its speed; on foot
+        // the ped does.
+        // SAFETY: as above; the coords' slots: position, no axis
+        // offsets, alive flags off.
+        let target = unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
+            .ok()
+            .filter(|r| r[0] != 0)
+            .map(|r| [r[0], r[1]])
+            .unwrap_or(me);
+        let (xb, yb) = (dest[0].to_bits(), dest[1].to_bits());
+        let _ = unsafe {
+            self.native(
+                SET_ENTITY_COORDS_NO_OFFSET_SBX,
+                &[
+                    target[0],
+                    target[1],
+                    u64::from(xb) | (u64::from(yb) << 32),
+                    u64::from(dest[2].to_bits()),
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        log("sandbox: dash");
+    }
+
+    /// The ejector seat: out of the vehicle and straight up. The
+    /// vehicle keeps whatever it was doing.
+    unsafe fn sbx_eject(&self) {
+        let Some((me, at)) = (unsafe { self.sbx_me() }) else {
+            return;
+        };
+        let Some(veh) = (unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) })
+            .ok()
+            .filter(|r| r[0] != 0)
+        else {
+            return;
+        };
+        let _ = veh;
+        // SAFETY: as above; up twelve metres, then the velocity carries
+        // the arc.
+        let up = [at[0], at[1], at[2] + 3.0];
+        let _ = unsafe {
+            self.native(
+                SET_ENTITY_COORDS_NO_OFFSET_SBX,
+                &[
+                    me[0],
+                    me[1],
+                    u64::from(up[0].to_bits()) | (u64::from(up[1].to_bits()) << 32),
+                    u64::from(up[2].to_bits()),
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let _ = unsafe {
+            self.native(
+                SET_ENTITY_VELOCITY,
+                &[me[0], me[1], 0, u64::from(18.0f32.to_bits())],
+            )
+        };
+        log("sandbox: ejector seat");
+    }
+
+    /// Gravity Inverter and Low-Gravity Cars (Kerosene's, ported to the
+    /// pools' scan): the inverter's entities lose their gravity and
+    /// float up to a ceiling — the scan refreshes twice a second, the
+    /// push is every frame's small lift. Off hands the gravity back in
+    /// one pass. Low-gravity cars keep a share of gravity as a push
+    /// down, so they float over bumps.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_gravity_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let inverter = SBX_INVERTER.load(Ordering::Relaxed);
+            if inverter {
+                // The scan, twice a second.
+                if frame.is_multiple_of(30) {
+                    if let Some((_, at)) = self.sbx_me() {
+                        let mut lifted = SBX_LIFTED.lock().unwrap_or_else(|e| e.into_inner());
+                        for (e, pos, _) in unsafe { self.sbx_scan(at, 30.0, true, true) } {
+                            if !lifted.iter().any(|(a, b, _)| *a == e[0] && *b == e[1]) {
+                                // SAFETY: as above.
+                                let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[e[0], e[1], 0]) };
+                                lifted.push((e[0], e[1], pos[2]));
+                            }
+                        }
+                    }
+                }
+                // The lift, every frame a small one: below the ceiling the
+                // entity floats up, at the ceiling it stays.
+                {
+                    let lifted = SBX_LIFTED.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(a, b, taken) in lifted.iter() {
+                        let _ = taken;
+                        // SAFETY: as above.
+                        unsafe { self.sbx_push([a, b], 0.0, 0.0, 2.2) };
+                    }
+                }
+            } else if frame.is_multiple_of(30) {
+                // Off: gravity back wherever it was taken, the list emptied
+                // once restored.
+                let mut lifted = SBX_LIFTED.lock().unwrap_or_else(|e| e.into_inner());
+                if !lifted.is_empty() {
+                    for &(a, b, _) in lifted.iter() {
+                        let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[a, b, 1]) };
+                    }
+                    lifted.clear();
+                }
+            }
+            // Low-Gravity Cars: the game's gravity off, a quarter of it
+            // back as a push down — vehicles float over the bumps instead
+            // of flying off.
+            if SBX_LOWGRAV.load(Ordering::Relaxed) {
+                if frame.is_multiple_of(30) {
+                    if let Some((_, at)) = self.sbx_me() {
+                        let mut low = SBX_LOWGRAV_SET.lock().unwrap_or_else(|e| e.into_inner());
+                        for (e, _, _) in unsafe { self.sbx_scan(at, 40.0, false, true) } {
+                            if !low.iter().any(|&(a, b)| a == e[0] && b == e[1]) {
+                                // SAFETY: as above.
+                                let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[e[0], e[1], 0]) };
+                                low.push((e[0], e[1]));
+                            }
+                        }
+                    }
+                }
+                // 9.8 x 0.25 x 3 frames' worth every third frame (the
+                // notes' calibration: a frame's push of K is K m/s).
+                if frame.is_multiple_of(3) {
+                    let low = SBX_LOWGRAV_SET.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(a, b) in low.iter() {
+                        // SAFETY: as above.
+                        unsafe { self.sbx_push([a, b], 0.0, 0.0, -7.35) };
+                    }
+                }
+            } else if frame.is_multiple_of(30) {
+                let mut low = SBX_LOWGRAV_SET.lock().unwrap_or_else(|e| e.into_inner());
+                if !low.is_empty() {
+                    for &(a, b) in low.iter() {
+                        let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[a, b, 1]) };
+                    }
+                    low.clear();
+                }
+            }
+    
+        }
+    }
+
+    /// Chain Explosions: twice a second, a burning wreck next to a
+    /// sound vehicle sets the vehicle off — the dead are not re-lit.
+    unsafe fn sbx_chain_tick(&self) {
+        let Some((_, at)) = (unsafe { self.sbx_me() }) else {
+            return;
+        };
+        let scanned = unsafe { self.sbx_scan(at, 60.0, false, true) };
+        let dead: Vec<[f32; 3]> = scanned
+            .iter()
+            .filter(|(e, _, _)| {
+                // SAFETY: as above.
+                unsafe { self.native(IS_ENTITY_DEAD, &[e[0], e[1]]) }
+                    .is_ok_and(|r| r[0] != 0)
+            })
+            .map(|(_, pos, _)| *pos)
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        for (e, pos, _) in scanned {
+            // SAFETY: as above.
+            if unsafe { self.native(IS_ENTITY_DEAD, &[e[0], e[1]]) }
+                .is_ok_and(|r| r[0] != 0)
+            {
+                continue;
+            }
+            let near_wreck = dead.iter().any(|dpos| {
+                let d = sub3(pos, *dpos);
+                dot3(d, d) < 8.0 * 8.0
+            });
+            if near_wreck {
+                let _ = unsafe { self.native(EXPLODE_VEHICLE, &[e[0], e[1], 1, 0]) };
+                log("sandbox: chain explosion");
+            }
+        }
+    }
+
+    /// The guns (Kerosene's gunTick): a shot while a mode is on hits
+    /// what the camera's line hits — the entity version of wherever
+    /// you point. Cooldown a quarter second.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_gun_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            // The ragdoll gun's downed peds: their health given back while
+            // they are down, the tasks cleared when the time comes so they
+            // stand up again.
+            {
+                let mut downed = SBX_DOWNED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut keep = Vec::with_capacity(downed.len());
+                for &(a, b, hp, up) in downed.iter() {
+                    // SAFETY: as above.
+                    let alive = unsafe { self.native(IS_PED_DEAD_OR_DYING, &[a, b, 1]) }
+                        .is_ok_and(|r| r[0] == 0);
+                    if alive && frame < up {
+                        let hp_now = unsafe { self.native(GET_ENTITY_HEALTH, &[a, b]) }
+                            .map(|r| r[0])
+                            .unwrap_or(0);
+                        if hp_now < hp && hp_now <= 10 {
+                            let _ = unsafe { self.native(SET_ENTITY_HEALTH, &[a, b, hp, 0, 0]) };
+                        }
+                        keep.push((a, b, hp, up));
+                    } else if alive {
+                        let _ = unsafe { self.native(CLEAR_PED_TASKS, &[a, b, 0, 0]) };
+                    }
+                }
+                *downed = keep;
+            }
+            if !frame.is_multiple_of(5) {
+                return;
+            }
+            static LAST_SHOT_FRAME: AtomicU64 = AtomicU64::new(0);
+            let mode = SBX_GUN.load(Ordering::Relaxed);
+            let Some((me, _)) = self.sbx_me() else {
+                return;
+            };
+            // SAFETY: as above.
+            let shooting = unsafe { self.native(IS_PED_SHOOTING, &[me[0], me[1]]) }
+                .is_ok_and(|r| r[0] != 0);
+            if !shooting {
+                return;
+            }
+            let last = LAST_SHOT_FRAME.load(Ordering::Relaxed);
+            if frame < last + 15 {
+                return;
+            }
+            LAST_SHOT_FRAME.store(frame, Ordering::Relaxed);
+            let Some((at, ent)) = (unsafe { self.sbx_camera_hit(300.0) }) else {
+                return;
+            };
+            let _ = at;
+            if ent[0] == 0 {
+                return;
+            }
+            match mode {
+                1 => {
+                    // Freeze gun: shoot again to let go.
+                    let mut frozen = SBX_FROZEN_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = frozen.iter().position(|&(a, b)| a == ent[0] && b == ent[1]) {
+                        frozen.remove(pos);
+                        // SAFETY: as above.
+                        let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[ent[0], ent[1], 0]) };
+                    } else {
+                        frozen.push((ent[0], ent[1]));
+                        let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[ent[0], ent[1], 1]) };
+                    }
+                }
+                2 => {
+                    // Gravity gun: the target floats up for a while.
+                    // SAFETY: as above.
+                    let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[ent[0], ent[1], 0]) };
+                    unsafe { self.sbx_push(ent, 0.0, 0.0, 8.0) };
+                    SBX_GUN_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).push((ent[0], ent[1], frame + 240));
+                }
+                3 => {
+                    // Ragdoll gun: knocked out, the health the knockout
+                    // takes given back while down.
+                    // SAFETY: as above.
+                    let is_ped = unsafe { self.native(IS_ENTITY_A_PED, &[ent[0], ent[1]]) }
+                        .is_ok_and(|r| r[0] != 0);
+                    if is_ped {
+                        let hp = unsafe { self.native(GET_ENTITY_HEALTH, &[ent[0], ent[1]]) }
+                            .map(|r| r[0])
+                            .unwrap_or(100);
+                        let _ = unsafe { self.native(SET_PED_CAN_RAGDOLL_SBX, &[ent[0], ent[1], 1]) };
+                        let _ = unsafe { self.native(TASK_KNOCKED_OUT, &[ent[0], ent[1], 0, 0]) };
+                        SBX_DOWNED.lock().unwrap_or_else(|e| e.into_inner()).push((ent[0], ent[1], hp, frame + 180));
+                    }
+                }
+                _ => {
+                    // Delete gun: the game's own delete, after the entity
+                    // is made the script's so the call accepts it.
+                    // SAFETY: as above.
+                    let _ = unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[ent[0], ent[1], 1, 1]) };
+                    let mut e = ent;
+                    let _ = unsafe {
+                        self.native(
+                            DELETE_ENTITY_NATIVE,
+                            &[e.as_mut_ptr() as u64, 0],
+                        )
+                    };
+                    log("sandbox: deleted");
+                }
+            }
+            // The gravity gun's restore passes.
+            let mut restore = SBX_GUN_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut keep = Vec::with_capacity(restore.len());
+            for &(a, b, until) in restore.iter() {
+                if frame >= until {
+                    let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[a, b, 1]) };
+                } else {
+                    keep.push((a, b, until));
+                }
+            }
+            *restore = keep;
+    
+        }
+    }
+
+    /// The tornado (Kerosene's physics; the smoke spiral is the
+    /// particle part): a wander point near the player, what it reaches
+    /// is pulled in, spun around, lifted and thrown out at the top.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_tornado_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let Some((_, at)) = self.sbx_me() else {
+                return;
+            };
+            {
+                let mut state = SBX_TORNADO_AT.lock().unwrap_or_else(|e| e.into_inner());
+                if state.3 == 0 {
+                    // Placed ahead of the player the first time.
+                    state.0 = at[0] + 20.0;
+                    state.1 = at[1];
+                    state.2 = at[2];
+                    state.3 = 1;
+                }
+                // The wander: a slow drift around the player.
+                if frame.is_multiple_of(90) {
+                    let (r1, r2) = sbx_random01(frame, 0x70E4);
+                    state.0 = at[0] + (r1 - 0.5) * 60.0;
+                    state.1 = at[1] + (r2 - 0.5) * 60.0;
+                    state.2 = at[2];
+                }
+                let center = [state.0, state.1, state.2];
+                for (e, pos, dist) in unsafe { self.sbx_scan(center, 14.0, true, true) } {
+                    // In toward the middle, around it, and up — the funnel.
+                    let inward = (14.0 - dist) / 14.0;
+                    let (mut dx, mut dy) = (center[0] - pos[0], center[1] - pos[1]);
+                    let l = (dx * dx + dy * dy).sqrt().max(0.1);
+                    dx /= l;
+                    dy /= l;
+                    // SAFETY: as above.
+                    unsafe {
+                        self.sbx_push(
+                            e,
+                            dx * 6.0 * inward - dy * 10.0 * inward,
+                            dy * 6.0 * inward + dx * 10.0 * inward,
+                            4.0 * inward + 2.0,
+                        )
+                    };
+                }
+            }
+    
+        }
+    }
+
+    /// The black hole: a point ahead of the camera that pulls
+    /// everything in; what reaches the core is swallowed.
+    unsafe fn sbx_hole_tick(&self, frame: u64) {
+        if frame.is_multiple_of(90) {
+            // Re-anchored ahead of the camera now and then.
+            if let Some((hit, _)) = unsafe { self.sbx_camera_hit(80.0) } {
+                *SBX_HOLE_AT.lock().unwrap_or_else(|e| e.into_inner()) = (hit[0], hit[1], hit[2] + 1.0);
+            }
+        }
+        let (hx, hy, hz) = *SBX_HOLE_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if hx == 0.0 && hy == 0.0 {
+            return;
+        }
+        let center = [hx, hy, hz];
+        for (e, pos, dist) in unsafe { self.sbx_scan(center, 25.0, true, true) } {
+            if dist < 1.6 {
+                // Swallowed: the core deletes what reaches it.
+                // SAFETY: as above.
+                let _ = unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[e[0], e[1], 1, 1]) };
+                let mut ee = e;
+                let _ = unsafe { self.native(DELETE_ENTITY_NATIVE, &[ee.as_mut_ptr() as u64, 0]) };
+                continue;
+            }
+            let (mut dx, mut dy, mut dz) = (center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]);
+            let l = (dx * dx + dy * dy + dz * dz).sqrt().max(0.1);
+            dx /= l;
+            dy /= l;
+            dz /= l;
+            let k = 30.0 / dist.max(2.0);
+            // SAFETY: as above.
+            unsafe { self.sbx_push(e, dx * k, dy * k, dz * k + 1.0) };
+        }
+    }
+
+    /// Telekinesis: armed once — what the camera's line hits floats in
+    /// front of you and follows your aim; shooting throws it.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_tk_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives and the pools as the ticks above use them; the
+        // per-call contracts are the comments inside.
+        unsafe {
+            let mode = SBX_TK_ARMED.load(Ordering::Relaxed);
+            if mode == 1 {
+                SBX_TK_ARMED.store(0, Ordering::Relaxed);
+                // The pick: the probe first, the aimed-at entity as the
+                // fallback.
+                if let Some((_, ent)) = unsafe { self.sbx_camera_hit(60.0) } {
+                    if ent[0] != 0 {
+                        *SBX_TK_HELD.lock().unwrap_or_else(|e| e.into_inner()) = (ent[0], ent[1]);
+                        // SAFETY: as above; the held thing floats — gravity
+                        // off while it is held.
+                        let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[ent[0], ent[1], 0]) };
+                        SBX_TK_ARMED.store(3, Ordering::Relaxed);
+                        log("sandbox: telekinesis — held");
+                    } else {
+                        log("sandbox: telekinesis — nothing there");
+                    }
+                }
+                return;
+            }
+            if mode == 2 {
+                // The throw.
+                SBX_TK_ARMED.store(0, Ordering::Relaxed);
+                let (a, b) = *SBX_TK_HELD.lock().unwrap_or_else(|e| e.into_inner());
+                if a != 0 {
+                    if let Some((_, dir)) = unsafe { self.sbx_cam() } {
+                        // SAFETY: as above.
+                        unsafe { self.sbx_push([a, b], dir[0] * 30.0, dir[1] * 30.0, dir[2] * 30.0 + 4.0) };
+                        let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[a, b, 1]) };
+                    }
+                    *SBX_TK_HELD.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+                    log("sandbox: telekinesis — thrown");
+                }
+                return;
+            }
+            // mode 3: holding — the entity floats four metres ahead of the
+            // camera, re-placed gently every frame.
+            if mode != 3 {
+                return;
+            }
+            let (a, b) = *SBX_TK_HELD.lock().unwrap_or_else(|e| e.into_inner());
+            if a == 0 {
+                SBX_TK_ARMED.store(0, Ordering::Relaxed);
+                return;
+            }
+            if let Some((pos, dir)) = unsafe { self.sbx_cam() } {
+                let target = [
+                    pos[0] + dir[0] * 4.0,
+                    pos[1] + dir[1] * 4.0,
+                    pos[2] + dir[2] * 4.0 + 0.5,
+                ];
+                // The velocity toward the point, capped — the entity
+                // follows the aim without being teleported.
+                // SAFETY: as above; the coords come back in the result
+                // cells.
+                if let Ok(c) = unsafe { self.native(GET_ENTITY_COORDS_SBX, &[a, b, 1]) } {
+                    let cur = [
+                        f32::from_bits(c[0] as u32),
+                        f32::from_bits((c[0] >> 32) as u32),
+                        f32::from_bits(c[1] as u32),
+                    ];
+                    let d = sub3(target, cur);
+                    let dist = dot3(d, d).sqrt();
+                    if dist > 0.05 {
+                        let v = (dist * 4.0).min(20.0);
+                        let (vx, vy, vz) = (d[0] / dist * v, d[1] / dist * v, d[2] / dist * v);
+                        let _ = unsafe {
+                            self.native(
+                                SET_ENTITY_VELOCITY,
+                                &[
+                                    a,
+                                    b,
+                                    u64::from(vx.to_bits()) | (u64::from(vy.to_bits()) << 32),
+                                    u64::from(vz.to_bits()),
+                                ],
+                            )
+                        };
+                    }
+                }
+                let _ = frame;
+            }
+    
+        }
+    }
+
+    /// Freeze traffic / freeze peds (Kerosene's Freeze Traffic & Peds,
+    /// split in two): once a second the pools' entities within 80 m
+    /// are pinned where they stand — never the player, never anyone in
+    /// the player's vehicle. Switching the toggle off lets them all go
+    /// in one pass. The freeze is the game's own flag: it survives on
+    /// the entity until lifted, newcomers are caught by the rescan.
+    unsafe fn freeze_tick(&self, frame: u64) {
+        // The armed one-shots first: a saved gravity level waiting for
+        // the script threads, then a sea level change — the write is
+        // one shot, the originals captured against it.
+        if GRAVITY_REARM.swap(false, Ordering::Relaxed) {
+            let level = WORLD_GRAVITY.load(Ordering::Relaxed);
+            let _ = unsafe { self.native(SET_GRAVITY_LEVEL, &[level as u64]) };
+            log(&format!("world gravity: level {level} re-applied"));
+        }
+        if SEA_ARMED.swap(false, Ordering::Relaxed) {
+            let offset = SEA_LEVELS[SEA_LEVEL.load(Ordering::Relaxed).min(SEA_LEVELS.len() - 1)];
+            if unsafe { self.sea_write(offset) } {
+                log(&format!("sea level: offset {offset:+.1} m written"));
+            } else {
+                log("sea level: the water manager does not read — nothing written");
+            }
+        }
+        let traffic = FREEZE_TRAFFIC.load(Ordering::Relaxed);
+        let peds = FREEZE_PEDS.load(Ordering::Relaxed);
+        // The off-pass: one iteration lifting everything in range, then
+        // the latch is quiet.
+        let lift_traffic = !traffic && FREEZE_LIFT_TRAFFIC.swap(false, Ordering::Relaxed);
+        let lift_peds = !peds && FREEZE_LIFT_PEDS.swap(false, Ordering::Relaxed);
+        if !(traffic || peds || lift_traffic || lift_peds) {
+            return;
+        }
+        if !frame.is_multiple_of(60) && !lift_traffic && !lift_peds {
+            return;
+        }
+        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA)
+            .filter(|&p| mem::plausible_ptr(p as usize))
+            .map(|p| p as usize)
+        else {
+            return;
+        };
+        let Some(at) = self.entity_pos(ped_ptr) else {
+            return;
+        };
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }
+            .ok()
+            .filter(|r| r[0] != 0);
+        let own_vehicle = me.and_then(|me| {
+            unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
+                .ok()
+                .filter(|r| r[0] != 0)
+        });
+        for (rva, on, lift) in [
+            (VEHICLE_POOL_RVA, traffic, lift_traffic),
+            (PED_POOL_RVA, peds, lift_peds),
+        ] {
+            if !on && !lift {
+                continue;
+            }
+            let Some((storage, stride, slots_addr, capacity)) = self.pool_at(rva) else {
+                continue;
+            };
+            let Some(slots) = self.pool_slots(capacity, slots_addr) else {
+                continue;
+            };
+            for (i, &slot) in slots.iter().enumerate() {
+                if (slot & 0x1FFFF) != 0x1FFFF {
+                    continue;
+                }
+                let entity = storage + i * stride as usize;
+                if entity == ped_ptr {
+                    continue;
+                }
+                let Some(pos) = self.entity_pos(entity) else {
+                    continue;
+                };
+                let d = sub3(pos, at);
+                if dot3(d, d) > 80.0 * 80.0 {
+                    continue;
+                }
+                let h = unsafe { self.entity_guid(entity) };
+                if h[0] == 0 {
+                    continue;
+                }
+                if own_vehicle.is_some_and(|own| own[0] == h[0] && own[1] == h[1]) {
+                    continue;
+                }
+                // A riding ped is left alone: frozen mid-animation in a
+                // moving car is the ugly version, and the car's own
+                // freeze stops him anyway.
+                if rva == PED_POOL_RVA
+                    && unsafe { self.native(IS_PED_IN_ANY_VEHICLE, &[h[0], h[1], 0]) }
+                        .is_ok_and(|r| r[0] != 0)
+                {
+                    continue;
+                }
+                // SAFETY: forwarded from this function's contract; the
+                // reference resolved by the title's own GUID function.
+                let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[h[0], h[1], u64::from(on && !lift)]) };
+            }
+        }
+    }
+
+    /// The sea level (chiev-vi's Menyoo port, the one memory write with
+    /// no native at all): the water manager's quads and height cells
+    /// shifted by the offset. The original heights are captured the
+    /// first time — per quad-array identity — so Normal hands the exact
+    /// bytes back. The manager is re-validated on every write.
+    unsafe fn sea_write(&self, offset: f32) -> bool {
+        
+        let Some(wm) = mem::read_u64(self.base + WATER_MANAGER_RVA)
+            .filter(|&p| mem::plausible_ptr(p as usize))
+            .map(|p| p as usize)
+        else {
+            return false;
+        };
+        // The alive byte and the quad array's shape, validated first.
+        let Some(alive) = mem::read_vec(wm + 0x130, 1) else {
+            return false;
+        };
+        if alive[0] == 0 {
+            return false;
+        }
+        let Some(count) = mem::read_vec(wm + 8, 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+        else {
+            return false;
+        };
+        let Some(quads) = mem::read_u64(wm)
+            .map(|q| (q as usize) & !7usize)
+            .filter(|&q| mem::plausible_ptr(q))
+        else {
+            return false;
+        };
+        if count == 0 || count > WATER_MAX_QUADS {
+            return false;
+        }
+        let mut kept = SEA_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // A different quad array (a reload, another island) drops the
+        // captured originals: they are read again.
+        if kept.0 != quads || kept.1 != count {
+            if offset.abs() < 0.01 {
+                return true;
+            }
+            let mut originals = vec![0f32; count];
+            for i in 0..count {
+                let Some(z) = mem::read_vec(quads + i * 0x2C + 0x18, 4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                else {
+                    return false;
+                };
+                originals[i] = z;
+            }
+            kept.0 = quads;
+            kept.1 = count;
+            kept.2 = originals;
+        }
+        if kept.2.len() != count {
+            return false;
+        }
+        for i in 0..count {
+            let z = kept.2[i];
+            if !z.is_finite() {
+                continue;
+            }
+            if !mem::write(quads + i * 0x2C + 0x18, &(z + offset).to_le_bytes()) {
+                return false;
+            }
+        }
+        // The height cells the waves and the floating read: same shift.
+        let cells = wm + 0x138;
+        for c in 0..WATER_CELLS {
+            let base = cells + c * 12;
+            let Some(flags) = mem::read_vec(base + 8, 2) else {
+                continue;
+            };
+            if i16::from_le_bytes([flags[0], flags[1]]) <= 0 {
+                continue;
+            }
+            let mut cellz = SEA_CELLZ.lock().unwrap_or_else(|e| e.into_inner());
+            if cellz.0 != wm {
+                // The cells' originals, once per manager.
+                let mut z0 = Vec::with_capacity(WATER_CELLS);
+                let mut z1 = Vec::with_capacity(WATER_CELLS);
+                let mut okc = true;
+                for cc in 0..WATER_CELLS {
+                    let b = cells + cc * 12;
+                    match (mem::read_vec(b, 4), mem::read_vec(b + 4, 4)) {
+                        (Some(a), Some(bb)) => {
+                            z0.push(f32::from_le_bytes([a[0], a[1], a[2], a[3]]));
+                            z1.push(f32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]]));
+                        }
+                        _ => {
+                            okc = false;
+                            break;
+                        }
+                    }
+                }
+                if !okc {
+                    return false;
+                }
+                *cellz = (wm, z0, z1);
+            }
+            if cellz.0 == wm && cellz.1.len() == WATER_CELLS {
+                mem::write(base, &(cellz.1[c] + offset).to_le_bytes());
+                mem::write(base + 4, &(cellz.2[c] + offset).to_le_bytes());
+            }
+            drop(cellz);
+        }
+        // The water thread picks the new heights up.
+        mem::write(wm + 0xC150, &[0u8]);
+        if offset.abs() < 0.01 {
+            kept.0 = 0;
+            kept.1 = 0;
+        }
+        true
+    }
+
     /// The snow level written to the game's own override — the one
     /// validated memory write of the weather (no native sets it). The
     /// reader's prologue is checked byte for byte first, the wallet's
@@ -12700,6 +13975,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.drift_tick(frame) });
         // SAFETY: as above; the weather jobs and keepers.
         timed!(REGION_MACHINES, unsafe { self.weather_tick(frame) });
+        // SAFETY: as above; the freeze scans and the sea level writes.
+        timed!(REGION_MACHINES, unsafe { self.freeze_tick(frame) });
+        // SAFETY: as above; the sandbox's toys on their own paces.
+        timed!(REGION_MACHINES, unsafe { self.sandbox_tick(frame) });
         // SAFETY: as above; the brake power's per-frame scaling.
         timed!(REGION_MACHINES, unsafe { self.brake_tick(frame) });
         // SAFETY: as above; the super jump's per-frame flight.
@@ -13553,15 +14832,34 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
         }
         // No traffic: the "this frame" densities at zero, every update.
-        if NO_TRAFFIC.load(Ordering::Relaxed) {
+        // The density choices, per frame like every density native:
+        // Normal writes nothing at all — the game's own density then
+        // stays exactly the game's.
+        let traffic = TRAFFIC_DENSITY.load(Ordering::Relaxed);
+        if traffic != 4 {
+            let mult = DENSITY_STEPS[traffic.min(6)].to_bits() as u64;
             for hash in [
                 SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
                 SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
                 SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
             ] {
-                // SAFETY: forwarded from this function's contract; a float multiplier of 0.
-                if let Err(why) = unsafe { self.native(hash, &[F0]) } {
-                    log(&format!("update {frame}: no traffic: {why}"));
+                // SAFETY: forwarded from this function's contract; a float multiplier.
+                if let Err(why) = unsafe { self.native(hash, &[mult]) } {
+                    log(&format!("update {frame}: traffic density: {why}"));
+                }
+            }
+        }
+        let peds = PED_DENSITY.load(Ordering::Relaxed);
+        if peds != 4 {
+            let mult = DENSITY_STEPS[peds.min(6)].to_bits() as u64;
+            for hash in [
+                SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            ] {
+                // SAFETY: as above.
+                if let Err(why) = unsafe { self.native(hash, &[mult]) } {
+                    log(&format!("update {frame}: ped density: {why}"));
                 }
             }
         }
@@ -15203,6 +16501,18 @@ fn wake(id: &str) {
     }
 }
 
+/// A deterministic pseudo-random pair in 0..1 from a frame and a
+/// seed — the sandbox's scatter, stable within the frame.
+fn sbx_random01(frame: u64, seed: u64) -> (f32, f32) {
+    let mut x = frame.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 32;
+    let a = (x & 0xFFFF) as f32 / 65536.0;
+    let b = ((x >> 16) & 0xFFFF) as f32 / 65536.0;
+    (a, b)
+}
+
 /// The time scale the trainer wants right now: the pause pins 0, the
 /// menu-open slow motion holds its own rate while the menu is open,
 /// the slow-motion switch its scale, and everything else the title's
@@ -15363,6 +16673,22 @@ fn value(id: &str) -> Option<Value> {
         "weather.rain" => Value::Index(WEATHER_RAIN.load(Ordering::Relaxed)),
         "weather.wind" => Value::Index(WEATHER_WIND.load(Ordering::Relaxed)),
         "weather.snow" => Value::Index(WEATHER_SNOW.load(Ordering::Relaxed)),
+        "world.traffic_density" => Value::Index(TRAFFIC_DENSITY.load(Ordering::Relaxed)),
+        "world.ped_density" => Value::Index(PED_DENSITY.load(Ordering::Relaxed)),
+        "world.gravity" => Value::Index(WORLD_GRAVITY.load(Ordering::Relaxed)),
+        "world.freeze_traffic" => Value::Bool(FREEZE_TRAFFIC.load(Ordering::Relaxed)),
+        "world.freeze_peds" => Value::Bool(FREEZE_PEDS.load(Ordering::Relaxed)),
+        "world.sea_level" => Value::Index(SEA_LEVEL.load(Ordering::Relaxed)),
+        "sbx.forcefield" => Value::Bool(SBX_FIELD.load(Ordering::Relaxed)),
+        "sbx.inverter" => Value::Bool(SBX_INVERTER.load(Ordering::Relaxed)),
+        "sbx.lowgrav" => Value::Bool(SBX_LOWGRAV.load(Ordering::Relaxed)),
+        "sbx.meteor" => Value::Bool(SBX_METEOR.load(Ordering::Relaxed)),
+        "sbx.chain" => Value::Bool(SBX_CHAIN.load(Ordering::Relaxed)),
+        "sbx.gun" => Value::Index(SBX_GUN.load(Ordering::Relaxed)),
+        "sbx.firetrail" => Value::Bool(SBX_FIRETRAIL.load(Ordering::Relaxed)),
+        "sbx.ignition" => Value::Bool(SBX_IGNITION.load(Ordering::Relaxed)),
+        "sbx.tornado" => Value::Bool(SBX_TORNADO.load(Ordering::Relaxed)),
+        "sbx.hole" => Value::Bool(SBX_HOLE.load(Ordering::Relaxed)),
         // CptnTrainer
         "gm.noclip" => Value::Bool(NOCLIP.load(Ordering::Relaxed)),
         "gm.relationship" => Value::Number(GM_RELATIONSHIP.load(Ordering::Relaxed).max(0) as f64),
@@ -16445,8 +17771,196 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 "Clear area: continuous mode off.".into()
             }))
         }
+        ("sbx.shockwave", _) => {
+            SBX_SHOCKWAVE_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some("Asked for a shockwave around you.".into()))
+        }
+        ("sbx.forcefield", Value::Bool(on)) => {
+            SBX_FIELD.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Force field on: whatever comes close is pushed away.".into()
+            } else {
+                "Force field off.".into()
+            }))
+        }
+        ("sbx.earthquake", _) => {
+            SBX_QUAKE_UNTIL.store(0, Ordering::Relaxed);
+            // Armed inside the tick: ten seconds of jolts.
+            SBX_QUAKE_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some("Asked for an earthquake — ten seconds of it.".into()))
+        }
+        ("sbx.inverter", Value::Bool(on)) => {
+            SBX_INVERTER.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Gravity inverter on: everything around you floats up.".into()
+            } else {
+                "Gravity inverter off — gravity handed back.".into()
+            }))
+        }
+        ("sbx.lowgrav", Value::Bool(on)) => {
+            SBX_LOWGRAV.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Low-gravity cars on: vehicles float over the bumps.".into()
+            } else {
+                "Low-gravity cars off.".into()
+            }))
+        }
+        ("sbx.meteor", Value::Bool(on)) => {
+            SBX_METEOR.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Meteor shower on — never inside twelve metres of you.".into()
+            } else {
+                "Meteor shower off.".into()
+            }))
+        }
+        ("sbx.chain", Value::Bool(on)) => {
+            SBX_CHAIN.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Chain explosions on: a wreck sets off what is next to it.".into()
+            } else {
+                "Chain explosions off.".into()
+            }))
+        }
+        ("sbx.gun", Value::Index(i)) => {
+            let i = i.min(4);
+            SBX_GUN.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(match i {
+                1 => "Freeze gun: shoot something to pin it — shoot again to let it go.".into(),
+                2 => "Gravity gun: what you shoot floats up for a few seconds.".into(),
+                3 => "Ragdoll gun: people you shoot fall over, then get back up.".into(),
+                4 => "Delete gun: what you shoot is gone — careful, no undo.".into(),
+                _ => "The fun guns are off.".into(),
+            }))
+        }
+        ("sbx.firetrail", Value::Bool(on)) => {
+            SBX_FIRETRAIL.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Fire trail on: fires behind you as you move.".into()
+            } else {
+                "Fire trail off.".into()
+            }))
+        }
+        ("sbx.ignition", Value::Bool(on)) => {
+            SBX_IGNITION.store(on, Ordering::Relaxed);
+            Ok(Some(if on {
+                "Ignition touch on: people you brush against catch fire.".into()
+            } else {
+                "Ignition touch off.".into()
+            }))
+        }
+        ("sbx.tornado", Value::Bool(on)) => {
+            SBX_TORNADO.store(on, Ordering::Relaxed);
+            if !on {
+                SBX_TORNADO_AT.lock().unwrap_or_else(|e| e.into_inner()).3 = 0;
+            }
+            Ok(Some(if on {
+                "Tornado on: a funnel wanders around you and throws what it reaches.".into()
+            } else {
+                "Tornado off.".into()
+            }))
+        }
+        ("sbx.hole", Value::Bool(on)) => {
+            SBX_HOLE.store(on, Ordering::Relaxed);
+            if !on {
+                *SBX_HOLE_AT.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0, 0.0);
+            }
+            Ok(Some(if on {
+                "Black hole on: a point ahead of you pulls everything in — what reaches the core is gone.".into()
+            } else {
+                "Black hole off.".into()
+            }))
+        }
+        ("sbx.tk_pick", _) => {
+            SBX_TK_ARMED.store(1, Ordering::Relaxed);
+            Ok(Some("Telekinesis: what you look at floats in front of you — Throw sends it.".into()))
+        }
+        ("sbx.tk_throw", _) => {
+            SBX_TK_ARMED.store(2, Ordering::Relaxed);
+            Ok(Some("Telekinesis: thrown the way you look.".into()))
+        }
+        ("sbx.dash", _) => {
+            SBX_DASH_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some("Asked for a dash the way you look.".into()))
+        }
+        ("sbx.eject", _) => {
+            SBX_EJECT_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some("Asked for the ejector seat.".into()))
+        }
+        ("world.traffic_density", Value::Index(i)) => {
+            let i = i.min(6);
+            TRAFFIC_DENSITY.store(i, Ordering::Relaxed);
+            NO_TRAFFIC.store(i == 0, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if i == 4 {
+                "Traffic density back to the game's own.".into()
+            } else {
+                format!("Traffic density held at x{} every update.", DENSITY_STEPS[i])
+            }))
+        }
+        ("world.ped_density", Value::Index(i)) => {
+            let i = i.min(6);
+            PED_DENSITY.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            Ok(Some(if i == 4 {
+                "Pedestrian density back to the game's own.".into()
+            } else {
+                format!("Pedestrian density held at x{} every update.", DENSITY_STEPS[i])
+            }))
+        }
+        ("world.gravity", Value::Index(i)) => {
+            let i = i.min(3);
+            WORLD_GRAVITY.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            asked(
+                Request::Native {
+                    hash: SET_GRAVITY_LEVEL,
+                    args: vec![i as u64],
+                },
+                if i == 0 {
+                    "World gravity back to normal.".into()
+                } else {
+                    format!("Asked for world gravity level {i}.")
+                },
+            )
+        }
+        ("world.freeze_traffic", Value::Bool(on)) => {
+            FREEZE_TRAFFIC.store(on, Ordering::Relaxed);
+            if !on {
+                FREEZE_LIFT_TRAFFIC.store(true, Ordering::Relaxed);
+            }
+            Ok(Some(if on {
+                "Traffic frozen: the vehicles around you stop dead, newcomers pinned as they come.".into()
+            } else {
+                "Traffic let go.".into()
+            }))
+        }
+        ("world.freeze_peds", Value::Bool(on)) => {
+            FREEZE_PEDS.store(on, Ordering::Relaxed);
+            if !on {
+                FREEZE_LIFT_PEDS.store(true, Ordering::Relaxed);
+            }
+            Ok(Some(if on {
+                "Pedestrians frozen: the people around you stop dead, newcomers pinned as they come.".into()
+            } else {
+                "Pedestrians let go.".into()
+            }))
+        }
+        ("world.sea_level", Value::Index(i)) => {
+            let i = i.min(SEA_LEVELS.len() - 1);
+            SEA_LEVEL.store(i, Ordering::Relaxed);
+            crate::settings::save_current();
+            SEA_ARMED.store(true, Ordering::Relaxed);
+            Ok(Some(if i == 0 {
+                "Asked for the sea back at its own level.".into()
+            } else {
+                format!("Asked for the sea {:.0} m — the quads shift on the game thread.", SEA_LEVELS[i])
+            }))
+        }
         ("world.no_traffic", Value::Bool(on)) => {
             NO_TRAFFIC.store(on, Ordering::Relaxed);
+            TRAFFIC_DENSITY.store(if on { 0 } else { 4 }, Ordering::Relaxed);
+            crate::settings::save_current();
             Ok(Some(if on {
                 "No traffic: the title's density is held at zero every update.".into()
             } else {

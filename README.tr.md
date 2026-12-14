@@ -258,9 +258,35 @@ Ek seçenekler:
 - **Eksiksiz hava durumu** — oyunun sahip olduğu 166 hava tipinin tamamı: 33 ana tip artı klasik liste, dört mevsim varyantları ve görev havaları; her biri oyunun tuttuğu şekilde zorlanır (bir dakika sonra kaybolmaz). **Yağmur, rüzgar ve kar tipten bağımsız kontrol edilir** — sıfırdan şiddetliye altı yağmur seviyesi, altı rüzgar hızı, tipiye kadar beş kar seviyesi — artı isteğe bağlı **yıldırım**, **Bu havayı tut** (kendi gökyüzünü dayatan bir görev geri itilir), tam **dondurma** ve döngüyü oyuna geri veren **normale dön**.
 - **Dünya hızı x2'ye kadar ya da tam duraklatma** — dünyanın zamanı, kaplumbağadan iki katına, ya da tamamen durmuş.
 - Trafiği ve yayaları devre dışı bırakma.
+- **Trafik ve yaya yoğunlukları, kaydırıcılarla** — boş sokaklardan kalabalığın iki katına, yedi adımda (Yok / x0.25 / x0.5 / x0.75 / Normal / x1.5 / x2), sadece açık kapalı yerine.
+- **Trafiği dondur / yayaları dondur** — çevrenizdeki her araç (ya da yaya) olduğu yere sabitlenir; kendi aracınız, yolcuları ve korumalarınız asla donmaz, kapalı her şeyi serbest bırakır.
+- **Ayarlanabilir yerçekimi** — Normal, Düşük, Çok düşük ya da Yok, her şey için (ay yerçekimi kendi hazır ayarı olarak kalır).
+- **Deniz seviyesi** — okyanusun kendisi dokuz adımda yükseltilip alçaltılır, karadan -50 m altına ya da şehrin +120 m üstüne, kapatınca aynen geri yüklenir.
 - Ay yerçekimi.
 - Haritayı aç.
 - Ek dünya seçenekleri.
+
+### Kum Havuzu
+
+`Eğlence → Kum Havuzu` altında — fizik oyuncakları, tek bir çekirdek üstünde: çevrenizdeki yaya ve araçlar oyunun kendi havuzlarından taranır ve oyunun kendi itişiyle itilir (kütleyle orantılı — aynı sayı bir insanı da bir kamyonu da oynatır).
+
+- **Şok dalgası** — tek basış 15 m içindeki her şeyi sizden uzağa fırlatır.
+- **Kuvvet alanı** — aynı itiş, saniyede birkaç kez, 6 m içine giren her şeye.
+- **Deprem** — on saniye: kamera sarsılır, araçlar zıplar ve kayar, insanlar sallanır.
+- **Yerçekimi çevirici** — çevrenizdeki her şey yerçekimini kaybedip yükselir; kapalı geri verir.
+- **Düşük yerçekimli arabalar** — araçlar yerçekimlerinin çeyreğini aşağı itiş olarak tutar: tümseklerde uçmak yerine süzülürler.
+- **Meteor yağmuru** — çevrenizde rastgele noktalarda patlamalar, asla on iki metreden yakın değil.
+- **Zincirleme patlamalar** — enkaz bir araç yanındakileri patlatır.
+- **Eğlence silahı** — vurduğunuz şey, seçiminiz: olduğu yere sabitlenir (bırakmak için tekrar vurun), birkaç saniye havalanır, devrilir (insanlar sonra kalkar) — ya da silinir, geri alınmaz.
+- **Telekinezi** — baktığınız şey önünüzde süzülür ve nişanınızı izler; bir satır onu baktığınız yöne fırlatır.
+- **Kasırga** — bir huni etrafınızda dolaşır: ulaştığı şey döner, yükselir ve fırlatılır.
+- **Kara delik** — önünüzdeki bir nokta her şeyi içine çeker; merkeze ulaşan yok olur.
+- **Atılım** — baktığınız yöne kısa bir sıçrayış, duvarlardan önce durur.
+- **Fırlatma koltuğu** — araçtan çıkıp dümdüz yukarı.
+- **Ateş izi** — hareket ettikçe arkanızda ateşler.
+- **Tutuşturma dokunuşu** — sürtündüğünüz insanlar alev alır.
+
+Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen silah modu hatırlanır) — diğer menülerde olduğu gibi yıkıcı olanlar her oturumda isteğe bağlıdır.
 
 ### Overlay panelleri
 

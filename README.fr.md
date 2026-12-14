@@ -258,9 +258,35 @@ Options supplémentaires :
 - **Météo complète** — les 166 types de météo du jeu : les 33 principaux plus la liste classique, les variantes des quatre saisons et les météos de mission, chacune forcée comme le jeu la garde (plus de dérive au bout d'une minute). **Pluie, vent et neige se contrôlent indépendamment** du type — six niveaux de pluie, six vitesses de vent, cinq niveaux de neige jusqu'au blizzard — plus les **éclairs** à la demande, **Garder cette météo** (une mission qui impose son ciel est repoussée), le **gel** complet, et le **retour à la normale** qui rend le cycle au jeu.
 - **Vitesse du monde jusqu'à x2 ou pause complète** — le temps du monde, de la tortue au double, ou arrêté net.
 - Désactiver le trafic et les piétons.
+- **Densités du trafic et des piétons, en curseurs** — des rues vides au double de la foule habituelle, en sept pas (Aucune / x0.25 / x0.5 / x0.75 / Normale / x1.5 / x2), au lieu du simple tout-ou-rien.
+- **Figer le trafic / figer les piétons** — chaque véhicule (ou piéton) autour de vous est cloué sur place ; votre véhicule, ses passagers et vos gardes du corps ne sont jamais figés, et off libère tout.
+- **Gravité réglable** — Normale, Basse, Très basse ou Nulle, pour tout le monde (la gravité lunaire reste un preset à part).
+- **Niveau de la mer** — l'océan lui-même monté ou baissé en neuf pas, de -50 m sous la terre à +120 m au-dessus de la ville, restauré exactement à l'arrêt.
 - Gravité lunaire.
 - Révéler la carte.
 - Options de monde supplémentaires.
+
+### Sandbox
+
+Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les piétons et véhicules autour de vous sont scannés sur les pools du jeu, et poussés avec l'impulsion native du jeu (scalée par la masse, donc le même chiffre déplace une personne et un camion).
+
+- **Onde de choc** — une pression jette tout ce qui est dans les 15 m loin de vous.
+- **Champ de force** — la même poussée, plusieurs fois par seconde, pour ce qui entre dans les 6 m.
+- **Tremblement de terre** — dix secondes : la caméra tremble, les véhicules sautent et glissent, les gens sont secoués.
+- **Inverseur de gravité** — ce qui vous entoure perd sa gravité et s'envole ; off la rend.
+- **Voitures en gravité réduite** — les véhicules gardent un quart de leur gravité en poussée vers le bas : ils flottent sur les bosses au lieu de décoller.
+- **Pluie de météorites** — des explosions en des points aléatoires autour de vous, jamais à moins de douze mètres.
+- **Explosions en chaîne** — une épave fait sauter celles d'à côté.
+- **Arme fun** — ce que vous tirez, au choix : figé sur place (retirez pour libérer), envolé quelques secondes, renversé (les gens se relèvent ensuite) — ou supprimé, sans retour possible.
+- **Télékinésie** — ce que vous regardez flotte devant vous et suit votre visée ; une ligne le lance où vous regardez.
+- **Tornade** — un entonnoir rôde autour de vous : ce qu'il attrape tourne, monte et est éjecté.
+- **Trou noir** — un point devant vous aspire tout ; ce qui atteint le cœur disparaît.
+- **Dash** — un petit bond dans la direction du regard, arrêté avant les murs.
+- **Siège éjectable** — hors du véhicule, tout droit vers le haut.
+- **Traînée de feu** — des feux derrière vous quand vous bougez.
+- **Toucher incendiaire** — les gens que vous frôlez prennent feu.
+
+Les jouets ne démarrent pas tout seuls après un redémarrage (seul le mode d'arme choisi est mémorisé) — comme dans les autres menus, les destructeurs demandent un opt-in à chaque session.
 
 ### Panneaux en surimpression
 

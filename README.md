@@ -256,9 +256,35 @@ Additional options:
 - **Slow motion while the menu is open** — weapon-wheel style: the world runs at half or quarter speed, or pauses, while you browse (Off / Half / Quarter / Paused).
 - **Weather, complete** — all 166 weather types the game ships: the 33 main ones plus the classic list, the four seasons' variants and the mission weathers, each forced the way the game keeps it (no drifting away a minute later). **Rain, Wind and Snow are controlled independently** of the type — six rain levels from none to heavy, six wind speeds, five snow levels up to blizzard — plus **lightning strikes** on demand, **Keep this weather** (a mission forcing its own sky is pushed back), the hard **freeze**, and **back to normal** handing the cycle back to the game.
 - Disable traffic and pedestrians.
+- **Traffic and pedestrian densities, as sliders** — from empty streets to double the usual crowds, in seven steps (None / x0.25 / x0.5 / x0.75 / Normal / x1.5 / x2), instead of only on and off.
+- **Freeze traffic / freeze peds** — every vehicle (or pedestrian) around you is pinned where it is; your own vehicle, its passengers and your bodyguards are never frozen, and off lets everything go again.
+- **Adjustable gravity** — Normal, Low, Very low or None, for everything in the world (moon gravity stays as its own preset).
+- **Sea level** — the ocean itself raised or lowered in nine steps, from -50 m under the land to +120 m over the city, restored exactly when turned off.
 - Moon gravity.
 - Reveal map.
 - Additional world options.
+
+### Sandbox
+
+Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and vehicles around you are scanned on the game's own pools, and pushed with the game's own impulse native (mass-scaled, so one strength number moves a person and a truck alike).
+
+- **Shockwave** — one press throws everything within 15 m away from you.
+- **Force field** — the same push, several times a second, for anything that comes within 6 m.
+- **Earthquake** — ten seconds of it: the camera jolts, vehicles hop and slide, people are shaken.
+- **Gravity inverter** — what's around you loses its gravity and floats up; off hands it back.
+- **Low-gravity cars** — vehicles keep a quarter of their gravity as a push down: they float over bumps instead of flying off.
+- **Meteor shower** — explosions at random spots around you, never inside twelve metres.
+- **Chain explosions** — a wrecked vehicle sets off the ones next to it.
+- **Fun gun** — what you shoot, your choice: frozen where it is (shoot again to release), floated up for a few seconds, knocked over (people get back up afterwards) — or deleted outright, with no undo.
+- **Telekinesis** — what you look at floats in front of you and follows your aim; one row throws it the way you look.
+- **Tornado** — a funnel wanders around you: what it reaches spins, rises and is thrown out.
+- **Black hole** — a point ahead of you pulls everything in; what reaches the core is gone.
+- **Dash** — a short jump the way you look, stopped before walls.
+- **Ejector seat** — out of the vehicle and straight up.
+- **Fire trail** — fires behind you as you move.
+- **Ignition touch** — people you brush against catch fire.
+
+The toys do not start by themselves after a restart (only the chosen fun-gun mode is remembered) — like the other menus, the destructive ones are opt-in every session.
 
 ### Overlay Panels
 

@@ -144,7 +144,9 @@ const BODY_GROUP_FIRST: usize = BODY_SHAPE + 1;
 /// group pages (classic, the four seasons, mission).
 const WX_MORE: usize = BODY_GROUP_FIRST + crate::game::bodyshape::GROUPS;
 const WX_GROUP_FIRST: usize = WX_MORE + 1;
-pub const MODS: usize = WX_GROUP_FIRST + 6;
+/// Fun > Sandbox: the physics toys.
+const SANDBOX: usize = WX_GROUP_FIRST + 6;
+pub const MODS: usize = SANDBOX + 1;
 
 /// The weapon catalog's category names, in `weapon_catalog.inc` order.
 const WPN_CATS: [&str; WPN_PAGES] = [
@@ -293,6 +295,28 @@ const WIND_NAMES: [&str; 6] = [
     "Windy",
     "Strong",
     "Gale",
+];
+const DENSITY_NAMES: [&str; 7] = [
+    "None",
+    "x0.25",
+    "x0.5",
+    "x0.75",
+    "Normal",
+    "x1.5",
+    "x2",
+];
+const GRAVITY_NAMES: [&str; 4] = ["Normal", "Low", "Very Low", "None"];
+const SBX_GUN_NAMES: [&str; 5] = ["Off", "Freeze", "Gravity", "Ragdoll", "Delete"];
+const SEA_NAMES: [&str; 9] = [
+    "Normal",
+    "+2 m",
+    "+5 m",
+    "+10 m",
+    "+20 m",
+    "+40 m",
+    "-2 m",
+    "-5 m",
+    "-10 m",
 ];
 const SNOW_NAMES: [&str; 6] = [
     "Off",
@@ -1903,6 +1927,40 @@ pub fn pages() -> Vec<Page> {
             ),
             toggle("world.no_peds", "No pedestrians", "Empty pavements."),
             toggle("world.no_traffic", "No traffic", "No ambient, random or parked vehicles."),
+            Item::new(
+                "world.traffic_density",
+                "Traffic density",
+                "How many vehicles the game spawns, None to x2 — held every frame.",
+                Kind::Choice(&DENSITY_NAMES),
+            ),
+            Item::new(
+                "world.ped_density",
+                "Pedestrian density",
+                "How many people the game spawns, None to x2 — held every frame.",
+                Kind::Choice(&DENSITY_NAMES),
+            ),
+            toggle(
+                "world.freeze_traffic",
+                "Freeze traffic",
+                "The vehicles around you stop dead (80 m, rescanned every second) — never your own. Off lets them all go.",
+            ),
+            toggle(
+                "world.freeze_peds",
+                "Freeze pedestrians",
+                "The people around you stop dead (80 m, rescanned every second) — never anyone in your vehicle. Off lets them all go.",
+            ),
+            Item::new(
+                "world.gravity",
+                "World gravity",
+                "The world's gravity for everything — Normal, Low, Very Low or None.",
+                Kind::Choice(&GRAVITY_NAMES),
+            ),
+            Item::new(
+                "world.sea_level",
+                "Sea level",
+                "The sea raised or lowered, the quads and waves shifting together — Normal hands the exact heights back.",
+                Kind::Choice(&SEA_NAMES),
+            ),
             toggle(
                 "preset.empty_city",
                 "Empty City",
@@ -1990,6 +2048,88 @@ pub fn pages() -> Vec<Page> {
                 "time.system",
                 "Sync with system",
                 "The time of day follows the PC's clock.",
+            ),
+        ],
+    };
+    pages[SANDBOX] = Page {
+        title: "Sandbox",
+        items: vec![
+            action(
+                "sbx.shockwave",
+                "Shockwave",
+                "One push away from you — everything within 15 m is thrown.",
+            ),
+            toggle(
+                "sbx.forcefield",
+                "Force field",
+                "The same push, several times a second, for anything that comes within 6 m.",
+            ),
+            action(
+                "sbx.earthquake",
+                "Earthquake",
+                "Ten seconds of it: the camera jolts, vehicles hop and slide, people are shaken.",
+            ),
+            toggle(
+                "sbx.inverter",
+                "Gravity inverter",
+                "Everything around you loses its gravity and floats up; off hands it back.",
+            ),
+            toggle(
+                "sbx.lowgrav",
+                "Low-gravity cars",
+                "Vehicles keep a quarter of their gravity as a push down — they float over bumps.",
+            ),
+            toggle(
+                "sbx.meteor",
+                "Meteor shower",
+                "Explosions at random spots around you — never inside twelve metres.",
+            ),
+            toggle(
+                "sbx.chain",
+                "Chain explosions",
+                "A wrecked vehicle sets off the ones next to it.",
+            ),
+            Item::new(
+                "sbx.gun",
+                "Fun gun",
+                "What you shoot, your choice: pinned where it is, floated up, knocked over — or deleted, no undo.",
+                Kind::Choice(&SBX_GUN_NAMES),
+            ),
+            action(
+                "sbx.tk_pick",
+                "Telekinesis — pick up",
+                "What you look at floats in front of you and follows your aim.",
+            ),
+            action(
+                "sbx.tk_throw",
+                "Telekinesis — throw",
+                "The held thing is thrown the way you look.",
+            ),
+            toggle(
+                "sbx.tornado",
+                "Tornado",
+                "A funnel wanders around you: what it reaches spins, rises and is thrown out.",
+            ),
+            toggle(
+                "sbx.hole",
+                "Black hole",
+                "A point ahead of you pulls everything in — what reaches the core is gone.",
+            ),
+            action("sbx.dash", "Dash", "A short jump the way you look, stopped before walls."),
+            action(
+                "sbx.eject",
+                "Ejector seat",
+                "Out of the vehicle and straight up.",
+            ),
+            toggle(
+                "sbx.firetrail",
+                "Fire trail",
+                "Fires behind you as you move.",
+            ),
+            toggle(
+                "sbx.ignition",
+                "Ignition touch",
+                "People you brush against catch fire.",
             ),
         ],
     };
@@ -2466,6 +2606,12 @@ pub fn pages() -> Vec<Page> {
     pages[FUN] = Page {
         title: "Fun",
         items: vec![
+            page(
+                "go.sandbox",
+                "Sandbox",
+                "The physics toys: shockwaves, fun guns, tornado, black hole, telekinesis and more.",
+                SANDBOX,
+            ),
             action(
                 "preset.drive",
                 "Preset: Drive",
