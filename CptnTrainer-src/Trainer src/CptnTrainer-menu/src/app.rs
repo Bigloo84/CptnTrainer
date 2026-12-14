@@ -2718,7 +2718,10 @@ fn run() {
             });
         }
         // The visual changed: the tree's conditional items are rebuilt.
-        if knobs::take_tree_stale() || crate::vehshop::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if knobs::take_tree_stale()
+            || crate::vehshop::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+            || crate::spooner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             app.menu
                 .replace_pages(crate::tree::pages_with_mods(), MODS + 1);
             changed = true;

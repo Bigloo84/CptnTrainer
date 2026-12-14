@@ -278,6 +278,15 @@ Ek seçenekler:
 - **Fabrika Sürümleri** — polis, taksi, sahil güvenlik, askeri, lifeguard ve özel sürümler: oyun bunları presetlerden kurar (polis Lowline, düz modelin polis kiti üzerinde halidir) ve atölye bunları içinde olduğunuz arabaya uygular — 327 modelde 3.344 fabrika preseti, servis olanları adıyla. Nadiren arabayı gövdesiz bırakacak bir preset izlenir ve gövde geri takılır.
 - **Bu Aracın Parçaları** — modelin diğer sürümlerinin taşıdığı her parça (ışık barları, itme barları, servis kaplamaları…) slotun listesine otomatik katılır, herhangi bir parça gibi takılır.
 
+### Spooner
+
+Ana menüden — Kyuhl'un nesne yaratımının portu (Kerosene'in Spooner araştırması), oyunun kendi async yaratım görevleri üzerinden, tam olarak pedlerin ve araçların burada zaten yaratıldığı gibi:
+
+- **Adlarıyla 4.760 nesne**, bu build'de çalışan bir oyundan okunan 19 kategoride (mobilya, kasa, yol çalışması, ışık, tabela, yiyecek, alet…), her biri geçerli model olarak doğrulanmış. Bir basış ve nesne baktığınız yere, yere düşer.
+- **Yerleştirdiğinizi ayarlayın** — son nesne basış başına çeyrek metre dünya eksenlerinde kayar, on beş derece döner, yerinde donar (artık hiçbir şey kıpırdatamaz, içinden geçseniz bile), silinir; **Hepsini sil** spooner'ın yerleştirdiği her şeyi bir anda kaldırır.
+
+Onların spooner'ı serbest kamera uçurur ve fareyle sürükler; bu, menünün kendi yolu — nesneler aynı, aynı yaratım görevleriyle yapılır, aynı şekilde gösterilir ve tutulur.
+
 ### Kum Havuzu
 
 `Eğlence → Kum Havuzu` altında — fizik oyuncakları, tek bir çekirdek üstünde: çevrenizdeki yaya ve araçlar oyunun kendi havuzlarından taranır ve oyunun kendi itişiyle itilir (kütleyle orantılı — aynı sayı bir insanı da bir kamyonu da oynatır).

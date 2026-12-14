@@ -46,6 +46,7 @@ pub mod lang;
 pub mod model;
 pub mod mods;
 pub mod vehshop;
+pub mod spooner;
 pub mod overlay;
 pub mod paint;
 pub mod peds;

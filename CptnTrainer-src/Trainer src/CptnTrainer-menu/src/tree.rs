@@ -3063,6 +3063,16 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
         vshop_first,
     ));
     all.extend(crate::vehshop::pages(vshop_first));
+    // The Spooner's pages follow the shop's: its root is whatever
+    // index the vec is at, the category pages after it.
+    let spooner_first = all.len();
+    all[MAIN].items.push(page(
+        "go.spooner",
+        "Spooner",
+        "Spawn objects by their names — furniture, crates, barriers, lights, signs — placed in front of you, then moved, turned, frozen and deleted.",
+        spooner_first,
+    ));
+    all.extend(crate::spooner::pages(spooner_first));
     all
 }
 
@@ -3178,6 +3188,7 @@ impl Backend for CptnTrainer {
             "menu.opacity" => Value::Number(knobs::ui_look()[4] as f64),
             id if id.starts_with("mod.") => crate::mods::value(id),
             id if id.starts_with("vshop.") => crate::vehshop::value(id),
+            id if id.starts_with("spooner.") => crate::spooner::value(id),
             "world.speed" => Value::Number(knobs::clock::rate()),
             id if id.starts_with("go.")
                 || id == "misc.screenshot"
@@ -3306,6 +3317,7 @@ impl Backend for CptnTrainer {
                 return Ok(Some("Trainer actions off; removing the injection…".into()));
             }
             (id, value) if id.starts_with("vshop.") => return crate::vehshop::apply(id, value),
+            (id, value) if id.starts_with("spooner.") => return crate::spooner::apply(id, value),
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),
             (id, value) if !id.starts_with("go.") => return self.game.apply(id, value),
             _ => {}
@@ -3540,23 +3552,25 @@ mod tests {
                 kind: crate::mods::ModKind::Action,
             }],
         }]);
-        // The Mod Shop appends its own pages after everything static
-        // and after the mods': with no car to read — the tests never
-        // sit in one — that is exactly one root page.
-        assert_eq!(with_mods(pages(), false).len(), MODS + 1);
+        // The Mod Shop appends one root page after everything static
+        // (no car to read — the tests never sit in one), the Spooner
+        // its twenty (a root and the nineteen categories).
+        assert_eq!(with_mods(pages(), false).len(), MODS + 21);
         let all = with_mods(pages(), true);
-        assert_eq!(all.len(), MODS + 3);
-        // The mods' link is the main page's last, the shop's lives on
-        // the vehicle page.
-        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
+        assert_eq!(all.len(), MODS + 23);
+        // The mods' link is on the main page, the spooner's after it;
+        // the shop's lives on the vehicle page.
+        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS + 3));
         assert_eq!(all[MODS].title, "Mods");
         assert_eq!(all[MODS + 1].title, "Mine");
         assert_eq!(all[MODS + 2].title, "Mod Shop");
+        assert_eq!(all[MODS + 3].title, "Spooner");
         // Through the menu: Mods > Mine > Go reaches the mods' queue.
         let mut b = CptnTrainer::new(Box::new(NotYet));
         let mut m = Menu::new(all, 11);
         m.handle(Input::Toggle, &mut b);
-        m.handle(Input::Up, &mut b); // Mods, the last item
+        m.handle(Input::Up, &mut b); // the Spooner, the last item
+        m.handle(Input::Up, &mut b); // Mods before it
         m.handle(Input::Select, &mut b);
         assert_eq!(m.view(&b).caption, "MODS");
         m.handle(Input::Down, &mut b);

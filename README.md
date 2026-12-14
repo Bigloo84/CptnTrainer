@@ -276,6 +276,15 @@ Found in `Vehicle → Mod Shop` — the port of Kerosene's research, driven thro
 - **Factory Versions** — police, taxi, coast guard, military, lifeguard and special versions: the game builds them from presets (a police Lowline is the plain model on its police kit), and the shop applies them to the car you're in — 3,344 factory presets over 327 models, the service ones by name. The rare preset that would leave the car without a body is watched and the body put back on.
 - **Parts for This Vehicle** — every part the model's other versions carry (light bars, push bars, service liveries…) joins the slot's list automatically, fitted like any other part.
 
+### Spooner
+
+From the main menu — the port of Kyuhl's object creation (Kerosene's Spooner research), driven through the game's own async create tasks, exactly the way its peds and vehicles are already made here:
+
+- **4,760 objects by their names**, in the 19 categories read from a running game on this build (furniture, crates, roadworks, lights, signs, food, tools…), each confirmed a valid model. One press and the object lands where you look, on the ground.
+- **Adjust what you placed** — the last object moves a quarter meter a press along the world axes, turns fifteen degrees, freezes in place (nothing moves it then, not even you walking through it), deletes; **Clear** removes everything the spooner placed at once.
+
+Their spooner flies a free camera and drags with the mouse; this one is the menu's own way — the objects are the same, made by the same create tasks, shown and kept the same way.
+
 ### Sandbox
 
 Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and vehicles around you are scanned on the game's own pools, and pushed with the game's own impulse native (mass-scaled, so one strength number moves a person and a truck alike).

@@ -278,6 +278,15 @@ En `Vehículo → Taller de tuning` — el port de la investigación de Kerosene
 - **Versiones de fábrica** — versiones policía, taxi, guardacostas, militar, lifeguard y especiales: el juego las construye desde presets (una Lowline policial es el modelo base en su kit policial), y el taller las aplica al coche en el que estás — 3.344 presets de fábrica sobre 327 modelos, las de servicio con nombre. El raro preset que dejaría el coche sin carrocería es vigilado y la carrocería se repone.
 - **Piezas de este vehículo** — cada pieza de las demás versiones del modelo (barras de luces, defensas, pinturas de servicio…) se une automáticamente a la lista del hueco, montada como cualquier otra pieza.
 
+### Spooner
+
+Desde el menú principal — el port de la creación de objetos de Kyuhl (la investigación Spooner de Kerosene), a través de las tareas de creación async del juego, exactamente como los peds y vehículos ya se crean aquí:
+
+- **4.760 objetos por sus nombres**, en las 19 categorías leídas de una partida en curso en este build (muebles, cajas, obras, luces, señales, comida, herramientas…), cada uno confirmado modelo válido. Una pulsación y el objeto cae donde miras, en el suelo.
+- **Ajusta lo que colocas** — el último objeto se mueve un cuarto de metro por pulsación en los ejes del mundo, gira quince grados, se congela en su sitio (nada lo mueve, ni tú atravesándolo), se borra; **Borrar todo** quita todo lo que el spooner colocó.
+
+Su spooner vuela una cámara libre y arrastra con el ratón; este es a la manera del menú — los objetos son los mismos, hechos por las mismas tareas de creación, mostrados y guardados igual.
+
 ### Sandbox
 
 En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo: los peatones y vehículos cercanos se escanean en los pools del juego y se empujan con el impulso nativo del juego (escalado por masa, así que el mismo número mueve a una persona y a un camión).

@@ -1017,6 +1017,18 @@ struct DressJob {
 static DRESS_JOBS: Mutex<Vec<DressJob>> = Mutex::new(Vec::new());
 
 static SPAWN_JOBS: Mutex<Vec<PedSpawnJob>> = Mutex::new(Vec::new());
+
+/// The spooner's creations: the same task machine as the peds', the
+/// object task type over it.
+struct ObjSpawnJob {
+    state: SpawnState,
+    frame0: u64,
+}
+static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
+/// What the spooner placed and still stands: the entity handles and
+/// the frozen flags. The last entry is the one the rows adjust.
+static SPOONED_OBJECTS: Mutex<Vec<([u64; 2], bool)>> = Mutex::new(Vec::new());
+
 /// The bodyguards in the world, for the dismissal and the count.
 static GUARDS_LIST: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 /// How many guards one press asks for: CptnMath's sizes cycle.
@@ -3147,6 +3159,17 @@ const GET_ROUTE_END: u64 = 0x249A_764B_1F46_92DB;
 /// title's own script task system — the task type and its create
 /// command, the pin and unpin that hold a task while it completes.
 const PED_TASK: u64 = 0x50C4_00F3_3D4A_0D55;
+/// The object creation task type (Kerosene's spawn.cpp — Kyuhl's
+/// object creation, their pull request #106), and VI_CREATE_OBJECT_ASYNC
+/// itself. The ped machine's shape serves them unchanged.
+const OBJECT_TASK: u64 = 0x5A67_CA80_1EB4_3EC7;
+const CREATE_OBJECT: u64 = 0xB5D9_3148_0F97_5EE7;
+/// ENTITY::GET_ENTITY_ROTATION / SET_ENTITY_ROTATION — the spooner's
+/// turn rows. On this build the entity rotations are radians
+/// (Kerosene's spooner notes); the pages think in degrees.
+const GET_ENTITY_ROTATION: u64 = 0x3CD3_4B70_1F63_5079;
+const SET_ENTITY_ROTATION: u64 = 0x0121_BBE1_6337_CEB2;
+
 const CREATE_PED: u64 = 0xC3A8_018F_37C8_3A00;
 const TASK_PIN_RVA: u64 = 0x0381_A110;
 const TASK_UNPIN_RVA: u64 = 0x0205_D410;
@@ -9972,6 +9995,393 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         log("mod shop: the car's own paint is back");
     }
 
+    /// The spooner's object creation, posted to the script thread
+    /// whose program owns the object task type — the ped machine's
+    /// exact shape, Kyuhl's cells over it: the key, the position
+    /// packed as the vectors are, the one flag, the token.
+    fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scriptthread::post(Want::OwnsType(OBJECT_TASK), move |ctx| {
+            let result = (|| {
+                let block = ctx
+                    .script_block()
+                    .ok_or("no script block in the owning thread".to_string())?;
+                let prog =
+                    script_program(block).ok_or("the script program did not answer".to_string())?;
+                let token = task_token(prog, OBJECT_TASK)
+                    .ok_or("no object task type in this script program".to_string())?;
+                let xy = u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32);
+                // Kyuhl's exact cells: the key, the position across
+                // two cells, a zero, the one flag, zeros, the token.
+                let cells = [
+                    key,
+                    xy,
+                    u64::from(pos[2].to_bits()),
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u64::from(token),
+                ];
+                let ret = ctx
+                    .native(CREATE_OBJECT, &cells)
+                    .ok_or("the object create is not bound here".to_string())?;
+                let task = ret[0] as usize;
+                if task == 0 || mem::read_u64(task).is_none() {
+                    return Err("the object create gave no task".to_string());
+                }
+                let mut holder = [0u64; 4];
+                // SAFETY: the title's own pin at its fixed place, the
+                // same use as the ped spawns; the holder outlives it.
+                let pin: unsafe extern "win64" fn(*mut u64, u64) =
+                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
+                // SAFETY: as above.
+                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                if holder[0] as u32 == 0 {
+                    return Err("could not hold the object task".to_string());
+                }
+                let thread = ctx
+                    .native(GET_ID_OF_THIS_THREAD, &[])
+                    .map(|r| r[0] as u32)
+                    .unwrap_or(0);
+                Ok((holder, thread))
+            })();
+            let _ = tx.send(result);
+        });
+        OBJ_SPAWN_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ObjSpawnJob {
+                state: SpawnState::Submitting(rx),
+                frame0: frame,
+            });
+    }
+
+    /// The object machine's poll — the ped one's shape: the task is
+    /// watched inside the script threads until it reports done, then
+    /// the object is shown, made a mission entity so it stays, and
+    /// joins the spooner's list.
+    ///
+    /// # Safety
+    /// On the title's thread, from the frame's update.
+    unsafe fn obj_spawn_poll(&self, frame: u64) {
+        use std::sync::mpsc::TryRecvError;
+        let mut jobs = OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for job in std::mem::take(&mut *jobs) {
+            let ObjSpawnJob { state, frame0 } = job;
+            if frame.wrapping_sub(frame0) > 300 {
+                log("spooner: an object spawn timed out (300 frames)");
+                continue;
+            }
+            match state {
+                SpawnState::Submitting(rx) => match rx.try_recv() {
+                    Ok(Ok((holder, thread))) => {
+                        keep.push(ObjSpawnJob {
+                            state: SpawnState::Polling {
+                                holder,
+                                thread,
+                                waiting: None,
+                            },
+                            frame0,
+                        });
+                    }
+                    Ok(Err(e)) => log(&format!("spooner: {e}")),
+                    Err(TryRecvError::Empty) => {
+                        keep.push(ObjSpawnJob {
+                            state: SpawnState::Submitting(rx),
+                            frame0,
+                        });
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        log("spooner: a submit never answered");
+                    }
+                },
+                SpawnState::Polling {
+                    holder,
+                    thread,
+                    waiting,
+                } => {
+                    let mut waiting = waiting;
+                    let mut landed = None;
+                    let mut lost = false;
+                    if let Some(rx) = &waiting {
+                        match rx.try_recv() {
+                            Ok(PollAnswer::Done(err, obj)) => landed = Some((err, obj)),
+                            Ok(PollAnswer::NotYet) => waiting = None,
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => {
+                                waiting = None;
+                                lost = true;
+                            }
+                        }
+                    }
+                    if let Some((err, obj)) = landed {
+                        if err != 0 || obj[0] == 0 {
+                            log(&format!("spooner: the title refused the object (error {err:#x})"));
+                        } else {
+                            // The async create leaves it hidden until a
+                            // script shows it; made a mission entity it
+                            // does not despawn — Kerosene's exact two.
+                            // SAFETY: forwarded from this method's contract.
+                            let _ = unsafe { self.native(SET_ENTITY_VISIBLE, &[obj[0], obj[1], 1]) };
+                            // SAFETY: as above.
+                            let _ = unsafe {
+                                self.native(SET_ENTITY_AS_MISSION_ENTITY, &[obj[0], obj[1], 1, 1])
+                            };
+                            SPOONED_OBJECTS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((obj, false));
+                            self.spooner_publish();
+                            log("spooner: the object is in the world");
+                        }
+                        continue;
+                    }
+                    if lost {
+                        log("spooner: a poll never answered");
+                        continue;
+                    }
+                    if waiting.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let want = if thread != 0 {
+                            Want::Thread(thread)
+                        } else {
+                            Want::Any
+                        };
+                        scriptthread::post(want, move |ctx| {
+                            let answer = (|| {
+                                let block = ctx.script_block()?;
+                                let at = resolve_task(block, holder[0] as u32)?;
+                                let q = mem::read_vec(at, 0x40)?;
+                                if q[0x12] != 5 {
+                                    return Some(PollAnswer::NotYet);
+                                }
+                                let mut h = holder;
+                                // SAFETY: the title's own unpin, released
+                                // only once the task is done.
+                                let unpin: unsafe extern "win64" fn(*mut u64, usize) = unsafe {
+                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                };
+                                // SAFETY: as above.
+                                unsafe { unpin(h.as_mut_ptr(), 0) };
+                                let err =
+                                    u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
+                                let o = [
+                                    u64::from_le_bytes(q[0x28..0x30].try_into().unwrap_or([0; 8])),
+                                    u64::from_le_bytes(q[0x30..0x38].try_into().unwrap_or([0; 8])),
+                                ];
+                                Some(PollAnswer::Done(err, o))
+                            })()
+                            .unwrap_or(PollAnswer::NotYet);
+                            let _ = tx.send(answer);
+                        });
+                        waiting = Some(rx);
+                    }
+                    keep.push(ObjSpawnJob {
+                        state: SpawnState::Polling {
+                            holder,
+                            thread,
+                            waiting,
+                        },
+                        frame0,
+                    });
+                }
+            }
+        }
+        *jobs = keep;
+    }
+
+    /// Publishes what the spooner's pages show: how many stand, a
+    /// last one to adjust, its frozen flag. What no longer exists is
+    /// pruned — the world clears things on its own sometimes.
+    fn spooner_publish(&self) {
+        let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = crate::spooner::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.count = list.len();
+        shared.has_last = !list.is_empty();
+        shared.frozen = list.last().map(|(_, f)| *f).unwrap_or(false);
+        crate::spooner::DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    /// The spooner, game-thread side: the creates are polled, the
+    /// menu's requests done inside the pump.
+    ///
+    /// # Safety
+    /// On the title's thread, from the frame's update.
+    #[allow(unused_unsafe)]
+    unsafe fn spooner_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives as the spawns use them; the per-call contracts
+        // are the comments inside.
+        unsafe {
+            self.obj_spawn_poll(frame);
+            for req in crate::spooner::take_requests() {
+                match req {
+                    crate::spooner::Request::Spawn { key } => {
+                        // Where the camera looks, four meters out, the
+                        // ground probed so it does not sink — the
+                        // sandbox's own camera read.
+                        if let Some((cam, fwd)) = self.sbx_cam() {
+                            let at = [
+                                cam[0] + fwd[0] * 4.0,
+                                cam[1] + fwd[1] * 4.0,
+                                cam[2] + fwd[2] * 4.0,
+                            ];
+                            let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+                            let mut ground = [0u64; 2];
+                            let mut normal = [0u64; 2];
+                            let hit = self.native(
+                                GET_GROUND_Z_AND_NORMAL,
+                                &[
+                                    xy,
+                                    u64::from((at[2] + 2.0).to_bits()),
+                                    std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
+                                    normal.as_mut_ptr() as u64,
+                                ],
+                            );
+                            let gz = f32::from_bits(ground[1] as u32);
+                            let z = if hit.is_ok() && gz.is_finite() && (gz - at[2]).abs() < 30.0 {
+                                gz + 0.05
+                            } else {
+                                at[2]
+                            };
+                            self.post_object_spawn(key, [at[0], at[1], z], frame);
+                        }
+                    }
+                    crate::spooner::Request::Nudge { axis, sign } => {
+                        let obj = SPOONED_OBJECTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last()
+                            .map(|(o, _)| *o);
+                        if let Some(obj) = obj {
+                            if let Ok(pos) = self.native(GET_ENTITY_COORDS, &[obj[0], obj[1], 0]) {
+                                let mut xyz = [
+                                    f32::from_bits(pos[0] as u32),
+                                    f32::from_bits((pos[0] >> 32) as u32),
+                                    f32::from_bits(pos[1] as u32),
+                                ];
+                                if axis < 3 {
+                                    xyz[axis] += 0.25 * sign;
+                                }
+                                let xy = u64::from(xyz[0].to_bits())
+                                    | (u64::from(xyz[1].to_bits()) << 32);
+                                let _ = self.native(
+                                    SET_ENTITY_COORDS,
+                                    &[obj[0], obj[1], xy, u64::from(xyz[2].to_bits()), 0, 0, 0, 1],
+                                );
+                            }
+                        }
+                    }
+                    crate::spooner::Request::Turn { sign } => {
+                        let obj = SPOONED_OBJECTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last()
+                            .map(|(o, _)| *o);
+                        if let Some(obj) = obj {
+                            if let Ok(rot) = self.native(GET_ENTITY_ROTATION, &[obj[0], obj[1], 2]) {
+                                let mut xyz = [
+                                    f32::from_bits(rot[0] as u32),
+                                    f32::from_bits((rot[0] >> 32) as u32),
+                                    f32::from_bits(rot[1] as u32),
+                                ];
+                                // The rotations are radians on this
+                                // build; the row is fifteen degrees.
+                                xyz[2] += 15.0f32.to_radians() * sign;
+                                let xy = u64::from(xyz[0].to_bits())
+                                    | (u64::from(xyz[1].to_bits()) << 32);
+                                let _ = self.native(
+                                    SET_ENTITY_ROTATION,
+                                    &[obj[0], obj[1], xy, u64::from(xyz[2].to_bits()), 2, 0],
+                                );
+                            }
+                        }
+                    }
+                    crate::spooner::Request::Freeze { on } => {
+                        let obj = SPOONED_OBJECTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last()
+                            .map(|(o, _)| *o);
+                        if let Some(obj) = obj {
+                            let _ = self.native(
+                                FREEZE_ENTITY_POSITION,
+                                &[obj[0], obj[1], u64::from(on as u32)],
+                            );
+                            let mut list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(last) = list.last_mut() {
+                                last.1 = on;
+                            }
+                            drop(list);
+                            self.spooner_publish();
+                        }
+                    }
+                    crate::spooner::Request::DeleteLast => {
+                        let obj = SPOONED_OBJECTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop()
+                            .map(|(o, _)| o);
+                        if let Some(obj) = obj {
+                            self.spooner_delete(obj);
+                            self.spooner_publish();
+                        }
+                    }
+                    crate::spooner::Request::ClearAll => {
+                        let all: Vec<[u64; 2]> = SPOONED_OBJECTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .drain(..)
+                            .map(|(o, _)| o)
+                            .collect();
+                        for obj in all {
+                            self.spooner_delete(obj);
+                        }
+                        self.spooner_publish();
+                    }
+                }
+            }
+            // What the world dropped on its own leaves the list, a few
+            // times a second.
+            if frame.is_multiple_of(120) {
+                let mut list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+                let before = list.len();
+                list.retain(|(o, _)| {
+                    self.native(DOES_ENTITY_EXIST, &[o[0], o[1]])
+                        .map(|r| r[0] != 0)
+                        .unwrap_or(false)
+                });
+                let shrunk = list.len() != before;
+                drop(list);
+                if shrunk {
+                    self.spooner_publish();
+                }
+            }
+        }
+    }
+
+    /// Deletes one spooned entity the title's own way: the deletion
+    /// native takes the handle by pointer, as everywhere.
+    #[allow(unused_unsafe)]
+    unsafe fn spooner_delete(&self, obj: [u64; 2]) {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            let mut gone = obj;
+            let _ = self.native(
+                DELETE_ENTITY_NATIVE,
+                &[std::ptr::from_mut(&mut gone).cast::<u8>() as usize as u64],
+            );
+        }
+    }
+
     /// The mod shop, game-thread side: the menu's requests are done
     /// inside the pump, the fits checked a moment later, and what the
     /// pages show published through the shared state.
@@ -14704,6 +15114,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.sandbox_tick(frame) });
         // SAFETY: as above; the mod shop's requests and fit checks.
         timed!(REGION_MACHINES, unsafe { self.vshop_tick(frame) });
+        timed!(REGION_MACHINES, unsafe { self.spooner_tick(frame) });
         // SAFETY: as above; the brake power's per-frame scaling.
         timed!(REGION_MACHINES, unsafe { self.brake_tick(frame) });
         // SAFETY: as above; the super jump's per-frame flight.
