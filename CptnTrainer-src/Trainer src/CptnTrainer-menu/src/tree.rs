@@ -2161,6 +2161,11 @@ pub fn pages() -> Vec<Page> {
                 "Ped rain",
                 "People fall out of the sky around you — thirty kept, the oldest removed past that.",
             ),
+            toggle(
+                "sbx.zombie",
+                "Zombie mode",
+                "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go.",
+            ),
         ],
     };
     pages[WX_MORE] = Page {

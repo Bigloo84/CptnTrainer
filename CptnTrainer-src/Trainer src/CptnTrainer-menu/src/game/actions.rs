@@ -566,6 +566,11 @@ static RAIN_CAR_MADE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 static RAIN_PED_MADE: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
 /// (entity, z it was made at, frame the waking ends).
 static RAIN_FALLING: Mutex<Vec<([u64; 2], f32, u64)>> = Mutex::new(Vec::new());
+/// The zombie mode: on, and every ped met once — turned or not — so
+/// the split is made once each (Kerosene's way).
+static SBX_ZOMBIE: AtomicBool = AtomicBool::new(false);
+static ZOMBIE_CLEAR: AtomicBool = AtomicBool::new(false);
+static ZOMBIE_SEEN: Mutex<Vec<([u64; 2], bool)>> = Mutex::new(Vec::new());
 /// The ragdoll gun's downed peds: (handle, health before, get-up frame).
 static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 /// The gun's frozen targets (freeze gun): shooting again lets go.
@@ -3199,6 +3204,13 @@ const INPUT_GAME_MENU_OPTION: u64 = 0xFBD7_B3E6;
 /// CptnMath's riot.
 const GIVE_WEAPON_COLLECTION: u64 = 0x338D_A2FB_7665_FB50;
 const TASK_COMBAT_PED: u64 = 0xF845_3B7B_0E99_1B7B;
+/// SET_CURRENT_PED_WEAPON / SET_BLOCKING_OF_NON_TEMPORARY_EVENTS /
+/// SET_PED_COMBAT_ATTRIBUTES / the unarmed weapon hash — the zombie
+/// mode's set (Kerosene's sandbox).
+const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
+const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
+const SET_PED_COMBAT_ATTRIBUTES: u64 = 0xF86A_1FE6_6088_6B8C;
+const GET_DEFAULT_UNARMED_WEAPON: u64 = 0x12D1_91DE_F700_EF66;
 const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
 /// CptnMath's people.rs set: blocking non-temporary events off and the
 const IS_ENTITY_A_MISSION_ENTITY: u64 = 0xB24B_442E_EC7E_6F09;
@@ -9858,6 +9870,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             // the machine has room — the create itself is the bottleneck,
             // never the trigger (Kerosene's own shape) ----
             unsafe { self.sbx_rain_tick(frame) };
+            // ---- Zombie Mode ----
+            if SBX_ZOMBIE.load(Ordering::Relaxed) || ZOMBIE_CLEAR.load(Ordering::Relaxed) {
+                unsafe { self.sbx_zombie_tick(frame) };
+            }
             // ---- the falling wake: drops sent down until they fall
             // two metres, five seconds at most ----
             {
@@ -11590,6 +11606,115 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             *restore = keep;
     
+        }
+    }
+
+    /// The zombie mode (Kerosene's sandbox): the peds around are split
+    /// once each — half turn (fists only, always fights, every other
+    /// event blocked) and go after the nearest ped that didn't, or you;
+    /// the others are left to run. One pass a second, forty at most.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_zombie_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives as the ticks above use them.
+        unsafe {
+            if ZOMBIE_CLEAR.swap(false, Ordering::Relaxed) {
+                // Off: every turned ped is let go — the events unblocked,
+                // the combat tasks cleared (Kerosene's stopZombies).
+                let mut seen = ZOMBIE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                for &(p, z) in seen.iter() {
+                    if z && self.native(IS_PED_DEAD_OR_DYING, &[p[0], p[1], 1]).is_ok_and(|r| r[0] == 0) {
+                        let _ = self.native(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[p[0], p[1], 0]);
+                        let _ = self.native(CLEAR_PED_TASKS, &[p[0], p[1], 0, 0]);
+                    }
+                }
+                seen.clear();
+                return;
+            }
+            if !frame.is_multiple_of(60) {
+                return;
+            }
+            let Some((me, mine)) = self.sbx_me() else {
+                return;
+            };
+            let mut seen = ZOMBIE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            // The split once each: new peds in range join, half turned.
+            for (e, _, _) in self.sbx_scan(mine, 60.0, true, false) {
+                if seen.len() >= 40 {
+                    break;
+                }
+                if self.native(IS_PED_A_PLAYER, &[e[0], e[1]]).is_ok_and(|r| r[0] != 0) {
+                    continue;
+                }
+                if self.native(IS_PED_DEAD_OR_DYING, &[e[0], e[1], 1]).is_ok_and(|r| r[0] != 0) {
+                    continue;
+                }
+                if seen.iter().any(|&(p, _)| p == e) {
+                    continue;
+                }
+                let (r1, _) = sbx_random01(frame, e[0]);
+                let z = r1 < 0.5;
+                if z {
+                    let fists = self
+                        .native(GET_DEFAULT_UNARMED_WEAPON, &[e[0], e[1]])
+                        .map(|r| r[0])
+                        .unwrap_or(0);
+                    if fists != 0 {
+                        let _ = self.native(SET_CURRENT_PED_WEAPON, &[e[0], e[1], fists, 1, 0, 0, 0, 0]);
+                    }
+                    let _ = self.native(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &[e[0], e[1], 1]);
+                    // 46 always fights, 5 fights armed peds with the
+                    // fists — Kerosene's own pair.
+                    let _ = self.native(SET_PED_COMBAT_ATTRIBUTES, &[e[0], e[1], 46, 1]);
+                    let _ = self.native(SET_PED_COMBAT_ATTRIBUTES, &[e[0], e[1], 5, 1]);
+                }
+                seen.push((e, z));
+            }
+            // The hunt: every zombie after the nearest unturned — or
+            // you, when you're the closest thing it has.
+            let snapshot: Vec<([u64; 2], bool)> = seen.iter().copied().collect();
+            for (z, is_z) in snapshot.iter().copied() {
+                if !is_z {
+                    continue;
+                }
+                if self.native(IS_PED_DEAD_OR_DYING, &[z[0], z[1], 1]).is_ok_and(|r| r[0] != 0) {
+                    continue;
+                }
+                let Ok(here) = self.native(GET_ENTITY_COORDS, &[z[0], z[1], 0]) else {
+                    continue;
+                };
+                let zx = f32::from_bits(here[0] as u32);
+                let zy = f32::from_bits((here[0] >> 32) as u32);
+                let zz = f32::from_bits(here[1] as u32);
+                let mut best =
+                    ((zx - mine[0]).powi(2) + (zy - mine[1]).powi(2) + (zz - mine[2]).powi(2)).sqrt();
+                let mut target = me;
+                for (t, tz) in snapshot.iter().copied() {
+                    if tz {
+                        continue;
+                    }
+                    if self.native(IS_PED_DEAD_OR_DYING, &[t[0], t[1], 1]).is_ok_and(|r| r[0] != 0) {
+                        continue;
+                    }
+                    let Ok(th) = self.native(GET_ENTITY_COORDS, &[t[0], t[1], 0]) else {
+                        continue;
+                    };
+                    let tx = f32::from_bits(th[0] as u32);
+                    let ty = f32::from_bits((th[0] >> 32) as u32);
+                    let tz2 = f32::from_bits(th[1] as u32);
+                    let d = ((zx - tx).powi(2) + (zy - ty).powi(2) + (zz - tz2).powi(2)).sqrt();
+                    if d < best {
+                        best = d;
+                        target = t;
+                    }
+                }
+                let fighting = self
+                    .native(IS_PED_IN_COMBAT, &[z[0], z[1], target[0], target[1]])
+                    .is_ok_and(|r| r[0] != 0);
+                if !fighting && target[0] != 0 {
+                    let _ = self.native(TASK_COMBAT_PED, &[z[0], z[1], target[0], target[1], 0, 0, 0, 0]);
+                }
+            }
         }
     }
 
@@ -19651,6 +19776,18 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 "Ped rain on: people fall out of the sky around you.".into()
             } else {
                 "Ped rain off — what fell stays.".into()
+            }))
+        }
+
+        ("sbx.zombie", Value::Bool(on)) => {
+            SBX_ZOMBIE.store(on, Ordering::Relaxed);
+            if !on {
+                ZOMBIE_CLEAR.store(true, Ordering::Relaxed);
+            }
+            Ok(Some(if on {
+                "Zombie mode on: half the people around turn — fists, and they're coming.".into()
+            } else {
+                "Zombie mode off: the turned are let go.".into()
             }))
         }
         ("sbx.tornado", Value::Bool(on)) => {

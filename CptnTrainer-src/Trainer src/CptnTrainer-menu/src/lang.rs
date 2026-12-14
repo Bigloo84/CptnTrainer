@@ -929,6 +929,8 @@ lang!(tr_tr,
     "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Etrafınızda gökten araçlar düşer — otuz tutulur, eskiler ondan sonra kaldırılır.",
     "Ped rain" => "Yaya yağmuru",
     "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Etrafınızda gökten insanlar düşer — otuz tutulur, eskiler ondan sonra kaldırılır.",
+    "Zombie mode" => "Zombi modu",
+    "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go." => "Etraftaki insanların yarısı dönüşür — sadece yumruklar, en yakın dönüşmemişe ve size. Kapatmak serbest bırakır.",
 );
 
 lang!(fr,
@@ -1616,6 +1618,8 @@ lang!(fr,
     "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Des vehicules tombent du ciel autour de vous — trente gardes, les plus vieux enleves au-dela.",
     "Ped rain" => "Pluie de pietons",
     "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Des gens tombent du ciel autour de vous — trente gardes, les plus vieux enleves au-dela.",
+    "Zombie mode" => "Mode zombie",
+    "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go." => "La moitie des gens autour se transforment — poings seulement, apres le plus proche non-transforme, et vous. Off les libere.",
 );
 
 lang!(es,
@@ -2304,6 +2308,8 @@ lang!(es,
     "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "Vehiculos caen del cielo a tu alrededor — treinta guardados, los mas viejos borrados a partir de ahi.",
     "Ped rain" => "Lluvia de peatones",
     "People fall out of the sky around you — thirty kept, the oldest removed past that." => "Gente cae del cielo a tu alrededor — treinta guardados, los mas viejos borrados a partir de ahi.",
+    "Zombie mode" => "Modo zombi",
+    "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go." => "La mitad de la gente alrededor se convierte — solo punos, tras el no convertido mas cercano, y tu. Off los libera.",
 );
 
 lang!(zh,
@@ -3088,6 +3094,8 @@ lang!(zh,
     "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "载具从天空落下,周围最多保留三十辆。",
     "Ped rain" => "行人雨",
     "People fall out of the sky around you — thirty kept, the oldest removed past that." => "人们从天空落下,周围最多保留三十个。",
+    "Zombie mode" => "死人模式",
+    "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go." => "周围一半的人变成死人,只用拳头打斗,追最近的人和你。关闭后放过他们。",
 );
 
 lang!(zh_hant,
@@ -3872,6 +3880,8 @@ lang!(zh_hant,
     "Vehicles fall out of the sky around you — thirty kept, the oldest removed past that." => "載具從天空落下,周圍最多保留三十輛。",
     "Ped rain" => "行人雨",
     "People fall out of the sky around you — thirty kept, the oldest removed past that." => "人們從天空落下,周圍最多保留三十個。",
+    "Zombie mode" => "死人模式",
+    "Half the people around turn — fists only, after the nearest unturned, and you. Off lets them go." => "周圍一半的人變成死人,只用拳頭打鬥,追最近的人和你。關閉後放過他們。",
 );
 
 #[cfg(test)]
