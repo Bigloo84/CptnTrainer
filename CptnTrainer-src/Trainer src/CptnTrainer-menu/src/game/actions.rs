@@ -262,6 +262,9 @@ enum Request {
     /// CptnMath's doors control: one open door shuts them all,
     /// otherwise every door opens.
     VehicleDoors,
+    /// The vehicle stunts: forward / side / up of the kick, the car's
+    /// own flat facing the reference (chiev-vi's VehicleKick).
+    VehicleKick(f32, f32, f32),
     /// CptnMath's autopilot: the car driven to the map's waypoint
     /// (true), the driving task cleared (false).
     Autopilot(bool),
@@ -6158,6 +6161,9 @@ impl Game {
                     format!("{removed} tracker mods removed.")
                 })
             }
+            Request::VehicleKick(forward, side, up) => unsafe {
+                self.vehicle_kick(forward, side, up)
+            },
             Request::VehicleDoors => {
                 // CptnMath's doors: one open door shuts them all,
                 // otherwise every door opens.
@@ -12082,6 +12088,34 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     }
 
     /// The super jump's per-frame flight (Kerosene 0.11.0, ported).
+    /// The vehicle stunts (chiev-vi's VehicleKick, Menyoo's own): a
+    /// velocity along the car's flat facing, a share sideways of it,
+    /// and the up part as given. One SET_ENTITY_VELOCITY a press.
+    #[allow(unused_unsafe)]
+    unsafe fn vehicle_kick(&self, forward: f32, side: f32, up: f32) -> Result<String, String> {
+        // SAFETY: runs on the game's script thread inside perform; the
+        // natives are the ones the frames above use.
+        unsafe {
+            let veh = self
+                .native(GET_VEHICLE_PED_IS_IN, &[self.native(PLAYER_PED_ID, &[])?[0], self.native(PLAYER_PED_ID, &[])?[1], 0])
+                .map_err(|e| e.to_string())?;
+            if veh[0] == 0 {
+                return Err("Get in a vehicle first.".to_string());
+            }
+            let fwd = self.native(GET_ENTITY_FORWARD_VECTOR, &[veh[0], veh[1]])?;
+            let fx = f32::from_bits(fwd[0] as u32);
+            let fy = f32::from_bits((fwd[0] >> 32) as u32);
+            let l = fx.hypot(fy).max(0.001);
+            let (fx, fy) = (fx / l, fy / l);
+            // The right of the facing, flat: chiev-vi's (f.y, -f.x).
+            let (rx, ry) = (fy, -fx);
+            let vx = fx * forward + rx * side;
+            let vy = fy * forward + ry * side;
+            self.set_velocity([veh[0], veh[1]], [vx, vy, up]);
+            Ok("Kicked.".to_string())
+        }
+    }
+
     unsafe fn superjump_tick(&self, _frame: u64) {
         const GRAVITY: f32 = 9.81;
         const LIFT_TIME: f32 = 0.12;
@@ -18639,6 +18673,18 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("vehicle.doors", _) => asked(
             Request::VehicleDoors,
             "Asked the title for the doors.".into(),
+        ),
+        ("vehicle.dashfwd", _) => asked(
+            Request::VehicleKick(36.0, 0.0, 1.5),
+            "Asked for the dash.".into(),
+        ),
+        ("vehicle.bigjump", _) => asked(
+            Request::VehicleKick(10.0, 0.0, 22.0),
+            "Asked for the jump.".into(),
+        ),
+        ("vehicle.sidejump", _) => asked(
+            Request::VehicleKick(10.0, 18.0, 12.0),
+            "Asked for the hop sideways.".into(),
         ),
         ("vehicle.autopilot", Value::Bool(on)) => asked(
             Request::Autopilot(on),

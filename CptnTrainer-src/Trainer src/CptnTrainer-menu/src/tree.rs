@@ -1254,6 +1254,21 @@ pub fn pages() -> Vec<Page> {
                 "The brakes bite harder — x2, x3 or instant: the car stops dead the moment you brake.",
                 Kind::Choice(&BRAKE_POWERS),
             ),
+            action(
+                "vehicle.dashfwd",
+                "Dash forward",
+                "The vehicle is kicked ahead along its nose — Menyoo's stunt, a burst of speed on demand.",
+            ),
+            action(
+                "vehicle.bigjump",
+                "Big jump",
+                "The vehicle leaps into the air, nose up — clears traffic, walls, most of a block.",
+            ),
+            action(
+                "vehicle.sidejump",
+                "Side jump",
+                "The vehicle hops sideways — a dodge, right of the way it faces.",
+            ),
             Item::new(
                 "vehicle.opacity",
                 "Opacity",
