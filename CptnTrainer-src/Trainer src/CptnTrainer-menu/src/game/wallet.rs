@@ -6,104 +6,93 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
-//! Bank wallet writes through the inventory's own cash items.
+//! Bank deposits through the title's own transaction system.
 //!
-//! The balance is not a ped value and there are no money natives: cash,
-//! bank and stash are `int64` quantities on inventory items of type
-//! `currency_cash` (0x7C407083), filed under a per-bucket currency
-//! definition. The walk, the item layout, the bucket hashes and the
-//! write validation are ported from ACDevkit/CptnMath `src/wallet.cpp`
-//! (MIT), which credits KillianG's mod SDK `src/game/wallet.cpp` (MIT)
-//! for the walk, the item checks and the HUD update call, and
-//! letilav0/VISE `plugins/vise-menu/src/scarlett_runtime.cpp` (MIT) for
-//! the same item and RVAs and the bucket hashes. All three target the
+//! Writing the bank item's quantity by hand — what this file did up to
+//! 3.3.0 — only changes what the title shows: while the shown number
+//! and the account's real state differ, the title refuses every bank
+//! transaction (BuckMe purchases, the ATM, family savings) until a
+//! reload puts the real one back. The deposit here is instead filed
+//! the way the title itself pays money in: a new transaction, the slot
+//! search told the bank's currency definition, one change per slot,
+//! then the commit. Money deposited this way is real — it can be
+//! spent, withdrawn and transferred, and the HUD and phone follow on
+//! their own, through the title's own bookkeeping.
+//!
+//! The sequence and its constants are ported from ACDevkit/Kerosene
+//! `src/wallet.cpp` (MIT), 0.12.0 — itself merged from realKarasu's
+//! pull request #98 and Storm's #125, on worldsmith's transaction
+//! method (GPL-3.0-or-later) — with the entity resolution recorded by
+//! KillianG's mod SDK and letilav0/VISE (both MIT). All target the
 //! title's 1.0.2.1 build, and so does this file.
 //!
 //! The important points are:
 //!
-//! - the inventory is walked with the title's own functions: the
-//!   readiness check, the currency definition lookup, the `ForEach`
-//!   iterator fed with the title's in-place callback object;
-//! - every stack is validated before a byte is written (its definition's
-//!   type must be the cash item, the quantity must be plausible), and
-//!   the write is read back through the stat engine afterwards;
-//! - a stack never goes under 1: the title may delete an emptied item,
-//!   and then there is nothing left to change;
-//! - the HUD's "wallet updated" message is left to the title for the
-//!   bank: posting it after a bank write made the screens show about
-//!   double the balance (CptnMath's finding, 2026-12-05).
+//! - nothing is called unless the image size matches and the first
+//!   bytes of every title function used are exactly what Kerosene
+//!   recorded;
+//! - the deposit writes nothing to the title's memory: the transaction
+//!   record, the slot list and the change records are this module's
+//!   own stack memory, handed to the title by pointer — every write
+//!   into the account is the title's own;
+//! - the balance never goes down: lowering it by hand is what corrupts
+//!   the account, so a smaller target is refused (Kerosene's stance —
+//!   the title lowers BuckMe through a spend or a transfer);
+//! - the commit is quick, but the booking lands on the title's own
+//!   time: confirmation is the bank getter rising, watched over the
+//!   next frames — never a sleep on the title's thread.
 
 use super::mem;
 
 const IMAGE_SIZE: u32 = 0x0B06_D000;
 
-/// The title functions the walk uses, build 1.0.2.1.
+/// The title functions the deposit uses, build 1.0.2.1.
 const READY_RVA: usize = 0x0012_9270; // u32 (u32 id, u64 storage): the inventory is usable
 const CURRENCY_DEF_RVA: usize = 0x0333_8D40; // void* (u32 currency hash)
-const FOR_EACH_RVA: usize = 0x02EB_7360; // void (owner, currency definition, callback*)
-const ITEM_LOOKUP_RVA: usize = 0x02EB_6CA0; // item* (items, u16 count, u32 type, u32 variant)
-const COPY16_RVA: usize = 0x008D_04C0; // the title's in-place callback copy
-const NOOP_RVA: usize = 0x0000_4380; // the title's in-place callback destroy
 /// The local player's physical entity information: the global holds a
 /// pointer, whose +0x9C is the ped handle the entity lookup wants.
-/// The walk takes the entity this chain answers — nothing else: the
-/// script-facing ped object is another object family, and feeding it
-/// to the readiness check crashes the title.
 const INFO_RVA: usize = 0x0AB5_6E38;
 const ENTITY_FROM_HANDLE_RVA: usize = 0x050A_B0D0; // entity* (u32 handle)
 const HANDLE_OFF: usize = 0x9C;
-/// The title's own bank balance getter, no argument: it sums every
-/// bank stack and a little more the stacks do not hold. What it says
-/// is what the title shows, so the write math is done in its terms.
+/// The title's own bank balance getter, no argument: what it says is
+/// what the title counts, so the deposit's math and its confirmation
+/// are done in its terms.
 const BANK_GETTER_RVA: usize = 0x00B7_C910; // int64 ()
 
-/// The money display's refresh (VISE's `_ADD_CASH`, which the
-/// community trainers build on): the HUD script keeps its own copy of
-/// the wallet and bank totals — two int32 right after a money object's
-/// class pointer, in the scripts' memory — and the phone and HUD show
-/// that copy, not the inventory. A write the copy never hears of is a
-/// bank that "did not change" on screen. After the write the copy gets
-/// the new totals. No UI notification is sent: the title's field
-/// notifier (0x44CC9A0) takes a UI binding object, not a cell — handed
-/// the bank cell, it read the new balance as a pointer and crashed the
-/// game (16000 -> read 0x3E80).
-const QUANTITY_SUM_RVA: usize = 0x00B1_EF00; // int64 (inventory, item, pathset)
-const SCRIPT_MEMORY_CHECK_RVA: usize = 0x03E8_9870; // sub rcx, [rip + d]: the scripts' memory base
-const SCRIPT_MEMORY_SIZE: usize = 0x0100_0000;
-const MONEY_CLASS_TYPE: u32 = 0x8DEB_FB98;
-const CLASS_TYPE_OFF: usize = 0x18;
+/// The deposit transaction (Kerosene's `kBankPaySigs` block): the
+/// steps the title's own cash credit takes, with the bank's currency
+/// definition handed to the slot search so the money is booked as a
+/// bank deposit.
+const NEW_TRANSACTION_RVA: usize = 0x02EC_2410; // tx* (query, u32 reason, u8 flags, u32 zero)
+const FIND_SLOTS_RVA: usize = 0x008F_8C70; // u8 (query, u32 item, i64 amount, SlotList*, definition*, null)
+const MAKE_CHANGE_RVA: usize = 0x02EB_A520; // void (change*, u32 item, i64, slot*, u32 slot id, u8, u32 reason, u8 id[16]*, u64, u8)
+const ADD_CHANGE_RVA: usize = 0x015A_4F20; // void (tx*, change*, u8 flags)
+const FREE_CHANGE_RVA: usize = 0x00BF_E920; // void (change*)
+const COMMIT_RVA: usize = 0x00DA_ABA0; // void (query, u32* transaction, tx**): the title owns the tx from here
+const FREE_RVA: usize = 0x04D9_C130; // void (void*): the heap a moved slot list is given back to
+const NO_ITEM_ID_RVA: usize = 0x0ABB_6900; // 16 bytes: the instance id the title uses for "a new item"
+const NO_TRANSACTION_RVA: usize = 0x0AB3_CD80; // u32: the transaction id the title uses for "none"
+const TX_CHANGES_OFF: usize = 0x16C; // tx -> u32 how many changes it holds
+const SLOT_SIZE: usize = 0x38;
+/// inventory -> its transaction query.
+const QUERY_OFF: usize = 0x198;
+/// The reason the title files a cash credit under.
+const PAY_REASON: u32 = 0xBC94_03C8;
 
-/// The display refresh's routines, checked like the walk's: a mismatch
-/// leaves the display alone — the write itself still stands.
-const DISPLAY_SIGS: [(usize, &[u8]); 2] = [
-    (QUANTITY_SUM_RVA, &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0]),
-    (SCRIPT_MEMORY_CHECK_RVA, &[0x48, 0x2B, 0x0D]),
-];
-
-/// The currency hash of each bucket (VISE's PATHSET_PLAYER_CURRENCY
-/// family): the wallet's pocket cash, the bank, the stash.
-#[allow(dead_code)]
-pub const WALLET_BUCKET: u32 = 0x96F2_DE61;
+/// The currency hash of the bank bucket (VISE's PATHSET_PLAYER_CURRENCY_BANK).
 pub const BANK_BUCKET: u32 = 0x545A_A73A;
-#[allow(dead_code)]
-pub const STASH_BUCKET: u32 = 0xA176_8710;
 
-/// joaat("currency_cash"): the item's type in every bucket.
+/// joaat("currency_cash"): the item type the slot search is asked for.
 const MONEY_ITEM: u32 = 0x7C40_7083;
 
-/// The item layout: the int64 quantity at +0x18, the definition pointer
-/// at +0x38, the type hash at +8 of the definition.
-const QTY_OFF: usize = 0x18;
-const DEF_OFF: usize = 0x38;
-const DEF_TYPE_OFF: usize = 0x08;
-
-/// The most the bank is set to (VISE's cap; the game's own account
-/// limits only apply to deposits).
+/// The most the bank is set to (VISE's cap, Kerosene's `kBuckMeCap`;
+/// the account's own tier limit — which grows with the story — applies
+/// first, and the slot search answers it).
 pub const BANK_CAP: i64 = 999_999_999;
 
 /// The first bytes of every title function used, recorded on 1.0.2.1 —
 /// a single mismatch locks the feature, the same stance MetaPed takes.
-const SIGS: [(usize, [u8; 12]); 8] = [
+const SIGS: [(usize, [u8; 12]); 11] = [
     (
         ENTITY_FROM_HANDLE_RVA,
         [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0],
@@ -121,89 +110,82 @@ const SIGS: [(usize, [u8; 12]); 8] = [
         [0x56, 0x48, 0x8B, 0x05, 0x58, 0xE8, 0x87, 0x07, 0x48, 0x85, 0xC0, 0x74],
     ),
     (
-        FOR_EACH_RVA,
-        [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00],
+        NEW_TRANSACTION_RVA,
+        [0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0, 0x48, 0x8D, 0x54, 0x24, 0x27, 0x44],
     ),
     (
-        ITEM_LOOKUP_RVA,
-        [0x56, 0x57, 0x66, 0x85, 0xD2, 0x74, 0x6D, 0x0F, 0xB7, 0xD2, 0xC1, 0xE2],
+        FIND_SLOTS_RVA,
+        [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81],
     ),
     (
-        COPY16_RVA,
-        [0x48, 0x85, 0xC9, 0x74, 0x08, 0xC5, 0xF8, 0x10, 0x02, 0xC5, 0xF8, 0x11],
+        MAKE_CHANGE_RVA,
+        [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48],
     ),
     (
-        NOOP_RVA,
-        [0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
+        ADD_CHANGE_RVA,
+        [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x02, 0x00, 0x00],
+    ),
+    (
+        FREE_CHANGE_RVA,
+        [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48],
+    ),
+    (
+        COMMIT_RVA,
+        [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B],
+    ),
+    (
+        FREE_RVA,
+        [0xE9, 0x1B, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
     ),
 ];
 
 type ReadyFn = unsafe extern "win64" fn(u32, u64) -> u32;
 type CurrencyDefFn = unsafe extern "win64" fn(u32) -> usize;
-type ForEachFn = unsafe extern "win64" fn(usize, usize, *const Callback);
-type ItemLookupFn = unsafe extern "win64" fn(usize, u16, u32, u32) -> usize;
 type EntityFromHandleFn = unsafe extern "win64" fn(u32) -> usize;
 type BalanceFn = unsafe extern "win64" fn() -> i64;
+type NewTransactionFn = unsafe extern "win64" fn(usize, u32, u8, u32) -> usize;
+type FindSlotsFn = unsafe extern "win64" fn(usize, u32, i64, *mut SlotList, usize, usize) -> u8;
+type MakeChangeFn = unsafe extern "win64" fn(*mut u8, u32, i64, usize, u32, u8, u32, *const u8, u64, u8);
+type AddChangeFn = unsafe extern "win64" fn(usize, *mut u8, u8);
+type FreeChangeFn = unsafe extern "win64" fn(*mut u8);
+type CommitFn = unsafe extern "win64" fn(usize, *mut u32, *mut usize);
+type FreeFn = unsafe extern "win64" fn(*mut u8);
+type DeleteTransactionFn = unsafe extern "win64" fn(usize, u32);
 
-/// The title's in-place callback object: a 0x50-byte payload whose first
-/// slot carries the scan pointer, then the invoke / copy / destroy
-/// pointers the iterator reads at fixed offsets.
+/// The list the slot search fills: it starts on its own four inline
+/// slots and moves to the title's heap when there are more — capacity
+/// at +0, count at +4, the data pointer at +8, the inline slots at
+/// +0x10 (Kerosene's `SlotList`, exact).
 #[repr(C, align(16))]
-struct Callback {
-    payload: [usize; 10],
-    invoke: usize,
-    copy: usize,
-    destroy: usize,
-}
-
-/// What the walk collects: up to eight cash item addresses of one
-/// bucket, plus the lookup routine the callback needs inside the
-/// iteration.
-struct Scan {
-    lookup: usize,
+struct SlotList {
+    capacity: u32,
     count: u32,
-    items: [usize; 8],
+    data: *mut u8,
+    own: [u8; 4 * SLOT_SIZE],
 }
 
-/// The iterator's callback, `invoke(payload, element, variant)`: each
-/// element is one inventory container — its list head at +8, its entry
-/// count at +0x10 — and the lookup routine picks the cash item of the
-/// walked variant out of it. Nonzero keeps the iteration going.
-///
-/// # Safety
-/// Called by the title's `ForEach` during the walk; nothing in here may
-/// panic or allocate beyond the fixed scan slots.
-unsafe extern "win64" fn collect(payload: *const usize, element: usize, variant: u32) -> u32 {
-    if payload.is_null() {
-        return 1;
-    }
-    // SAFETY: the payload is the trainer's own callback object, live for
-    // the whole iteration; its first slot is the scan pointer.
-    let scan = unsafe { payload.read() } as *mut Scan;
-    if scan.is_null() {
-        return 1;
-    }
-    let mut list = [0u8; 8];
-    let mut count = [0u8; 2];
-    if !mem::read(element + 0x08, &mut list) || !mem::read(element + 0x10, &mut count) {
-        return 1;
-    }
-    let list = usize::from_le_bytes(list);
-    let count = u16::from_le_bytes(count);
-    // SAFETY: the scan outlives the iteration and the lookup address is
-    // the verified title routine.
-    let scan = unsafe { &mut *scan };
-    let lookup: ItemLookupFn = unsafe { std::mem::transmute(scan.lookup) };
-    // SAFETY: as above; the list and count are the container's own.
-    let item = unsafe { lookup(list, count, MONEY_ITEM, variant) };
-    if item != 0 && (scan.count as usize) < scan.items.len() {
-        scan.items[scan.count as usize] = item;
-        scan.count += 1;
-    }
-    1
+/// The change record the title fills, zeroed first as #125 does.
+#[repr(align(16))]
+struct Change([u8; 0x200]);
+
+/// The "a new item" instance id copied out of the title's data,
+/// 16-aligned as Kerosene keeps it.
+#[repr(align(16))]
+struct ItemId([u8; 16]);
+
+/// What a deposit attempt answers: the transaction is filed — the
+/// title books it on its own time, the confirmation watch tells — or
+/// why it could not be. `Taken` carries what the slots said the
+/// account has room for: the account's tier limit can make it less
+/// than the deposit asked.
+pub enum Deposit {
+    Taken(i64),
+    NotReady,
+    Refused,
+    Full,
 }
 
-/// The checked image and the routines CptnMath's research gives for it.
+/// The checked image and the routines Kerosene's research gives for it.
 pub struct Wallet {
     base: usize,
 }
@@ -220,91 +202,16 @@ impl Wallet {
                 .is_some_and(|bytes| bytes == expected);
             if !ok {
                 return Err(format!(
-                    "Not in this executable: the title's inventory walk at {rva:#x} was not found."
+                    "Not in this executable: the title's deposit code at {rva:#x} was not found."
                 ));
             }
         }
         Ok(Self { base })
     }
 
-    /// Every cash item of `bucket` in the inventory of the owner object
-    /// `ped` (the resolved player ped object), validated: each stack's
-    /// definition type must be the cash item and its quantity plausible.
-    /// The addresses and quantities come back in walk order; the first
-    /// stack is the one the bank counts first.
-    ///
-    /// # Safety
-    /// On the title's thread, from the deferred call.
-    unsafe fn collect(&self, ped: usize, bucket: u32) -> Result<Vec<(usize, i64)>, String> {
-        let mut raw_id = [0u8; 4];
-        let mut raw_storage = [0u8; 8];
-        if !mem::read(ped + 0x0C, &mut raw_id) || !mem::read(ped + 0x10, &mut raw_storage) {
-            return Err("the character's inventory identity could not be read".into());
-        }
-        let id = u32::from_le_bytes(raw_id);
-        let storage = u64::from_le_bytes(raw_storage);
-        let ready: ReadyFn = unsafe { std::mem::transmute(self.base + READY_RVA) };
-        // SAFETY: forwarded from this function's contract; a verified
-        // title routine asked about the ped's own inventory.
-        if unsafe { ready(id, storage) } == 0 {
-            return Err("Not yet: the inventory isn't ready.".into());
-        }
-        let currency: CurrencyDefFn = unsafe { std::mem::transmute(self.base + CURRENCY_DEF_RVA) };
-        // SAFETY: as above; the bucket hash is one of the three the
-        // currency table holds.
-        let def = unsafe { currency(bucket) };
-        if def == 0 {
-            return Err("the title does not know this currency".into());
-        }
-        let mut scan = Scan {
-            lookup: self.base + ITEM_LOOKUP_RVA,
-            count: 0,
-            items: [0; 8],
-        };
-        let mut callback = Callback {
-            payload: [0; 10],
-            invoke: collect as *const () as usize,
-            copy: self.base + COPY16_RVA,
-            destroy: self.base + NOOP_RVA,
-        };
-        callback.payload[0] = &mut scan as *mut Scan as usize;
-        let for_each: ForEachFn = unsafe { std::mem::transmute(self.base + FOR_EACH_RVA) };
-        // SAFETY: as above; the callback object lives on this stack for
-        // the whole call, exactly the in-place shape the iterator copies
-        // and destroys with the title's own routines.
-        unsafe { for_each(ped, def, &callback) };
-        let mut out = Vec::new();
-        for index in 0..scan.count as usize {
-            let item = scan.items[index];
-            if item == 0 {
-                continue;
-            }
-            // Every stack must be what it is expected to be before a
-            // byte is written: the definition's type is the cash item,
-            // the quantity is finite and plausible.
-            let Some(item_def) = mem::read_u64(item + DEF_OFF) else {
-                return Err("a cash item's definition could not be read".into());
-            };
-            if item_def == 0 {
-                return Err("a cash item has no definition".into());
-            }
-            let type_ = mem::read_u32(item_def as usize + DEF_TYPE_OFF).unwrap_or(0);
-            if type_ != MONEY_ITEM {
-                return Err(format!("a cash item failed its checks (type {type_:08X})"));
-            }
-            let quantity = mem::read_u64(item + QTY_OFF).unwrap_or(u64::MAX) as i64;
-            if !(0..=1_000_000_000_000).contains(&quantity) {
-                return Err("a cash item failed its checks (implausible quantity)".into());
-            }
-            out.push((item, quantity));
-        }
-        Ok(out)
-    }
-
-    /// The local player's physical entity, the way CptnMath resolves
+    /// The local player's physical entity, the way Kerosene resolves
     /// it: the information global's pointer, the ped handle at its
-    /// +0x9C, the title's entity lookup. This — not the script-facing
-    /// ped object — is what the inventory walk understands.
+    /// +0x9C, the title's entity lookup.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -327,268 +234,194 @@ impl Wallet {
             .ok_or_else(|| "the player's entity was not found".into())
     }
 
-    /// The bank balance as the title itself counts it — every bank
-    /// stack plus a little more the stacks do not hold.
+    /// The bank balance as the title itself counts it.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn bank_balance(&self) -> i64 {
+    pub unsafe fn bank_balance(&self) -> i64 {
         let f: BalanceFn = unsafe { std::mem::transmute(self.base + BANK_GETTER_RVA) };
         // SAFETY: forwarded from this function's contract.
         unsafe { f() }
     }
 
-    /// Sets the bank bucket's total to `target` by writing the cash
-    /// items' quantities directly, in the terms of the title's own bank
-    /// getter: it sums every stack and counts a little more — that part
-    /// is left alone, so the stacks are written to make the getter say
-    /// exactly `target`. Returns what the getter said before and after.
+    /// Files a deposit of `amount` into the bank account through the
+    /// title's own transaction system — Kerosene's `guardedBankPay`,
+    /// exact: a new transaction, the slot search told the bank's
+    /// currency definition, one zeroed change record per slot, then
+    /// the commit, or the transaction's own destructor when nothing
+    /// fits. Nothing of the title's is written by hand: the buffers
+    /// are this module's own stack memory and every write into the
+    /// account is the title's.
     ///
     /// # Safety
-    /// On the title's thread, from the deferred call.
-    pub unsafe fn set_bank(&self, target: i64) -> Result<(i64, i64), String> {
-        if target < 1 {
-            // Never empty a stack to zero: the title may delete the
-            // item, and then there is nothing left to change.
-            return Err("the bank can't be emptied below $1 (an emptied item is deleted)".into());
-        }
-        let target = target.min(BANK_CAP);
-        // SAFETY: forwarded from this function's contract.
-        let entity = unsafe { self.player_entity() }?;
-        let stacks = unsafe { self.collect(entity, BANK_BUCKET) }?;
-        // What the money display holds right now, before anything moves.
-        let shown_before = unsafe { self.totals(entity) };
-        if stacks.is_empty() {
-            return Err(
-                "no bank item yet: the account is empty, the bank has nothing to grow".into(),
-            );
-        }
-        // SAFETY: as above.
-        let now = unsafe { self.bank_balance() };
-        let sum: i64 = stacks.iter().map(|(_, q)| q).sum();
-        // What the title counts beyond the stacks — the bank getter sums
-        // every stack and a little more — is left alone, so the written
-        // stacks must make up `target - extra` between them.
-        let extra = now - sum;
-        let want_total = target - extra;
-        let mut new_quantities: Vec<i64> = stacks.iter().map(|(_, q)| *q).collect();
-        let delta = want_total - sum;
-        if spread(&mut new_quantities, delta).is_none() {
-            return Err("the bank's stacks can't go that low".into());
-        }
-        for (index, &(item, quantity)) in stacks.iter().enumerate() {
-            if new_quantities[index] == quantity {
-                continue;
-            }
-            if !mem::write(item + QTY_OFF, &new_quantities[index].to_le_bytes()) {
-                return Err("the balance write failed".into());
-            }
-        }
-        // SAFETY: as above; what the title really counts now.
-        let after = unsafe { self.bank_balance() };
-        if let (Some(before), Some(now_shown)) = (shown_before, unsafe { self.totals(entity) }) {
-            // SAFETY: as above.
-            unsafe { self.refresh_display(before, now_shown) };
-        }
-        Ok((now, after))
-    }
-
-    /// The wallet and bank totals as the money display counts them —
-    /// the summed cash items of each bucket.
-    ///
-    /// # Safety
-    /// On the title's thread, from the deferred call.
-    unsafe fn totals(&self, entity: usize) -> Option<(i64, i64)> {
-        if !self.display_routines() {
-            return None;
-        }
-        type SumFn = unsafe extern "win64" fn(usize, u32, u32) -> i64;
-        let sum: SumFn = unsafe { std::mem::transmute(self.base + QUANTITY_SUM_RVA) };
-        // SAFETY: forwarded from this function's contract.
-        let wallet = unsafe { sum(entity, MONEY_ITEM, WALLET_BUCKET) };
-        let bank = unsafe { sum(entity, MONEY_ITEM, BANK_BUCKET) };
-        (wallet >= 0 && bank >= 0).then_some((wallet, bank))
-    }
-
-    /// Whether every display routine is this build's.
-    fn display_routines(&self) -> bool {
-        DISPLAY_SIGS.iter().all(|(rva, expected)| {
-            mem::read_vec(self.base + rva, expected.len()).is_some_and(|bytes| bytes == *expected)
-        })
-    }
-
-    /// Gives the money display the new totals, when it still holds the
-    /// old ones. Nothing is written unless the pair and the money
-    /// object's class both match.
-    ///
-    /// # Safety
-    /// On the title's thread, from the deferred call.
-    unsafe fn refresh_display(&self, before: (i64, i64), after: (i64, i64)) {
-        if before == after {
-            return;
-        }
-        let as_cell = |v: i64| v.clamp(0, i64::from(i32::MAX)) as i32;
-        let Some(field) = self.find_money_field(as_cell(before.0), as_cell(before.1)) else {
-            super::actions::log(&format!(
-                "bank: the money display did not hold {} / {} — not refreshed",
-                before.0, before.1
-            ));
-            return;
+    /// On the title's thread, from the deferred call. `entity` is the
+    /// resolved player entity the inventory functions understand.
+    pub unsafe fn deposit(&self, entity: usize, amount: i64) -> Result<Deposit, String> {
+        let Some(id) = mem::read_u32(entity + 0x0C) else {
+            return Err("the inventory identity could not be read".into());
         };
-        let mut pair = [0u8; 8];
-        pair[..4].copy_from_slice(&as_cell(after.0).to_le_bytes());
-        pair[4..].copy_from_slice(&as_cell(after.1).to_le_bytes());
-        if !mem::write(field - 4, &pair) {
-            super::actions::log("bank: the money display write failed");
-            return;
-        }
-        super::actions::log(&format!(
-            "bank: money display {} / {} -> {} / {}",
-            before.0, before.1, after.0, after.1
-        ));
-    }
-
-    /// The display's bank cell: a money object in the scripts' memory
-    /// whose wallet and bank cells hold `wallet` and `bank`. The last
-    /// one found is tried first.
-    fn find_money_field(&self, wallet: i32, bank: i32) -> Option<usize> {
-        static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let holds = |field: usize| {
-            mem::read_u32(field - 4) == Some(wallet as u32)
-                && mem::read_u32(field) == Some(bank as u32)
-                && money_object(field - 4)
+        let Some(storage) = mem::read_u64(entity + 0x10) else {
+            return Err("the inventory storage could not be read".into());
         };
-        let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
-        if last != 0 && holds(last) {
-            return Some(last);
+        let Some(query) = mem::read_u64(entity + QUERY_OFF) else {
+            return Err("the transaction query could not be read".into());
+        };
+        let query = query as usize;
+        if query < 0x10000 {
+            return Err("Not yet: the inventory's transaction query isn't there.".into());
         }
-        let disp = mem::read_u32(self.base + SCRIPT_MEMORY_CHECK_RVA + 3)? as i32;
-        let slot = (self.base + SCRIPT_MEMORY_CHECK_RVA + 7).wrapping_add_signed(disp as isize);
-        let start = mem::read_u64(slot)? as usize;
-        if start == 0 {
-            return None;
+        let ready: ReadyFn = unsafe { std::mem::transmute(self.base + READY_RVA) };
+        // SAFETY: forwarded from this function's contract; a verified
+        // title routine asked about the inventory's own identity.
+        if unsafe { ready(id, storage) } == 0 {
+            return Ok(Deposit::NotReady);
         }
-        let found = scan_money(start, start + SCRIPT_MEMORY_SIZE, wallet, bank);
-        LAST.store(found.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-        found
-    }
-}
-
-/// Whether the wallet cell at `wallet_cell` sits in a money object: the
-/// class pointer right before it, the class's type the money class's.
-fn money_object(wallet_cell: usize) -> bool {
-    let Some(class) = mem::read_u64(wallet_cell - 8) else {
-        return false;
-    };
-    class >= 0x10000 && mem::read_u32(class as usize + CLASS_TYPE_OFF) == Some(MONEY_CLASS_TYPE)
-}
-
-/// Walks the scripts' memory `[start, end)` region by region (an
-/// uncommitted page is skipped, never read) for the money object's
-/// wallet/bank pair; answers the bank cell.
-fn scan_money(start: usize, end: usize, wallet: i32, bank: i32) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
-    let mut at = start;
-    while at < end {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query of our own address space into a local.
-        if unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) } == 0 {
-            return None;
+        let currency: CurrencyDefFn = unsafe { std::mem::transmute(self.base + CURRENCY_DEF_RVA) };
+        // SAFETY: as above; the bank's bucket hash is one the currency
+        // table holds.
+        let definition = unsafe { currency(BANK_BUCKET) };
+        if definition == 0 {
+            return Ok(Deposit::Refused);
         }
-        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        if region_end <= at {
-            return None;
+        let Some(none) = mem::read_u32(self.base + NO_TRANSACTION_RVA) else {
+            return Err("the transaction sentinel is unreadable".into());
+        };
+        let mut transaction = none;
+        let new_transaction: NewTransactionFn =
+            unsafe { std::mem::transmute(self.base + NEW_TRANSACTION_RVA) };
+        // SAFETY: as above; the exact arguments Kerosene passes,
+        // r9 zeroed as #125 found.
+        let mut tx = unsafe { new_transaction(query, PAY_REASON, 0, 0) };
+        if tx == 0 {
+            return Ok(Deposit::Refused);
         }
-        let usable = info.State == MEM_COMMIT
-            && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
-            && info.Protect != 0;
-        if usable && let Some(bytes) = mem::read_vec(at, region_end - at) {
-            let cell = |k: usize| i32::from_le_bytes(bytes[k..k + 4].try_into().unwrap_or([0; 4]));
-            // The wallet is 8-byte aligned, after the 8-byte class pointer.
-            let first = (8 - (at % 8)) % 8 + 8;
-            let mut k = first;
-            while k + 8 <= bytes.len() {
-                if cell(k) == wallet && cell(k + 4) == bank && money_object(at + k) {
-                    return Some(at + k + 4);
+        let mut slots = SlotList {
+            capacity: 4,
+            count: 0,
+            data: std::ptr::null_mut(),
+            own: [0; 4 * SLOT_SIZE],
+        };
+        slots.data = slots.own.as_mut_ptr();
+        let find_slots: FindSlotsFn = unsafe { std::mem::transmute(self.base + FIND_SLOTS_RVA) };
+        // SAFETY: as above; the list is this module's own memory, the
+        // amount positive, the definition the bank's.
+        let found = unsafe { find_slots(query, MONEY_ITEM, amount, &mut slots, definition, 0) } != 0;
+        let mut fits: i64 = 0;
+        if found && !slots.data.is_null() {
+            let make_change: MakeChangeFn =
+                unsafe { std::mem::transmute(self.base + MAKE_CHANGE_RVA) };
+            let add_change: AddChangeFn = unsafe { std::mem::transmute(self.base + ADD_CHANGE_RVA) };
+            let free_change: FreeChangeFn =
+                unsafe { std::mem::transmute(self.base + FREE_CHANGE_RVA) };
+            let mut id16 = ItemId([0; 16]);
+            if mem::read(self.base + NO_ITEM_ID_RVA, &mut id16.0) {
+                for k in 0..slots.count.min(64) {
+                    let slot = slots.data.wrapping_add(k as usize * SLOT_SIZE) as usize;
+                    let slot_id = mem::read_u32(slot + 0x30).unwrap_or(0);
+                    let part = mem::read_u64(slot + 0x20).unwrap_or(0) as i64;
+                    let occupied = mem::read_u64(slot).unwrap_or(0) != 0
+                        && mem::read_u64(slot + 8).unwrap_or(0) != 0;
+                    if slot_id == 0 || !occupied || part <= 0 {
+                        continue;
+                    }
+                    let mut change = Change([0; 0x200]);
+                    // SAFETY: as above; the change record is this
+                    // module's own, zeroed as #125 found, the instance
+                    // id the title's "a new item" one, and the record
+                    // is added and freed exactly the way the title's
+                    // own credit does.
+                    unsafe {
+                        make_change(
+                            change.0.as_mut_ptr(),
+                            MONEY_ITEM,
+                            part,
+                            slot,
+                            slot_id,
+                            0,
+                            PAY_REASON,
+                            id16.0.as_ptr(),
+                            0,
+                            1,
+                        );
+                        add_change(tx, change.0.as_mut_ptr(), 0);
+                        free_change(change.0.as_mut_ptr());
+                    }
+                    fits += part;
                 }
-                k += 8;
             }
         }
-        at = region_end;
-    }
-    None
-}
-
-/// The write distribution, pure: growth lands on the LAST stack — the
-/// bank's stacks are tiers, the first one BuckMe's tier 1, capped (about
-/// $15k): pushed past it, the account locks up in the title even though
-/// the totals read right (VISE's finding, the reason its deposits go to
-/// the highest tier). A reduction is spread over the stacks from the
-/// last one back, and every stack keeps at least 1, since the title may
-/// delete an emptied item. `None` when the reduction is more than the
-/// stacks can spare.
-fn spread(quantities: &mut [i64], delta: i64) -> Option<()> {
-    if delta >= 0 {
-        let last = quantities.len() - 1;
-        quantities[last] += delta;
-        return Some(());
-    }
-    let mut cut = -delta;
-    for k in (0..quantities.len()).rev() {
-        if cut == 0 {
-            break;
+        let changes = mem::read_u32(tx + TX_CHANGES_OFF).unwrap_or(0);
+        if changes != 0 {
+            let commit: CommitFn = unsafe { std::mem::transmute(self.base + COMMIT_RVA) };
+            // SAFETY: as above; the title owns the transaction from
+            // here — it is never touched again.
+            unsafe { commit(query, &mut transaction, &mut tx) };
+        } else {
+            // Nothing fit: the transaction is destroyed through its
+            // own vtable (slot 3), the way the title's credit does.
+            if let Some(vtable) = mem::read_u64(tx)
+                && vtable > 0x10000
+                && let Some(delete) = mem::read_u64(vtable as usize + 0x18)
+                && delete > 0x10000
+            {
+                let delete: DeleteTransactionFn =
+                    unsafe { std::mem::transmute(delete as usize) };
+                // SAFETY: as above; the vtable entry of a transaction
+                // nothing was added to.
+                unsafe { delete(tx, 1) };
+            }
         }
-        let take = (quantities[k] - 1).min(cut);
-        if take > 0 {
-            quantities[k] -= take;
-            cut -= take;
+        if !slots.data.is_null() && slots.data != slots.own.as_mut_ptr() {
+            let free: FreeFn = unsafe { std::mem::transmute(self.base + FREE_RVA) };
+            // SAFETY: as above; the list moved to the title's heap is
+            // given back to it.
+            unsafe { free(slots.data) };
         }
+        if transaction != none {
+            return Ok(Deposit::Taken(fits));
+        }
+        if found && slots.count > 0 && fits == 0 {
+            return Ok(Deposit::Full);
+        }
+        Ok(Deposit::Refused)
     }
-    (cut == 0).then_some(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::spread;
+    use super::{SLOT_SIZE, SIGS, SlotList};
 
     #[test]
-    fn growth_lands_on_the_highest_tier() {
-        // The first stack is BuckMe's capped tier 1: never grown.
-        let mut q = [100, 50];
-        assert_eq!(spread(&mut q, 40), Some(()));
-        assert_eq!(q, [100, 90]);
-        let mut single = [100];
-        assert_eq!(spread(&mut single, 5), Some(()));
-        assert_eq!(single, [105]);
+    fn the_slot_list_layout_is_the_titles() {
+        assert_eq!(std::mem::offset_of!(SlotList, capacity), 0);
+        assert_eq!(std::mem::offset_of!(SlotList, count), 4);
+        assert_eq!(std::mem::offset_of!(SlotList, data), 8);
+        assert_eq!(std::mem::offset_of!(SlotList, own), 0x10);
+        assert_eq!(std::mem::align_of::<SlotList>(), 16);
+        assert!(std::mem::size_of::<SlotList>() >= 0x10 + 4 * SLOT_SIZE);
     }
 
     #[test]
-    fn a_small_reduction_comes_off_the_last_stack_first() {
-        let mut q = [100, 50];
-        assert_eq!(spread(&mut q, -30), Some(()));
-        assert_eq!(q, [100, 20]);
-    }
-
-    #[test]
-    fn a_big_reduction_flows_backwards_but_keeps_one_per_stack() {
-        let mut q = [100, 50, 10];
-        // 68 spare: 9 in the last, 49 in the middle, 10 of the first.
-        assert_eq!(spread(&mut q, -68), Some(()));
-        assert_eq!(q, [90, 1, 1]);
-    }
-
-    #[test]
-    fn a_reduction_past_every_spare_dollar_is_refused() {
-        let mut q = [5, 5];
-        assert_eq!(spread(&mut q, -9), None);
-    }
-
-    #[test]
-    fn exact_emptying_to_ones_is_allowed() {
-        let mut q = [5, 5];
-        assert_eq!(spread(&mut q, -8), Some(()));
-        assert_eq!(q, [1, 1]);
+    #[ignore]
+    fn the_deposit_signatures_match_the_real_build() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW,
+        };
+        let path: Vec<u16> = "E:/GTA 6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: mapped without running anything of it, only read.
+        let module = unsafe {
+            LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES)
+        };
+        assert!(!module.is_null(), "game_scarlett_master.exe not loadable here");
+        let base = module as usize;
+        for (rva, expected) in SIGS {
+            // SAFETY: the signature window is inside the mapped image
+            // for every rva recorded of this build.
+            let bytes = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 12) };
+            assert_eq!(bytes, expected, "signature at {rva:#x}");
+        }
     }
 }

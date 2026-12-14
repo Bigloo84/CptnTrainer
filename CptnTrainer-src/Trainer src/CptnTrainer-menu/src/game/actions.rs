@@ -49,7 +49,7 @@ use super::scriptthread::{self, Want};
 use super::sites::{self as places, Site, Sites};
 use super::metaped::{self, MetaPed};
 use super::bodyshape::{self, BodyShape};
-use super::wallet::Wallet;
+use super::wallet::{BANK_CAP, Wallet};
 use crate::model::Value;
 /// Times `$e` into cost region `$r`: the details panel's per-feature
 /// breakdown. Two clock reads a frame a site — tens of nanoseconds
@@ -3460,6 +3460,20 @@ static WEAPON_CARRY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// (the deferred work), but the menu may ask whether one is running.
 static CASH: Mutex<Option<Cash>> = Mutex::new(None);
 
+/// A bank deposit filed through the title's transaction system,
+/// waiting for the bank getter to rise. The commit is quick but the
+/// booking lands on the title's own time, so the confirmation is
+/// watched over the frames that follow — never a sleep on this thread.
+struct PendingBank {
+    wallet: Wallet,
+    before: i64,
+    since: std::time::Instant,
+}
+
+/// The bank deposit in flight, if any; one at a time, like the cash
+/// grant.
+static BANK_TX: Mutex<Option<PendingBank>> = Mutex::new(None);
+
 /// A criminal record change in flight (CptnTrainer's `records`).
 struct CriminalRecord {
     target: i32,
@@ -6073,30 +6087,94 @@ impl Game {
             .map(|msg| format!("cash {before} -> {total}: {msg}"))
     }
 
-    /// Sets the bank balance to `total` by writing the inventory's own
-    /// cash items (CptnMath's validated walk), then reads the balance
-    /// back through the title's stat engine. The HUD's update message
-    /// is deliberately not posted for the bank: the screens showed
-    /// about double the balance when it was. The money display's own
-    /// copy of the totals is refreshed instead (the wallet's
-    /// `refresh_display`, VISE's way).
+    /// Sets the bank balance to `total` the only way that leaves the
+    /// account working: paying the difference in through the title's
+    /// own deposit transaction (Kerosene 0.12.0's finding — writing
+    /// the number by hand only changes what the title shows, and while
+    /// that and the real state differ the title refuses every bank
+    /// transaction until a reload). The balance is never lowered:
+    /// writing it down is exactly what corrupts the account, and the
+    /// title lowers BuckMe through a spend or a transfer. The booking
+    /// lands on the title's own time; [`Game::bank_tick`] confirms it
+    /// over the frames that follow.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn set_bank_to(&self, total: i64, _frame: u64) -> Result<String, String> {
-        if !(0..=999_999_999).contains(&total) {
-            return Err("bank: a total from 0 to 999999999".into());
+        if !(0..=BANK_CAP).contains(&total) {
+            return Err(format!("bank: a total from 0 to {BANK_CAP}"));
         }
         let wallet = Wallet::checked(self.base, self.size as u32)?;
-        // SAFETY: forwarded from this function's contract; the walk is
-        // fed the player's physical entity, the object family it
-        // understands (CptnMath's guardedPed, exact).
-        let (before, after) = unsafe { wallet.set_bank(total) }?;
-        BANK.store(after, Ordering::Relaxed);
-        log(&format!(
-            "bank write: the title reports {before} -> {after} (target {total})"
-        ));
-        Ok(format!("bank {before} -> {after}"))
+        // SAFETY: forwarded from this function's contract.
+        let entity = unsafe { wallet.player_entity() }?;
+        // SAFETY: as above.
+        let before = unsafe { wallet.bank_balance() };
+        if total == before {
+            return Ok(format!("bank already at {before}"));
+        }
+        if total < before {
+            return Err(concat!(
+                "BuckMe only goes up: the game lowers it when you spend or transfer. ",
+                "Writing the number down by hand is what makes the game refuse ",
+                "bank transactions until a reload"
+            )
+            .into());
+        }
+        if BANK_TX.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Err("a bank deposit is still being booked".into());
+        }
+        let amount = total - before;
+        // SAFETY: as above; the entity is the player's, the amount
+        // positive and within the cap.
+        let outcome = unsafe { wallet.deposit(entity, amount) }?;
+        use super::wallet::Deposit;
+        match outcome {
+            Deposit::Taken(fits) => {
+                log(&format!(
+                    "bank deposit of {amount} filed ({before} -> {total} asked; the account takes {fits})"
+                ));
+                *BANK_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingBank {
+                    wallet,
+                    before,
+                    since: std::time::Instant::now(),
+                });
+                Ok(format!("bank deposit of {amount} filed"))
+            }
+            Deposit::NotReady => Err("Not yet: the inventory isn't ready.".into()),
+            Deposit::Refused => Err("the game didn't take the deposit".into()),
+            Deposit::Full => Err(
+                "the account is full for now — its limit grows with the story".into(),
+            ),
+        }
+    }
+
+    /// Watches the deposit in flight: the bank getter rising is the
+    /// booking confirmed. Three seconds without a rise and the deposit
+    /// is given up — the title took the transaction but the balance
+    /// did not follow in time.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn bank_tick(&self, frame: u64) {
+        let mut guard = BANK_TX.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pending) = guard.as_mut() else {
+            return;
+        };
+        // SAFETY: forwarded from this function's contract.
+        let now = unsafe { pending.wallet.bank_balance() };
+        if now > pending.before {
+            BANK.store(now, Ordering::Relaxed);
+            log(&format!(
+                "update {frame}: bank deposit booked: {} -> {now}",
+                pending.before
+            ));
+            *guard = None;
+        } else if pending.since.elapsed().as_secs() >= 3 {
+            log(&format!(
+                "update {frame}: bank deposit unconfirmed (the getter still reads {now})"
+            ));
+            *guard = None;
+        }
     }
 
     /// Reads the bank balance through the title's stat engine, then
@@ -11689,6 +11767,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         });
         // SAFETY: forwarded from this function's contract.
         timed!(REGION_MACHINES, unsafe { self.cash_tick(frame) });
+        // SAFETY: as above.
+        timed!(REGION_MACHINES, unsafe { self.bank_tick(frame) });
         // SAFETY: as above.
         timed!(REGION_MOVEMENT, unsafe { self.noclip_tick(frame) });
         // SAFETY: as above.

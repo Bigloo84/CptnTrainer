@@ -1904,7 +1904,7 @@ pub fn pages() -> Vec<Page> {
             Item::new(
                 "player.bank",
                 "Bank balance",
-                "The bank balance, read from the title's stat engine; Enter sets it through the inventory's own cash items (validated and read back).",
+                "The bank balance, read from the title's stat engine; Enter tops the account up to this total through the game's own deposit transaction; it only goes up here.",
                 Kind::Number {
                     min: 0.0,
                     max: 999_999_999.0,
