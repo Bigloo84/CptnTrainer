@@ -94,7 +94,10 @@ impl Ctx {
         // SAFETY: reading the thread's own TLS array pointer; gs:[0x58]
         // is the documented slot on x64 Windows.
         unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) t) };
-        (0..64usize).find_map(|i| {
+        // Kerosene's range: their slot scan covers all 128 — on the
+        // VIctory builds they tested the game's own slot sat at 33,
+        // and a narrower scan can miss it entirely.
+        (0..128usize).find_map(|i| {
             let b = mem::read_u64(t as usize + 8 * i)? as usize;
             if b == 0 {
                 return None;
@@ -222,11 +225,22 @@ fn script_program(block: usize) -> Option<usize> {
     let ctx = mem::read_u64(block + 0x1478).filter(|&c| c != 0)? as usize;
     let vt = mem::read_u64(ctx)? as usize;
     let f = mem::read_u64(vt + 0x20)? as usize;
-    // SAFETY: CptnMath's exact call — the title's own accessor, read
-    // from the context's vtable, called with the context.
-    let func: unsafe extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(f) };
-    // SAFETY: as above.
-    let p = unsafe { func(ctx) };
+    // Kerosene's gate before anything is called: the vtable entry must
+    // point inside the title's image — a block that is not the script's
+    // own fails here instead of jumping into nowhere.
+    let base = BASE.load(Ordering::SeqCst);
+    if base == 0 {
+        return None;
+    }
+    let end = mem::read_u32(base + 0x3C)
+        .and_then(|pe| mem::read_u32(base + pe as usize + 0x50))
+        .map_or(base + 0x1000_0000, |size| base + size as usize);
+    if f < base || f >= end {
+        return None;
+    }
+    // The title's own accessor inside the vehguard: a block half-torn
+    // by the title's own threading answers nothing instead of faulting.
+    let p = unsafe { super::vehguard::guarded4(f, ctx as u64, 0, 0, 0) } as usize;
     (p != 0).then_some(p)
 }
 

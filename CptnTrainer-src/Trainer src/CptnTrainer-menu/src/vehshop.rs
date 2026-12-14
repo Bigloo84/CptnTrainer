@@ -273,8 +273,15 @@ fn intern(text: &str) -> &'static str {
 /// The mod shop's pages, following `first` pages already in the menu —
 /// the mods' own contract. Rebuilt whenever the menu asks: the car is
 /// re-inspected at most once a second by the game thread, and an
+/// Set the first time the mod shop's pages are built: the paint
+/// catalog's probe waits for it — a thousand native probes must not
+/// fire by themselves at the trainer's wake, in the game's fragile
+/// first minute. The probe is for these pages; it starts with them.
+pub static OPENED: AtomicBool = AtomicBool::new(false);
+
 /// Inspect is asked every build so a fresh car shows.
 pub fn pages(first: usize) -> Vec<Page> {
+    OPENED.store(true, Ordering::Relaxed);
     ask(Request::Inspect);
     let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let mut root_items = vec![

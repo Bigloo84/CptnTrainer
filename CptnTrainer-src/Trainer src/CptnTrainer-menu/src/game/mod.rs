@@ -494,6 +494,10 @@ pub fn shutdown() -> bool {
         // frame once unloaded.
         let scripts_clear = scriptthread::uninstall();
         let clean = sites::uninstall();
+        // The exception guard's handler lives in this module — leaving
+        // it installed past an unload is a dangling pointer in the
+        // chain, the next access violation a jump into nowhere.
+        vehguard::uninstall();
         // Entries the title's deferred queue still holds must find a
         // `ret`, not this module's code, once it is gone.
         actions::quiet_closures();

@@ -583,6 +583,11 @@ static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 static SBX_FROZEN_TARGETS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// Fire Trail / Ignition Touch.
 static SBX_FIRETRAIL: AtomicBool = AtomicBool::new(false);
+/// The trail's fires (position, frame born): thirty at most, eight
+/// seconds each — Kerosene's discipline. Uncapped fires exhaust the
+/// engine's fire pool; the oldest is put out past the cap, all of
+/// them when the toggle goes off.
+static FIRE_TRAIL: Mutex<Vec<([f32; 3], u64)>> = Mutex::new(Vec::new());
 static SBX_IGNITION: AtomicBool = AtomicBool::new(false);
 /// Tornado / Black Hole.
 static SBX_TORNADO: AtomicBool = AtomicBool::new(false);
@@ -1657,7 +1662,7 @@ pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
             SEA_ARMED.store(true, Ordering::Relaxed);
         }
         SBX_GUN.store(
-            saved.integer("kept.sbx_gun").unwrap_or(0).clamp(0, 4) as usize,
+            saved.integer("kept.sbx_gun").unwrap_or(0).clamp(0, 8) as usize,
             Ordering::Relaxed,
         );
         if let Some(h) = saved.number("kept.jump_height") {
@@ -1966,11 +1971,20 @@ fn script_program(block: usize) -> Option<usize> {
     let ctx = mem::read_u64(block + 0x1478).filter(|&c| c != 0)? as usize;
     let vt = mem::read_u64(ctx)? as usize;
     let f = mem::read_u64(vt + 0x20)? as usize;
-    // SAFETY: CptnMath's exact call — the title's own accessor, read
-    // from the context's vtable, called with the context.
-    let func: unsafe extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(f) };
-    // SAFETY: as above.
-    let p = unsafe { func(ctx) };
+    // Kerosene's gate before anything is called: the vtable entry must
+    // point inside the title's image — a block that is not the script's
+    // own fails here instead of jumping into nowhere.
+    let base = super::module_base()?;
+    let end = mem::read_u32(base + 0x3C)
+        .and_then(|pe| mem::read_u32(base + pe as usize + 0x50))
+        .map_or(base + 0x1000_0000, |size| base + size as usize);
+    if f < base || f >= end {
+        return None;
+    }
+    // The title's own accessor, read from the context's vtable, called
+    // with the context — inside the vehguard: a block half-torn by the
+    // title's own threading answers nothing instead of faulting.
+    let p = unsafe { super::vehguard::guarded4(f, ctx as u64, 0, 0, 0) } as usize;
     (p != 0).then_some(p)
 }
 
@@ -2059,6 +2073,40 @@ fn unpack_pos(b: &[u8], at: usize) -> [f32; 3] {
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// The creation machines' guard: a position must be finite and inside
+/// the world's own bounds. A NaN or an out-of-range coordinate in a
+/// create task is what took the game down on the spooner's first
+/// props — the camera's line can answer garbage while the rotation
+/// units are still unlearned, and a create must never forward it.
+fn valid_pos(p: [f32; 3]) -> bool {
+    p.iter().all(|v| v.is_finite())
+        && p[0].abs() < 30000.0
+        && p[1].abs() < 30000.0
+        && p[2].abs() < 5000.0
+}
+
+/// Kerosene's rotation-units state: 0 unknown (degrees assumed, GTA's
+/// historic units), 1 degrees, 2 radians — settled by the camera's own
+/// evidence, never guessed (their learnRotationUnits).
+static ROT_UNITS: AtomicUsize = AtomicUsize::new(0);
+static ROT_DEG_VOTES: AtomicUsize = AtomicUsize::new(0);
+static ROT_RAD_VOTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Kerosene's exact dirFrom: the forward a camera rotation means,
+/// degrees or radians as asked. Their sign convention is the one
+/// proven on this build — mirrored x against GTA V's own notes.
+fn dir_from(rot: [f32; 3], degrees: bool) -> [f32; 3] {
+    let k = if degrees { std::f32::consts::PI / 180.0 } else { 1.0 };
+    let (px, yz) = (rot[0] * k, rot[2] * k);
+    [-yz.sin() * px.cos(), yz.cos() * px.cos(), px.sin()]
+}
+
+/// The forward of a camera rotation in the units the title really
+/// uses — the learned ones, degrees while unknown.
+fn rot_to_dir(rot: [f32; 3]) -> [f32; 3] {
+    dir_from(rot, ROT_UNITS.load(Ordering::Relaxed) != 2)
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -2391,6 +2439,11 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
+/// Spawn-inside retries (frame due, vehicle, attempts left): Kerosene
+/// waits up to twenty frames for the seat to take — the warp is not
+/// instant and a fresh vehicle can refuse it while it is still being
+/// placed. One shot at spawn is not enough; these are the re-tries.
+static SPAWN_SEAT: Mutex<Vec<(u64, [u64; 2], u32)>> = Mutex::new(Vec::new());
 /// The vehicle creation request in flight (CptnTrainer's
 /// `vehicle_spawn.cpp`): submitted to the title's creation worker —
 /// the same worker the title's own spawn function uses, as its
@@ -2816,6 +2869,9 @@ const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 /// The camera's own line: coords, rotation, and the expensive
 /// synchronous line-of-sight probe with its unnamed result reader.
 const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+/// CAM::IS_GAMEPLAY_CAM_RENDERING: the units lesson only counts while
+/// the camera really looks somewhere.
+const IS_GAMEPLAY_CAM_RENDERING: u64 = 0xB7CB_1BED_799F_158E;
 const SET_ENTITY_COORDS_NO_OFFSET_SBX: u64 = 0x53E2_5C7A_DC65_CCAE;
 const GET_ENTITY_COORDS_SBX: u64 = 0x6C66_0BB2_5792_A0F9;
 /// The mod shop's natives: read a slot, fit an item, take one off
@@ -2878,6 +2934,9 @@ const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
 const START_ENTITY_FIRE: u64 = 0x5BB2_97DD_3B23_8BE7;
 const START_SCRIPT_FIRE: u64 = 0xFBAF_C777_947C_9E81;
 const IS_ENTITY_ON_FIRE: u64 = 0x31DA_83C1_E428_3C8E;
+/// FIRE::STOP_FIRE_IN_RANGE: the trail's put-out — a position and the
+/// radius, three cells.
+const STOP_FIRE_IN_RANGE: u64 = 0x42BD_E8F7_24C7_0DB8;
 const SHAKE_GAMEPLAY_CAM: u64 = 0xAFAD_FAD6_264C_E4B9;
 /// Ragdolls, health, gravity, deletion.
 const TASK_KNOCKED_OUT: u64 = 0xF5B6_A5D7_06FB_D80F;
@@ -3176,6 +3235,21 @@ const SET_RAIN: u64 = 0xD97C_F029_E6C2_03FA;
 /// (Kerosene's shape, same build).
 const SNOW_READER_RVA: usize = 0x01F6_D020;
 const SNOW_OVERRIDE_RVA: usize = 0x0AB4_6408;
+/// chiev-vi's time-mode flag (their VI_TIME_SCALE_MAX_MODE): the title
+/// clamps the time scale at 1.0 unless this dword is 1 — the reason
+/// Slow motion never went past normal speed. The reader's prologue is
+/// validated byte for byte before the first write, the wallet's
+/// discipline (cmp dword [rip+disp], 0 — the displacement resolves to
+/// the flag itself, checked against the reference executable).
+const TIME_MODE_RVA: usize = 0x0AB7_78B0;
+const TIME_MODE_READER_RVA: usize = 0x03E9_57CA;
+const TIME_MODE_READER_BYTES: [u8; 7] = [0x83, 0x3D, 0xDF, 0x20, 0xCE, 0x06, 0x00];
+/// 0 unchecked, 1 the reader matched, 2 it did not.
+static TIME_MODE_STATE: AtomicUsize = AtomicUsize::new(0);
+/// Whether the last write engaged the flag (it is put back when the
+/// rate comes down, never left claimed).
+static TIME_MODE_ON: AtomicBool = AtomicBool::new(false);
+
 const SNOW_READER_BYTES: [u8; 12] = [
     0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x10, 0x05, 0xDC, 0x93, 0xBD, 0x08,
 ];
@@ -3190,6 +3264,10 @@ const AUTOPILOT_STYLE: u64 = 0x0010_4017;
 /// CptnMath's body-switching: become the nearest person and back.
 const CHANGE_PLAYER_TO_PED: u64 = 0x0AB7_68C9_0340_657C;
 const GET_PLAYER_INDEX: u64 = 0x26A8_372B_B81C_7A4F;
+/// PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT: Kerosene's fallback
+/// when the camera probe finds no entity — the thing the aim itself
+/// is on (their shotEntity).
+const GET_ENTITY_FREE_AIMING_AT: u64 = 0xF47C_F152_597E_83EE;
 const IS_PLAYER_SWITCH_IN_PROGRESS: u64 = 0xAD68_86E2_12DF_34E0;
 const CHARACTER_IS_SWITCHING: u64 = 0xDDDB_538E_4C47_4272;
 const IS_PED_HUMAN: u64 = 0x566D_8862_467F_F9E2;
@@ -3248,7 +3326,10 @@ const CREATE_OBJECT: u64 = 0xB5D9_3148_0F97_5EE7;
 const GET_ENTITY_ROTATION: u64 = 0x3CD3_4B70_1F63_5079;
 const SET_ENTITY_ROTATION: u64 = 0x0121_BBE1_6337_CEB2;
 
-const CREATE_PED: u64 = 0xC3A8_018F_37C8_3A00;
+// Kerosene's and chiev-vi's proven one — VI_CREATE_PED_ASYNC, the
+// 14-cell create — not the 13-cell FROM_MODEL variant this constant
+// first named (theirs never finished, the references' own notes).
+const CREATE_PED: u64 = 0x84FA_C91E_D5FE_7B56;
 const TASK_PIN_RVA: u64 = 0x0381_A110;
 const TASK_UNPIN_RVA: u64 = 0x0205_D410;
 /// The bodyguards' soldier model and the dismissal's delete.
@@ -3957,10 +4038,13 @@ pub(super) unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
         retc: 4,
         rest: [0; 22],
     };
-    // SAFETY: the caller's contract: a handler, which takes one call context.
-    let handler: unsafe extern "win64" fn(*mut CallContext) = unsafe { std::mem::transmute(entry) };
-    // SAFETY: as above; the context and its slots live through the call.
-    unsafe { handler(&mut context) };
+    // The handler runs inside the vehguard: a faulting one — an entity
+    // gone mid-call, a layout that is not what the hash promised on this
+    // build — answers zeros instead of taking the title down. Kerosene's
+    // own contract: every call into the title's code is wrapped, a fault
+    // is a failed answer, never a crash.
+    let at = (&mut context) as *mut CallContext as usize as u64;
+    let _ = unsafe { super::vehguard::guarded4(entry, at, 0, 0, 0) };
     [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
 }
 
@@ -4632,12 +4716,11 @@ impl Game {
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn wanted_level(&self, ped: usize) -> Option<i32> {
-        let get: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: the address of the title's function, found by its pattern.
-            unsafe { std::mem::transmute(self.at(Site::WantedGet)?) };
+        let get_at = self.at(Site::WantedGet)?;
         let id = read_u32(ped + places::ENTITY_ID_AT)?;
-        // SAFETY: the title's own lookup, called as the title's wanted-level function calls it.
-        let state = unsafe { get(id) };
+        // SAFETY: the title's own lookup, called as the title's
+        // wanted-level function calls it, behind the vehguard.
+        let state = unsafe { super::vehguard::guarded4(get_at, u64::from(id), 0, 0, 0) } as usize;
         if state < 0x10000 {
             return None;
         }
@@ -4681,11 +4764,11 @@ impl Game {
                         "cheat {number}: the table's entry is not code of the title"
                     ));
                 }
-                let dispatch: unsafe extern "win64" fn(*const u32) =
-                    // SAFETY: the address of the title's dispatcher, found by its pattern.
-                    unsafe { std::mem::transmute(dispatch) };
-                // SAFETY: what the title does with a typed cheat: the dispatcher with the cheat's number.
-                unsafe { dispatch(&number) };
+                // SAFETY: what the title does with a typed cheat: the
+                // dispatcher with the cheat's number — behind the vehguard.
+                unsafe {
+                    super::vehguard::guarded4(dispatch, std::ptr::addr_of!(number) as u64, 0, 0, 0)
+                };
                 // The class cheats' drops get the roster spawn's live-state
                 // clean-up too: locks and wanted state are cleared.
                 if (CHEAT_VEHICLES..CHEAT_VEHICLES + SPAWNS.len() as u32).contains(&number) {
@@ -4753,12 +4836,21 @@ impl Game {
                 if now == level {
                     return Ok(format!("wanted level already {level}"));
                 }
-                let set: unsafe extern "win64" fn(usize, i32, u32, u32, u32) =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(set) };
                 // The flags the title's own two cheats pass: (0, 1, 1) to raise, (1, 1, 1) to lower.
-                // SAFETY: the title's function with the player's ped, as its cheats call it.
-                unsafe { set(ped, level, u32::from(level < now), 1, 1) };
+                // SAFETY: the title's function with the player's ped, as
+                // its cheats call it — behind the vehguard, the fifth
+                // argument the stack slot of guarded6.
+                unsafe {
+                    super::vehguard::guarded6(
+                        set,
+                        ped as u64,
+                        level as u32 as u64,
+                        u64::from(u32::from(level < now)),
+                        1,
+                        1,
+                        0,
+                    )
+                };
                 // And the title's own native for it, which the wanted
                 // cheats of the earlier games call.
                 if self.natives.find(SET_WANTED_LEVEL_FOR_PED).is_some() {
@@ -4794,11 +4886,17 @@ impl Game {
                     return Err(missing.into());
                 };
                 let before = self.clock();
-                let set: unsafe extern "win64" fn(i32, i32, i32) =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(set) };
-                // SAFETY: the title's own setter of the time of day, three numbers in range.
-                unsafe { set(hour, minute, second) };
+                // SAFETY: the title's own setter of the time of day,
+                // three numbers in range — behind the vehguard.
+                unsafe {
+                    super::vehguard::guarded4(
+                        set,
+                        hour as u32 as u64,
+                        minute as u32 as u64,
+                        second as u32 as u64,
+                        0,
+                    )
+                };
                 Ok(format!("time {before:?} -> {:?}", self.clock()))
             }
             Request::Hour(hour) => {
@@ -4859,11 +4957,9 @@ impl Game {
                 let Some(force) = self.at(Site::WeatherForce) else {
                     return Err(missing.into());
                 };
-                let force: unsafe extern "win64" fn(u32, u32) =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(force) };
-                // SAFETY: the title's own function, with a type index below its count and no flag.
-                unsafe { force(index, 0) };
+                // SAFETY: the title's own function, with a type index
+                // below its count and no flag — behind the vehguard.
+                unsafe { super::vehguard::guarded4(force, u64::from(index), 0, 0, 0) };
                 let after = self.weather().map(|w| (w.prev, w.next, w.forced as i32));
                 Ok(format!(
                     "weather type {index} forced (was {} -> {}), now {after:?}",
@@ -4879,11 +4975,9 @@ impl Game {
                 let Some(clear) = self.at(Site::WeatherClear) else {
                     return Err(missing.into());
                 };
-                let clear: unsafe extern "win64" fn() =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(clear) };
-                // SAFETY: the title's own function, which takes nothing.
-                unsafe { clear() };
+                // SAFETY: the title's own function, which takes nothing —
+                // behind the vehguard.
+                unsafe { super::vehguard::guarded4(clear, 0, 0, 0, 0) };
                 Ok("weather runs again".into())
             }
             Request::Warp {
@@ -4972,9 +5066,11 @@ impl Game {
                     .map(|v| v[0])
                     .filter(|&h| h != 0)
                 })();
-                let call: unsafe extern "win64" fn(u64) -> u64 =
-                    // SAFETY: the function the title's vehicle cheats call, taken from their code.
-                    unsafe { std::mem::transmute(spawn) };
+                // The spawn goes through the vehguard: the title's own
+                // spawner faults inside its natives when the world is
+                // not ready for it, and that fault was the crashlog's
+                // second family — a refused spawn is not a crash.
+                let call_at = spawn;
                 // The pool's slots as they stand before the call: the
                 // settle's diff names the vehicle the spawn made even
                 // when the closest search cannot (a same-model car
@@ -4994,8 +5090,9 @@ impl Game {
                                 born: frame,
                             })
                     });
-                // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
-                let answer = unsafe { call(key) };
+                // SAFETY: what the title's vehicle cheats do on this
+                // thread: the spawn with a model's key, behind the vehguard.
+                let answer = unsafe { super::vehguard::guarded4(call_at, key, 0, 0, 0) };
                 // A few seconds on, the vehicle it made has its live locks
                 // and wanted state cleared (see `work`), then the settle
                 // finds it and puts it on a free spot at the class's
@@ -6151,11 +6248,8 @@ impl Game {
                 let id = mem::read_u32(veh + 0x9C).ok_or("the vehicle has no id")?;
                 // SAFETY: the byte-verified component resolver of the
                 // title, called on its own thread with the entity id.
-                let comp = unsafe {
-                    let f: unsafe extern "win64" fn(u32) -> usize =
-                        std::mem::transmute(self.base + VEH_COMP_OF);
-                    f(id)
-                };
+                let comp = unsafe { super::vehguard::guarded4(self.base + VEH_COMP_OF, u64::from(id), 0, 0, 0) }
+                    as usize;
                 if comp < 0x1_0000 {
                     return Err("the vehicle's component did not resolve".into());
                 }
@@ -6187,10 +6281,8 @@ impl Game {
                     // SAFETY: the byte-verified removal of the title, with
                     // the def's own key as CptnMath resolves it.
                     unsafe {
-                        let f: unsafe extern "win64" fn(usize, u32) =
-                            std::mem::transmute(self.base + VEH_MOD_REMOVE);
-                        f(comp, key);
-                    }
+                        super::vehguard::guarded4(self.base + VEH_MOD_REMOVE, comp as u64, u64::from(key), 0, 0)
+                    };
                     removed += 1;
                 }
                 if removed == 0 {
@@ -6198,10 +6290,14 @@ impl Game {
                 }
                 // SAFETY: the byte-verified rebuild, CptnMath's slots.
                 unsafe {
-                    let f: unsafe extern "win64" fn(usize, usize, u32, usize) -> usize =
-                        std::mem::transmute(self.base + VEH_MOD_REBUILD);
-                    f(comp + 0x10, veh, 0xB, comp + 0x60);
-                }
+                    super::vehguard::guarded4(
+                        self.base + VEH_MOD_REBUILD,
+                        (comp + 0x10) as u64,
+                        veh as u64,
+                        0xB,
+                        (comp + 0x60) as u64,
+                    )
+                };
                 log(&format!(
                     "remove tracker on {veh:#x}: {removed} removed, list now {}",
                     mem::read_u32(comp + 0x304).unwrap_or(0)
@@ -6605,11 +6701,9 @@ impl Game {
     /// The player's inventory owner, from the title's own function
     /// (CptnTrainer's `inventory`, RVA 0x02EDE700).
     fn inventory(&self) -> Option<usize> {
-        let f: unsafe extern "win64" fn() -> usize =
-            // SAFETY: the title's function at a verified offset of this build.
-            unsafe { std::mem::transmute(self.base + 0x02EDE700) };
-        // SAFETY: as above; it takes nothing and gives the owner pointer.
-        let owner = unsafe { f() };
+        // SAFETY: the title's function at a verified offset of this build,
+        // behind the vehguard — it takes nothing and gives the owner pointer.
+        let owner = unsafe { super::vehguard::guarded4(self.base + 0x02EDE700, 0, 0, 0, 0) } as usize;
         mem::plausible_ptr(owner).then_some(owner)
     }
 
@@ -6623,11 +6717,17 @@ impl Game {
     /// function `cash_balance` wraps, with the currency hash as the
     /// third argument (0x545AA73A is the bank).
     fn currency_balance(&self, owner: usize, currency: u32) -> Option<i64> {
-        let f: unsafe extern "win64" fn(usize, u32, u32) -> i64 =
-            // SAFETY: the title's function at a verified offset of this build.
-            unsafe { std::mem::transmute(self.base + 0x00B1EF00) };
-        // SAFETY: as above; a negative result means the query failed.
-        let balance = unsafe { f(owner, 0x7C407083, currency) };
+        // SAFETY: the title's function at a verified offset of this build,
+        // behind the vehguard; a negative result means the query failed.
+        let balance = unsafe {
+            super::vehguard::guarded4(
+                self.base + 0x00B1EF00,
+                owner as u64,
+                0x7C407083,
+                u64::from(currency),
+                0,
+            ) as i64
+        };
         (balance >= 0).then_some(balance)
     }
 
@@ -6641,15 +6741,15 @@ impl Game {
     /// the resolution step is wired in.
     #[allow(dead_code)]
     fn set_currency(&self, owner: usize, currency: u32, value: i64) -> bool {
-        let f: unsafe extern "win64" fn(usize, i32, u32) -> u8 =
-            // SAFETY: the title's function at a verified offset of this build.
-            unsafe { std::mem::transmute(self.base + 0x02EBFB70) };
-        // SAFETY: as above; returns whether the write was accepted.
+        // SAFETY: the title's function at a verified offset of this build,
+        // behind the vehguard; returns whether the write was accepted.
         unsafe {
-            f(
-                owner,
-                value.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                currency,
+            super::vehguard::guarded4(
+                self.base + 0x02EBFB70,
+                owner as u64,
+                value.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32 as u64,
+                u64::from(currency),
+                0,
             ) != 0
         }
     }
@@ -6676,11 +6776,17 @@ impl Game {
             extra_count: 0,
             extra: core::ptr::null_mut(),
         };
-        let f: unsafe extern "win64" fn(usize, *mut u32, *const RewardRequest, u8) =
-            // SAFETY: the title's function at a verified offset of this build.
-            unsafe { std::mem::transmute(self.base + 0x01BDFAB0) };
-        // SAFETY: as above; the request and its reward live through the call.
-        unsafe { f(owner, transaction, &request, 2) };
+        // SAFETY: the title's function at a verified offset of this build,
+        // behind the vehguard; the request and its reward live through the call.
+        unsafe {
+            super::vehguard::guarded4(
+                self.base + 0x01BDFAB0,
+                owner as u64,
+                std::ptr::from_mut::<u32>(transaction) as u64,
+                std::ptr::addr_of!(request) as u64,
+                2,
+            )
+        };
         // A failed transaction is marked with the value at this global.
         let invalid = mem::read_u32(self.base + 0x0AB3CD80).unwrap_or(0);
         *transaction != invalid
@@ -8158,11 +8264,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 let mut h = holder;
                                 // SAFETY: the title's own unpin at its
                                 // fixed place, CptnMath's exact use.
-                                let unpin: unsafe extern "win64" fn(*mut u64) = unsafe {
-                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                let _ = unsafe {
+                                    super::vehguard::guarded4(
+                                        ctx.base() + TASK_UNPIN_RVA as usize,
+                                        h.as_mut_ptr() as usize as u64,
+                                        0,
+                                        0,
+                                        0,
+                                    )
                                 };
-                                // SAFETY: as above.
-                                unsafe { unpin(h.as_mut_ptr()) };
                                 let err =
                                     u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
                                 let ped = [
@@ -8205,12 +8315,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // CptnMath's MODEL_OUTFITS call: the title's own accessor, run
         // here as their gamethread call does — the table is the game's
         // data, the reads go through the crash-proof memory layer.
-        let f: unsafe extern "win64" fn(u64, u64) -> u64 =
-            unsafe { std::mem::transmute(self.base + MODEL_OUTFITS_RVA as usize) };
         // SAFETY: CptnMath's exact call shape, in production in their
-        // dress_default; a wrong answer reads as an empty table below,
-        // which is an error string rather than a crash.
-        let table = unsafe { f(model, 0) } as usize;
+        // dress_default, behind the vehguard; a wrong answer reads as an
+        // empty table below, which is an error string rather than a crash.
+        let table = unsafe { super::vehguard::guarded4(self.base + MODEL_OUTFITS_RVA as usize, model, 0, 0, 0) }
+            as usize;
         if table == 0 {
             return Err("the model answers no outfit table".into());
         }
@@ -8245,10 +8354,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let mut holder = [0u64; 4];
                 // SAFETY: the title's own pin at its fixed place,
                 // CptnMath's exact use; the holder outlives the call.
-                let pin: unsafe extern "win64" fn(*mut u64, u64) =
-                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
-                // SAFETY: as above.
-                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                // The title's own pin inside the vehguard — a task the
+                // title reaped between the create and here is a failed
+                // answer, never a crash (Kerosene's SEH contract).
+                let _ = unsafe {
+                    super::vehguard::guarded4(
+                        ctx.base() + TASK_PIN_RVA as usize,
+                        holder.as_mut_ptr() as usize as u64,
+                        task as u64,
+                        0,
+                        0,
+                    )
+                };
                 if holder[0] as u32 == 0 {
                     return Err("could not hold the outfit task".to_string());
                 }
@@ -8372,11 +8489,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 // SAFETY: the title's own unpin at its
                                 // fixed place, released only once the
                                 // task is done.
-                                let unpin: unsafe extern "win64" fn(*mut u64, usize) = unsafe {
-                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                let _ = unsafe {
+                                    super::vehguard::guarded4(
+                                        ctx.base() + TASK_UNPIN_RVA as usize,
+                                        h.as_mut_ptr() as usize as u64,
+                                        0,
+                                        0,
+                                        0,
+                                    )
                                 };
-                                // SAFETY: as above.
-                                unsafe { unpin(h.as_mut_ptr(), 0) };
                                 let err =
                                     u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
                                 let o = [
@@ -8415,6 +8536,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// rain needs: `exact` drops the golden-angle ring and the ground
     /// snap — the ped is made at `p` itself, the rain's own heading.
     fn post_ped_spawn_at(model: u64, i: usize, p: [f32; 3], frame: u64, kind: u8, restore: bool, exact: bool) {
+        if !valid_pos(p) {
+            log("create: a ped spawn was dropped — the position is not finite or out of the world");
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(PED_TASK), move |ctx| {
             let result = (|| {
@@ -8434,7 +8559,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     let a = i as f32 * 2.399_963;
                     let r = 3.0 + (i as f32).sqrt();
                     let (x, y) = (p[0] + r * a.cos(), p[1] + r * a.sin());
-                    let heading = a.to_degrees() + 90.0;
+                    // Rotations are radians on this build (the spooner's notes).
+                    let heading = a + std::f32::consts::FRAC_PI_2;
                     let xy0 = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
                     let mut ground = [0u64; 2];
                     let mut normal = [0u64; 2];
@@ -8456,17 +8582,23 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     (x, y, heading, z)
                 };
                 let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
-                // CptnMath's exact cell list.
+                // The game's own calls, as Kerosene's spawn.cpp and
+                // chiev-vi's trainer both write them: model, position,
+                // heading, true, false, true, (unread), the per-call
+                // cell (0 works), the magic the title passes (its own
+                // constant, -15793149 as u32), true, the empty entity
+                // pair, the token last.
                 let cells = [
                     model,
                     xy,
                     u64::from(z.to_bits()),
                     u64::from(heading.to_bits()),
+                    1,
                     0,
                     1,
                     0,
                     0,
-                    0,
+                    0xFF0F_0403,
                     1,
                     0,
                     0,
@@ -8482,10 +8614,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let mut holder = [0u64; 4];
                 // SAFETY: the title's own pin at its fixed place,
                 // CptnMath's exact use; the holder outlives the call.
-                let pin: unsafe extern "win64" fn(*mut u64, u64) =
-                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
-                // SAFETY: as above.
-                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                // The title's own pin inside the vehguard — a task the
+                // title reaped between the create and here is a failed
+                // answer, never a crash (Kerosene's SEH contract).
+                let _ = unsafe {
+                    super::vehguard::guarded4(
+                        ctx.base() + TASK_PIN_RVA as usize,
+                        holder.as_mut_ptr() as usize as u64,
+                        task as u64,
+                        0,
+                        0,
+                    )
+                };
                 if holder[0] as u32 == 0 {
                     return Err("could not hold the task".to_string());
                 }
@@ -9321,19 +9461,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let at = self.base + rva;
             at >= self.base && at < self.base + self.size
         };
-        let owner: Option<unsafe extern "win64" fn(usize) -> usize> =
-            in_image(ENT_SCRIPT_OWNER_RVA)
-                .then(|| unsafe { std::mem::transmute(self.base + ENT_SCRIPT_OWNER_RVA) });
-        let nonrand: Option<unsafe extern "win64" fn(u32) -> u64> = in_image(VEH_NONRAND_OCC_RVA)
-            .then(|| unsafe { std::mem::transmute(self.base + VEH_NONRAND_OCC_RVA) });
-        let veh_delete: Option<unsafe extern "win64" fn(usize, u64)> = in_image(VEH_DELETE_RVA)
-            .then(|| unsafe { std::mem::transmute(self.base + VEH_DELETE_RVA) });
-        let can_delete: Option<
-            unsafe extern "win64" fn(usize, u64, u64, u64, u64, u64, u64) -> u64,
-        > = in_image(PED_CAN_DELETE_RVA)
-            .then(|| unsafe { std::mem::transmute(self.base + PED_CAN_DELETE_RVA) });
-        let ped_delete: Option<unsafe extern "win64" fn(usize, u64)> = in_image(PED_DELETE_RVA)
-            .then(|| unsafe { std::mem::transmute(self.base + PED_DELETE_RVA) });
+        // The addresses alone: every call goes through the vehguard,
+        // the title's own delete paths faulting on the port's entities
+        // was the sweep's crash.
+        let owner: Option<usize> =
+            in_image(ENT_SCRIPT_OWNER_RVA).then(|| self.base + ENT_SCRIPT_OWNER_RVA);
+        let nonrand: Option<usize> = in_image(VEH_NONRAND_OCC_RVA).then(|| self.base + VEH_NONRAND_OCC_RVA);
+        let veh_delete: Option<usize> = in_image(VEH_DELETE_RVA).then(|| self.base + VEH_DELETE_RVA);
+        let can_delete: Option<usize> = in_image(PED_CAN_DELETE_RVA).then(|| self.base + PED_CAN_DELETE_RVA);
+        let ped_delete: Option<usize> = in_image(PED_DELETE_RVA).then(|| self.base + PED_DELETE_RVA);
         const MASK: u32 = 0x1FFFF;
         // The rejection counts per gate, logged at the end: a sweep that
         // deletes nothing says exactly which filter ate every entity.
@@ -9395,8 +9531,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // occupancy — the table's two guards.
                 if let Some(f) = owner
                     // SAFETY: the title's own function on a live pool
-                    // entity that passed every check above.
-                    && unsafe { f(entity) } != 0
+                    // entity that passed every check above, behind the vehguard.
+                    && unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) } != 0
                 {
                     *gate_owner += 1;
                     continue;
@@ -9404,7 +9540,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 if is_vehicle
                     && let (Some(f), Some(slot_id)) = (nonrand, mem::read_u32(entity + 0x9C))
                     // SAFETY: as above; the occupancy word's reader.
-                    && (unsafe { f(slot_id) } & 0xFF) != 0
+                    && (unsafe { super::vehguard::guarded4(f, u64::from(slot_id), 0, 0, 0) } & 0xFF) != 0
                 {
                     continue;
                 }
@@ -9420,8 +9556,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         }
                     }
                     if let Some(f) = veh_delete {
-                        // SAFETY: as above; the table's delete(entity, 0).
-                        unsafe { f(entity, 0) };
+                        // SAFETY: as above, behind the vehguard; the
+                        // table's delete(entity, 0).
+                        unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) };
                         done += 1;
                     }
                 } else {
@@ -9441,9 +9578,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                     let ok = match can_delete {
                         Some(f) => {
-                            // SAFETY: as above; the table's
-                            // can_delete(entity, 0, 0, 0, 0, 0, 0).
-                            (unsafe { f(entity, 0, 0, 0, 0, 0, 0) } & 0xFF) != 0
+                            // SAFETY: as above, behind the vehguard; the
+                            // table's can_delete(entity, 0, 0, 0, 0, 0, 0).
+                            (unsafe {
+                                super::vehguard::guarded10(f, entity as u64, 0, 0, 0, [0; 6])
+                            } & 0xFF) != 0
                         }
                         None => true,
                     };
@@ -9452,8 +9591,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         continue;
                     }
                     if let Some(f) = ped_delete {
-                        // SAFETY: as above; the table's delete(entity, 0).
-                        unsafe { f(entity, 0) };
+                        // SAFETY: as above, behind the vehguard; the
+                        // table's delete(entity, 0).
+                        unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) };
                         done += 1;
                     }
                 }
@@ -9654,14 +9794,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         let rot = unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }.ok()?;
         // The vectors pack two floats to a cell — x low, y high in the
         // first, z low in the second — the freecam's proven layout.
-        // The forward is the freecam's own math.
         let rotation = [rot[0] as u32, (rot[0] >> 32) as u32, rot[1] as u32].map(f32::from_bits);
-        let (pitch, yaw) = (rotation[0].to_radians(), rotation[2].to_radians());
-        let dir = [
-            yaw.sin() * pitch.cos(),
-            yaw.cos() * pitch.cos(),
-            pitch.sin(),
-        ];
+        // Kerosene's exact conversion (their dirFrom), the units learned
+        // at runtime — the aim of every sandbox toy depends on it.
+        let dir = rot_to_dir(rotation);
         Some((
             [
                 f32::from_bits(pos[0] as u32),
@@ -9670,6 +9806,70 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             ],
             dir,
         ))
+    }
+
+    /// Kerosene's rotation-units lesson, learned live: the camera's own
+    /// rotation tells degrees from radians when the direction it gives
+    /// is compared against the real one to the player. Twelve votes
+    /// with a four-to-one majority settle it; until then degrees are
+    /// assumed (GTA's historic units), as Kerosene does.
+    unsafe fn learn_rot_units(&self) {
+        if ROT_UNITS.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let rendering = unsafe { self.native(IS_GAMEPLAY_CAM_RENDERING, &[]) }
+            .is_ok_and(|r| r[0] != 0);
+        if !rendering {
+            return;
+        }
+        let (Some(cam), Some(rot), Some((me, tgt0))) = (
+            unsafe { self.native(GET_GAMEPLAY_CAM_COORD, &[]) }.ok(),
+            unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }.ok(),
+            unsafe { self.sbx_me() },
+        ) else {
+            return;
+        };
+        let _ = me;
+        let c = [
+            f32::from_bits(cam[0] as u32),
+            f32::from_bits((cam[0] >> 32) as u32),
+            f32::from_bits(cam[1] as u32),
+        ];
+        let rotation = [rot[0] as u32, (rot[0] >> 32) as u32, rot[1] as u32].map(f32::from_bits);
+        if !rotation.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let tgt = [tgt0[0], tgt0[1], tgt0[2] + 0.4];
+        let d = {
+            let v = [tgt[0] - c[0], tgt[1] - c[1], tgt[2] - c[2]];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l < 1.0e-5 {
+                return;
+            }
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let dd = dot(dir_from(rotation, true), d);
+        let dr = dot(dir_from(rotation, false), d);
+        if (dd - dr).abs() < 0.4 {
+            return;
+        }
+        if dd > 0.8 && dd > dr {
+            ROT_DEG_VOTES.fetch_add(1, Ordering::Relaxed);
+        }
+        if dr > 0.8 && dr > dd {
+            ROT_RAD_VOTES.fetch_add(1, Ordering::Relaxed);
+        }
+        let deg = ROT_DEG_VOTES.load(Ordering::Relaxed);
+        let rad = ROT_RAD_VOTES.load(Ordering::Relaxed);
+        if deg >= 12 && deg > rad * 4 {
+            ROT_UNITS.store(1, Ordering::Relaxed);
+            log("sandbox: the camera's rotations are degrees");
+        }
+        if rad >= 12 && rad > deg * 4 {
+            ROT_UNITS.store(2, Ordering::Relaxed);
+            log("sandbox: the camera's rotations are radians");
+        }
     }
 
     /// The line-of-sight probe (Kerosene's probe): where the line first
@@ -9758,6 +9958,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // the natives and the pools as the ticks above use them; the
         // per-call contracts are the comments inside.
         unsafe {
+            // The rotation-units lesson first: every aim below depends
+            // on it, and it settles within the first seconds of play.
+            unsafe { self.learn_rot_units() };
             // ---- one-shots ----
             if SBX_SHOCKWAVE_ARMED.swap(false, Ordering::Relaxed) {
                 if let Some((h, at)) = self.sbx_me() {
@@ -9945,22 +10148,61 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
             }
             // ---- Fire Trail / Ignition Touch ----
-            if SBX_FIRETRAIL.load(Ordering::Relaxed) && frame.is_multiple_of(8) {
-                if let Some((h, at)) = self.sbx_me() {
-                    let _ = h;
-                    // SAFETY: as above; a script fire behind, one child,
-                    // not a gas fire.
+            {
+                // The trail's bookkeeping runs whether or not it is on:
+                // the fires outlive the toggle and must be put out.
+                let on = SBX_FIRETRAIL.load(Ordering::Relaxed);
+                let mut fires = FIRE_TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+                // Eight seconds each (thirty frames a second here).
+                let mut expired = Vec::new();
+                fires.retain(|&(pos, born)| {
+                    if frame.wrapping_sub(born) > 240 || !on {
+                        expired.push(pos);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for pos in expired {
+                    let xy = u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32);
                     let _ = unsafe {
-                        self.native(
-                            START_SCRIPT_FIRE,
-                            &[
-                                u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32),
-                                u64::from(at[2].to_bits()),
-                                1,
-                                0,
-                            ],
-                        )
+                        self.native(STOP_FIRE_IN_RANGE, &[xy, u64::from(pos[2].to_bits()), u64::from(1.0f32.to_bits())])
                     };
+                }
+                if on && frame.is_multiple_of(8) {
+                    if let Some((h, at)) = self.sbx_me() {
+                        let _ = h;
+                        // SAFETY: as above; a script fire behind, one child,
+                        // not a gas fire.
+                        // Kerosene's exact call (their fire trail): the
+                        // position, the incendiary rounds' strength, the
+                        // unused cell, the scale, not a gas fire — six
+                        // cells, the native's own arity; the old four
+                        // shifted every argument after the position.
+                        let made = unsafe {
+                            self.native(
+                                START_SCRIPT_FIRE,
+                                &[
+                                    u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32),
+                                    u64::from(at[2].to_bits()),
+                                    u64::from(25.0f32.to_bits()),
+                                    0,
+                                    u64::from(1.0f32.to_bits()),
+                                    0,
+                                ],
+                            )
+                        };
+                        if made.is_ok() && valid_pos(at) {
+                            fires.push((at, frame));
+                            while fires.len() > 30 {
+                                let (pos, _) = fires.remove(0);
+                                let xy = u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32);
+                                let _ = unsafe {
+                                    self.native(STOP_FIRE_IN_RANGE, &[xy, u64::from(pos[2].to_bits()), u64::from(1.0f32.to_bits())])
+                                };
+                            }
+                        }
+                    }
                 }
             }
             if SBX_IGNITION.load(Ordering::Relaxed) && frame.is_multiple_of(10) {
@@ -9971,7 +10213,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         let lit = unsafe { self.native(IS_ENTITY_ON_FIRE, &[e[0], e[1]]) }
                             .is_ok_and(|r| r[0] != 0);
                         if !lit {
-                            let _ = unsafe { self.native(START_ENTITY_FIRE, &[e[0], e[1], 0, 0]) };
+                            // Five cells — entity, scale, the two
+                            // flags the native reads past them.
+                            let _ = unsafe { self.native(START_ENTITY_FIRE, &[e[0], e[1], u64::from(1.0f32.to_bits()), 0, 0]) };
                         }
                     }
                 }
@@ -10025,6 +10269,20 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         unsafe {
             let state = VSHOP_PAINT_STATE.load(Ordering::Relaxed);
             if state == 0 {
+                // The probe is off on this runtime: a thousand rapid-fire
+                // colour-reader natives on the port's translated item
+                // database killed the game within frames of the first
+                // pass, every session, guard or no guard — the failures
+                // are not clean faults the vehguard can catch but the
+                // runtime's own state breaking under the hammering.
+                // The picker keeps what it can do without the catalog.
+                if crate::vehshop::OPENED.load(Ordering::Relaxed) {
+                    VSHOP_PAINT_STATE.store((-1i64) as u64, Ordering::Relaxed);
+                    log("mod shop: the paint probe is off on this runtime — RGB matching unavailable");
+                    return;
+                }
+                return;
+                #[allow(unreachable_code)]
                 // Start: the candidates are the catalog's paint-slotted
                 // items plus whatever the trait table calls a paint.
                 VSHOP_PAINT_STATE.store(1, Ordering::Relaxed);
@@ -10217,6 +10475,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// high half, the position across two cells, the heading, the
     /// 0x10100 flags, -1.0 high in the eleventh, the token last.
     fn post_vehicle_spawn(&self, key: u64, pos: [f32; 3], heading: f32, frame: u64, kind: u8, aim: [f32; 3], speed: f32) {
+        if !valid_pos(pos) || !heading.is_finite() || !speed.is_finite() {
+            log("create: a vehicle spawn was dropped — position, heading or speed not finite");
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(VEHICLE_TASK), move |ctx| {
             let result = (|| {
@@ -10254,10 +10516,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let mut holder = [0u64; 4];
                 // SAFETY: the title's own pin at its fixed place, the
                 // same use as the other creations; the holder outlives it.
-                let pin: unsafe extern "win64" fn(*mut u64, u64) =
-                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
-                // SAFETY: as above.
-                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                // The title's own pin inside the vehguard — a task the
+                // title reaped between the create and here is a failed
+                // answer, never a crash (Kerosene's SEH contract).
+                let _ = unsafe {
+                    super::vehguard::guarded4(
+                        ctx.base() + TASK_PIN_RVA as usize,
+                        holder.as_mut_ptr() as usize as u64,
+                        task as u64,
+                        0,
+                        0,
+                    )
+                };
                 if holder[0] as u32 == 0 {
                     return Err("could not hold the vehicle task".to_string());
                 }
@@ -10429,11 +10699,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 let mut h = holder;
                                 // SAFETY: the title's own unpin, released
                                 // only once the task is done.
-                                let unpin: unsafe extern "win64" fn(*mut u64, usize) = unsafe {
-                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                let _ = unsafe {
+                                    super::vehguard::guarded4(
+                                        ctx.base() + TASK_UNPIN_RVA as usize,
+                                        h.as_mut_ptr() as usize as u64,
+                                        0,
+                                        0,
+                                        0,
+                                    )
                                 };
-                                // SAFETY: as above.
-                                unsafe { unpin(h.as_mut_ptr(), 0) };
                                 let err =
                                     u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
                                 let o = [
@@ -10465,6 +10739,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     }
 
     fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64, kind: u8) {
+        if !valid_pos(pos) {
+            log(&format!(
+                "create: an object spawn was dropped — the position is not finite or out of the world ({:.1}, {:.1}, {:.1})",
+                pos[0], pos[1], pos[2]
+            ));
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(OBJECT_TASK), move |ctx| {
             let result = (|| {
@@ -10501,10 +10782,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let mut holder = [0u64; 4];
                 // SAFETY: the title's own pin at its fixed place, the
                 // same use as the ped spawns; the holder outlives it.
-                let pin: unsafe extern "win64" fn(*mut u64, u64) =
-                    unsafe { std::mem::transmute(ctx.base() + TASK_PIN_RVA as usize) };
-                // SAFETY: as above.
-                unsafe { pin(holder.as_mut_ptr(), task as u64) };
+                // The title's own pin inside the vehguard — a task the
+                // title reaped between the create and here is a failed
+                // answer, never a crash (Kerosene's SEH contract).
+                let _ = unsafe {
+                    super::vehguard::guarded4(
+                        ctx.base() + TASK_PIN_RVA as usize,
+                        holder.as_mut_ptr() as usize as u64,
+                        task as u64,
+                        0,
+                        0,
+                    )
+                };
                 if holder[0] as u32 == 0 {
                     return Err("could not hold the object task".to_string());
                 }
@@ -10647,11 +10936,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 let mut h = holder;
                                 // SAFETY: the title's own unpin, released
                                 // only once the task is done.
-                                let unpin: unsafe extern "win64" fn(*mut u64, usize) = unsafe {
-                                    std::mem::transmute(ctx.base() + TASK_UNPIN_RVA as usize)
+                                let _ = unsafe {
+                                    super::vehguard::guarded4(
+                                        ctx.base() + TASK_UNPIN_RVA as usize,
+                                        h.as_mut_ptr() as usize as u64,
+                                        0,
+                                        0,
+                                        0,
+                                    )
                                 };
-                                // SAFETY: as above.
-                                unsafe { unpin(h.as_mut_ptr(), 0) };
                                 let err =
                                     u64::from_le_bytes(q[0x20..0x28].try_into().unwrap_or([0; 8]));
                                 let o = [
@@ -10857,6 +11150,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     unsafe fn spooner_delete(&self, obj: [u64; 2]) {
         // SAFETY: forwarded from the tick's contract.
         unsafe {
+            // The world clears entities on its own — deleting a pair the
+            // world already reaped is the native's worst input, so the
+            // existence is asked first (Kerosene's discipline).
+            let there = self
+                .native(DOES_ENTITY_EXIST, &[obj[0], obj[1]])
+                .is_ok_and(|r| r[0] != 0);
+            if !there {
+                return;
+            }
             let mut gone = obj;
             let _ = self.native(
                 DELETE_ENTITY_NATIVE,
@@ -10965,7 +11267,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
             }
             // ---- the paint catalog, a few hundred probes a frame ----
-            if frame.is_multiple_of(2) {
+            // Only once the mod shop has been opened: by itself at the
+            // trainer's wake the probe hammered the title's natives in
+            // the game's fragile first minute — the crash the sessions
+            // showed right after "candidates to probe".
+            if frame.is_multiple_of(2) && crate::vehshop::OPENED.load(Ordering::Relaxed) {
                 self.vshop_paint_tick();
             }
             // ---- the paint asks ----
@@ -11520,7 +11826,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 dot3(d, d) < 8.0 * 8.0
             });
             if near_wreck {
-                let _ = unsafe { self.native(EXPLODE_VEHICLE, &[e[0], e[1], 1, 0]) };
+                // Six cells — vehicle, audible, invisible, the
+                // instigator entity pair the native reads last.
+                let _ = unsafe { self.native(EXPLODE_VEHICLE, &[e[0], e[1], 1, 0, 0, 0]) };
                 log("sandbox: chain explosion");
             }
         }
@@ -11550,7 +11858,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             .map(|r| r[0])
                             .unwrap_or(0);
                         if hp_now < hp && hp_now <= 10 {
-                            let _ = unsafe { self.native(SET_ENTITY_HEALTH, &[a, b, hp, 0, 0]) };
+                            // Seven cells — entity, the health, the
+                            // instigator entity (empty), two bools.
+                            let _ = unsafe { self.native(SET_ENTITY_HEALTH, &[a, b, hp, 0, 0, 0, 0]) };
                         }
                         keep.push((a, b, hp, up));
                     } else if alive {
@@ -11578,9 +11888,48 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 return;
             }
             LAST_SHOT_FRAME.store(frame, Ordering::Relaxed);
-            let Some((at, ent)) = (unsafe { self.sbx_camera_hit(300.0) }) else {
-                return;
+            // Kerosene's order: the camera's own line first — a probe
+            // that found nothing is not a miss of the shot. Modes that
+            // only need the way you look (money, vehicle) fire at the
+            // sky too: the impact falls back forty metres out.
+            let hit = unsafe { self.sbx_camera_hit(300.0) };
+            let (at, probe_ent) = match hit {
+                Some((at, ent)) => (at, ent),
+                None => {
+                    let Some((cam, fwd)) = (unsafe { self.sbx_cam() }) else {
+                        return;
+                    };
+                    (
+                        [
+                            cam[0] + fwd[0] * 40.0,
+                            cam[1] + fwd[1] * 40.0,
+                            cam[2] + fwd[2] * 40.0,
+                        ],
+                        [0, 0],
+                    )
+                }
             };
+            // Kerosene's shotEntity: the probe's miss falls back to
+            // the entity the aim itself is on — a probe that found sky
+            // or a wall behind the target is not a miss of the target.
+            let mut ent = probe_ent;
+            if ent[0] == 0 && mode != 5 && mode != 8 {
+                let aimed = unsafe {
+                    let player = self.native(GET_PLAYER_INDEX, &[]).ok();
+                    let mut buf = [0u64; 2];
+                    let ok = player.is_some_and(|player| {
+                        self.native(
+                            GET_ENTITY_FREE_AIMING_AT,
+                            &[player[0], buf.as_mut_ptr() as u64],
+                        )
+                        .is_ok_and(|r| r[0] != 0)
+                    });
+                    if ok && buf[0] != 0 { Some(buf) } else { None }
+                };
+                if let Some(found) = aimed {
+                    ent = found;
+                }
+            }
             // The money gun only needs the spot — the other guns need
             // the thing the shot hit.
             if ent[0] == 0 && mode != 5 && mode != 8 {
@@ -11746,7 +12095,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 seen.clear();
                 return;
             }
-            if !frame.is_multiple_of(60) {
+            if !frame.is_multiple_of(24) {
                 return;
             }
             let Some((me, mine)) = self.sbx_me() else {
@@ -12334,14 +12683,21 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if offset.abs() < 0.01 {
                 return true;
             }
+            // The originals are captured in one read of the whole
+            // array — thousands of little reads held the script thread
+            // for tens of milliseconds once, the freeze the game showed.
+            let Some(block) = mem::read_vec(quads, count * 0x2C) else {
+                return false;
+            };
             let mut originals = vec![0f32; count];
             for i in 0..count {
-                let Some(z) = mem::read_vec(quads + i * 0x2C + 0x18, 4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                else {
-                    return false;
-                };
-                originals[i] = z;
+                let at = i * 0x2C + 0x18;
+                originals[i] = f32::from_le_bytes([
+                    block[at],
+                    block[at + 1],
+                    block[at + 2],
+                    block[at + 3],
+                ]);
             }
             kept.0 = quads;
             kept.1 = count;
@@ -12350,54 +12706,67 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         if kept.2.len() != count {
             return false;
         }
+        // The write-back is the same single block: the heights shifted
+        // in a local copy, the array written in one pass.
+        let Some(mut block) = mem::read_vec(quads, count * 0x2C) else {
+            return false;
+        };
         for i in 0..count {
             let z = kept.2[i];
             if !z.is_finite() {
                 continue;
             }
-            if !mem::write(quads + i * 0x2C + 0x18, &(z + offset).to_le_bytes()) {
-                return false;
-            }
+            let at = i * 0x2C + 0x18;
+            block[at..at + 4].copy_from_slice(&(z + offset).to_le_bytes());
         }
-        // The height cells the waves and the floating read: same shift.
+        if !mem::write(quads, &block) {
+            return false;
+        }
+        // The height cells the waves and the floating read: same shift —
+        // one block read, one block write, the freeze the thousands of
+        // little accesses made is the lesson.
         let cells = wm + 0x138;
+        let Some(cellblock) = mem::read_vec(cells, WATER_CELLS * 12) else {
+            return false;
+        };
+        let mut out = cellblock.clone();
         for c in 0..WATER_CELLS {
-            let base = cells + c * 12;
-            let Some(flags) = mem::read_vec(base + 8, 2) else {
-                continue;
-            };
-            if i16::from_le_bytes([flags[0], flags[1]]) <= 0 {
+            let base = c * 12;
+            let flags = [cellblock[base + 8], cellblock[base + 9]];
+            if i16::from_le_bytes(flags) <= 0 {
                 continue;
             }
             let mut cellz = SEA_CELLZ.lock().unwrap_or_else(|e| e.into_inner());
             if cellz.0 != wm {
-                // The cells' originals, once per manager.
+                // The cells' originals, once per manager, from the same
+                // block the write below uses.
                 let mut z0 = Vec::with_capacity(WATER_CELLS);
                 let mut z1 = Vec::with_capacity(WATER_CELLS);
-                let mut okc = true;
                 for cc in 0..WATER_CELLS {
-                    let b = cells + cc * 12;
-                    match (mem::read_vec(b, 4), mem::read_vec(b + 4, 4)) {
-                        (Some(a), Some(bb)) => {
-                            z0.push(f32::from_le_bytes([a[0], a[1], a[2], a[3]]));
-                            z1.push(f32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]]));
-                        }
-                        _ => {
-                            okc = false;
-                            break;
-                        }
-                    }
-                }
-                if !okc {
-                    return false;
+                    let b = cc * 12;
+                    z0.push(f32::from_le_bytes([
+                        cellblock[b],
+                        cellblock[b + 1],
+                        cellblock[b + 2],
+                        cellblock[b + 3],
+                    ]));
+                    z1.push(f32::from_le_bytes([
+                        cellblock[b + 4],
+                        cellblock[b + 5],
+                        cellblock[b + 6],
+                        cellblock[b + 7],
+                    ]));
                 }
                 *cellz = (wm, z0, z1);
             }
             if cellz.0 == wm && cellz.1.len() == WATER_CELLS {
-                mem::write(base, &(cellz.1[c] + offset).to_le_bytes());
-                mem::write(base + 4, &(cellz.2[c] + offset).to_le_bytes());
+                out[base..base + 4].copy_from_slice(&(cellz.1[c] + offset).to_le_bytes());
+                out[base + 4..base + 8].copy_from_slice(&(cellz.2[c] + offset).to_le_bytes());
             }
             drop(cellz);
+        }
+        if out != cellblock && !mem::write(cells, &out) {
+            return false;
         }
         // The water thread picks the new heights up.
         mem::write(wm + 0xC150, &[0u8]);
@@ -12427,6 +12796,69 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
         }
         mem::write(self.base + SNOW_OVERRIDE_RVA, &level.to_le_bytes())
+    }
+
+    /// chiev-vi's time-mode flag, written when the time scale has to
+    /// pass 1.0: the title clamps the scale at normal speed otherwise
+    /// (their VI_TIME_SCALE_MAX_MODE, the reader validated byte for
+    /// byte first). false when the write could not be made.
+    unsafe fn time_mode_write(&self, on: bool) -> bool {
+        // The state word carries the find: 0 unchecked, 2 hopeless,
+        // otherwise 10 + 0x8000 + the reader's shift — the port moves
+        // whole blocks while keeping the bytes, so the reference
+        // reader is looked for in a window around 1.0.2.1's spot and
+        // the flag moves with the same shift.
+        let rva = match TIME_MODE_STATE.load(Ordering::Relaxed) {
+            2 => return false,
+            0 => {
+                let at_spot = mem::read_vec(self.base + TIME_MODE_READER_RVA, TIME_MODE_READER_BYTES.len())
+                    .is_some_and(|bytes| bytes == TIME_MODE_READER_BYTES);
+                if at_spot {
+                    TIME_MODE_STATE.store(10 + 0x8000, Ordering::Relaxed);
+                    TIME_MODE_RVA
+                } else {
+                    let window = 0x1_0000usize;
+                    let start = TIME_MODE_READER_RVA.saturating_sub(window / 2);
+                    let hay = mem::read_vec(self.base + start, window);
+                    let mut found: Option<usize> = None;
+                    let mut unique = true;
+                    if let Some(hay) = hay {
+                        for (i, w) in hay.windows(TIME_MODE_READER_BYTES.len()).enumerate() {
+                            if w == TIME_MODE_READER_BYTES {
+                                if found.is_some() {
+                                    unique = false;
+                                    break;
+                                }
+                                found = Some(i);
+                            }
+                        }
+                    }
+                    match (found, unique) {
+                        (Some(i), true) => {
+                            let shift = (start + i) as i64 - TIME_MODE_READER_RVA as i64;
+                            TIME_MODE_STATE.store((10 + 0x8000i64 + shift) as usize, Ordering::Relaxed);
+                            log(&format!("world: the time-mode reader is shifted by {shift} — following it"));
+                            (TIME_MODE_RVA as i64 + shift) as usize
+                        }
+                        _ => {
+                            TIME_MODE_STATE.store(2, Ordering::Relaxed);
+                            log("world: the time-mode flag is not where 1.0.2.1 has it — fast forward stays capped");
+                            return false;
+                        }
+                    }
+                }
+            }
+            st => {
+                let shift = st as i64 - 10 - 0x8000;
+                (TIME_MODE_RVA as i64 + shift) as usize
+            }
+        };
+        if mem::write(self.base + rva, &(on as u32).to_le_bytes()) {
+            TIME_MODE_ON.store(on, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// The weather jobs and keepers, once a frame on the game thread
@@ -13122,14 +13554,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         let Some(invalid) = mem::read_u32(self.base + 0x0AB3_CD80) else {
             return false;
         };
-        let resolve_ped: unsafe extern "win64" fn(*const u64) -> usize =
-            // SAFETY: the title's function at a verified offset of this build.
-            unsafe { std::mem::transmute(self.base + 0x0526_E340) };
-        let get_inventory: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: as above.
-            unsafe { std::mem::transmute(self.base + 0x004D_D470) };
-        // SAFETY: as above; the ped's reference is two slots.
-        let entity = unsafe { resolve_ped(ped.as_ptr()) };
+        // SAFETY: the title's functions at verified offsets of this
+        // build, behind the vehguard; the ped's reference is two slots.
+        let entity = unsafe {
+            super::vehguard::guarded4(self.base + 0x0526_E340, ped.as_ptr() as u64, 0, 0, 0)
+        } as usize;
         if entity == 0 {
             return false;
         }
@@ -13137,7 +13566,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             return false;
         };
         // SAFETY: as above.
-        let inventory = unsafe { get_inventory(entity_id) };
+        let inventory = unsafe {
+            super::vehguard::guarded4(self.base + 0x004D_D470, u64::from(entity_id), 0, 0, 0)
+        } as usize;
         if inventory == 0 {
             return false;
         }
@@ -13170,16 +13601,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         };
         let mut callback = WeaponCallbacks { slots: [0; 13] };
         let mut transaction = invalid;
-        let submit: unsafe extern "win64" fn(usize, *mut u32, *mut WeaponInventoryRequest, *mut u64) =
-            // SAFETY: as above.
-            unsafe { std::mem::transmute(self.base + 0x02EE_4C60) };
-        // SAFETY: as above; the request and callback live through the call.
+        // SAFETY: as above, behind the vehguard; the request and
+        // callback live through the call.
         unsafe {
-            submit(
-                inventory + 0x190,
-                &mut transaction,
-                &mut request,
-                callback.slots.as_mut_ptr(),
+            super::vehguard::guarded4(
+                self.base + 0x02EE_4C60,
+                (inventory + 0x190) as u64,
+                std::ptr::from_mut::<u32>(&mut transaction) as u64,
+                std::ptr::from_mut::<WeaponInventoryRequest>(&mut request) as u64,
+                callback.slots.as_mut_ptr() as u64,
             )
         };
         transaction != invalid
@@ -14088,10 +14518,20 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             struct Callbacks([usize; 12]);
             let callbacks = Callbacks([0; 12]);
             let mut status = 0i32;
-            let submit: unsafe extern "win64" fn(*mut SpawnRequest, *const usize, *mut i32) -> u32 =
-                // SAFETY: checked executable by `vehicle_spawn_ready`.
-                unsafe { std::mem::transmute(self.base + VEHICLE_SPAWN_SUBMIT_RVA) };
-            let id = unsafe { submit(&mut request, callbacks.0.as_ptr(), &mut status) };
+            // The submit inside the vehguard: the request is a layout
+            // the title's worker reads, and a worker-side shape that is
+            // not what the port expects faults in the title's own code —
+            // a refused spawn, never a crash (Kerosene's SEH contract).
+            let submit_at = self.base + VEHICLE_SPAWN_SUBMIT_RVA as usize;
+            let id = unsafe {
+                super::vehguard::guarded4(
+                    submit_at,
+                    std::ptr::addr_of_mut!(request) as usize as u64,
+                    callbacks.0.as_ptr() as usize as u64,
+                    std::ptr::addr_of_mut!(status) as usize as u64,
+                    0,
+                ) as u32
+            };
             if status == 1 && id == u32::MAX {
                 job.next_poll = frame + RETRY;
                 return SpawnStep::Active(job);
@@ -14157,6 +14597,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             &[job.ped[0], job.ped[1], guid[0], guid[1], (-1i64) as u64],
                         )
                     };
+                    // Kerosene's lesson: the warp does not always take
+                    // on the first frame — the retries run with the
+                    // wakes while the vehicle settles.
+                    SPAWN_SEAT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((frame + 6, guid, 6));
                 }
                 // SAFETY: as above; MODEL_RELEASE takes the key alone.
                 let _ = unsafe { self.native(MODEL_RELEASE, &[job.model]) };
@@ -14227,11 +14674,12 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         if !ok {
             return None;
         }
-        let resolve_entity: unsafe extern "win64" fn(*const u64) -> usize =
-            // SAFETY: byte-verified above, on this build, and called on the title's thread.
-            unsafe { std::mem::transmute(self.base + ENTITY_FROM_GUID_RVA) };
-        // SAFETY: `vehicle` lives for the call and is the natives' reference shape.
-        let entity = unsafe { resolve_entity(vehicle.as_ptr()) };
+        // SAFETY: byte-verified above, on this build, called on the
+        // title's thread behind the vehguard; `vehicle` lives for the
+        // call and is the natives' reference shape.
+        let entity = unsafe {
+            super::vehguard::guarded4(self.base + ENTITY_FROM_GUID_RVA, vehicle.as_ptr() as u64, 0, 0, 0)
+        } as usize;
         if entity < 0x1_0000 {
             return None;
         }
@@ -14257,11 +14705,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // SAFETY: as above; same-frame vehicle reference.
         let (_, entity_id) = unsafe { self.vehicle_entity(vehicle) }?;
-        let powertrain_of: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: byte-verified above, on this build, with the entity id it expects.
-            unsafe { std::mem::transmute(self.base + POWERTRAIN_COMP_RVA) };
-        // SAFETY: as above.
-        let comp = unsafe { powertrain_of(entity_id) };
+        // SAFETY: byte-verified above, on this build, with the entity id
+        // it expects — behind the vehguard.
+        let comp = unsafe {
+            super::vehguard::guarded4(self.base + POWERTRAIN_COMP_RVA, u64::from(entity_id), 0, 0, 0)
+        } as usize;
         (comp >= 0x1_0000).then_some(comp)
     }
 
@@ -14309,11 +14757,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // SAFETY: as above; same-frame vehicle reference.
         let (_, entity_id) = unsafe { self.vehicle_entity(vehicle) }?;
-        let engine_of: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: byte-verified above, on this build, with the entity id it expects.
-            unsafe { std::mem::transmute(self.base + ENGINE_COMP_RVA) };
-        // SAFETY: as above.
-        let comp = unsafe { engine_of(entity_id) };
+        // SAFETY: byte-verified above, on this build, with the entity id
+        // it expects — behind the vehguard.
+        let comp = unsafe {
+            super::vehguard::guarded4(self.base + ENGINE_COMP_RVA, u64::from(entity_id), 0, 0, 0)
+        } as usize;
         if comp < 0x1_0000 {
             return None;
         }
@@ -14366,11 +14814,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         #[repr(align(16))]
         struct Out([u64; 2]);
         let mut out = Out([0; 2]);
-        let guid: unsafe extern "win64" fn(usize, *mut u64, i32) =
-            // SAFETY: checked executable by `vehicle_spawn_ready`.
-            unsafe { std::mem::transmute(self.base + ENTITY_GUID_RVA) };
-        // SAFETY: the title's own function on a live pool entity.
-        unsafe { guid(entity, out.0.as_mut_ptr(), 2) };
+        // SAFETY: checked executable by `vehicle_spawn_ready`; the
+        // title's own function on a live pool entity, behind the vehguard.
+        unsafe {
+            super::vehguard::guarded4(self.base + ENTITY_GUID_RVA, entity as u64, out.0.as_mut_ptr() as u64, 2, 0)
+        };
         out.0
     }
 
@@ -15928,6 +16376,21 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             // SAFETY: as above; SET_TIME_SCALE's 1.0, then the weapon
             // tick's off path restores the modifier it set.
             let _ = unsafe { self.native(SET_TIME_SCALE, &[F1]) };
+            if TIME_MODE_ON.load(Ordering::Relaxed) {
+                unsafe { self.time_mode_write(false) };
+            }
+            // The fire trail's leftovers: the bookkeeping stops with
+            // us, and unextinguished script fires are the engine's
+            // problem for the rest of the session.
+            {
+                let mut fires = FIRE_TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+                for (pos, _) in fires.drain(..) {
+                    let xy = u64::from(pos[0].to_bits()) | (u64::from(pos[1].to_bits()) << 32);
+                    let _ = unsafe {
+                        self.native(STOP_FIRE_IN_RANGE, &[xy, u64::from(pos[2].to_bits()), u64::from(4.0f32.to_bits())])
+                    };
+                }
+            }
             unsafe { self.weapon_dmg_tick(frame) };
             // Vehicle spawn cleanup is one-shot and only changes live state.
             *CLOCK_FREEZE.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -16059,6 +16522,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // SAFETY: as above; SET_TIME_SCALE's float slot.
                 let _ = unsafe { self.native(SET_TIME_SCALE, &[rate.to_bits() as u64]) };
             }
+            // Past 1.0 the title clamps the scale unless its time-mode
+            // flag is up (chiev-vi's max mode); back at or under normal
+            // speed the flag is the title's again.
+            if rate > 1.001 && !TIME_MODE_ON.load(Ordering::Relaxed) {
+                unsafe { self.time_mode_write(true) };
+            } else if rate <= 1.001 && TIME_MODE_ON.load(Ordering::Relaxed) {
+                unsafe { self.time_mode_write(false) };
+            }
         });
         // The cash and bank locks (Kerosene's Lock Cash / Lock BuckMe):
         // once a second, a balance that dropped below its pin is paid
@@ -16113,12 +16584,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         mem::read(ped + 0x9C, &mut idb);
                         let id = u32::from_le_bytes(idb);
                         // SAFETY: the verified component resolver of the
-                        // title, called on its own thread with the ped id.
+                        // title, called on its own thread with the ped id,
+                        // behind the vehguard.
                         let comp = unsafe {
-                            let f: unsafe extern "win64" fn(u32) -> usize =
-                                std::mem::transmute(self.base + PED_COMPONENT_51);
-                            f(id)
-                        };
+                            super::vehguard::guarded4(self.base + PED_COMPONENT_51, u64::from(id), 0, 0, 0)
+                        } as usize;
                         (comp >= 0x1_0000).then_some(comp + RUN_MULTIPLIER)
                     });
                     if FAST_RUN.load(Ordering::Relaxed) {
@@ -16885,11 +17355,17 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             *CLOCK_FREEZE.lock().unwrap_or_else(|e| e.into_inner())
             && let Some(set) = self.at(Site::ClockSet)
         {
-            let set: unsafe extern "win64" fn(i32, i32, i32) =
-                // SAFETY: the address of the title's function, found by its pattern.
-                unsafe { std::mem::transmute(set) };
-            // SAFETY: the title's own setter of the time of day.
-            unsafe { set(hour, minute, second) };
+            // SAFETY: the title's own setter of the time of day,
+            // behind the vehguard.
+            unsafe {
+                super::vehguard::guarded4(
+                    set,
+                    hour as u32 as u64,
+                    minute as u32 as u64,
+                    second as u32 as u64,
+                    0,
+                )
+            };
         }
         });
         // Spawns' live-state clean-up, a few seconds on each: the vehicle
@@ -17252,6 +17728,53 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     // SAFETY: as above; the wake's natives were answered
                     // before on this image.
                     unsafe { self.wake_vehicle(veh) };
+                }
+            }
+        }
+        // The spawn-inside retries: a fresh vehicle that refused the
+        // warp is asked again for a handful of frames — Kerosene waits
+        // up to twenty. A player already inside (or gone) ends the
+        // watch; a dead vehicle drops with it.
+        {
+            let due: Vec<([u64; 2], u32)> = {
+                let mut seats = SPAWN_SEAT.lock().unwrap_or_else(|e| e.into_inner());
+                let (ready, keep): (Vec<_>, Vec<_>) =
+                    seats.drain(..).partition(|(at, _, _)| frame >= *at);
+                *seats = keep;
+                ready.into_iter().map(|(_, veh, left)| (veh, left)).collect()
+            };
+            for (veh, left) in due {
+                // SAFETY: as above; every native of the retry answered
+                // before on this image.
+                unsafe {
+                let Some(me) = self.native(PLAYER_PED_ID, &[]).ok().filter(|r| r[0] != 0) else {
+                    continue;
+                };
+                let in_this = self
+                    .native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0])
+                    .map(|out| out[0] == veh[0] && out[1] == veh[1])
+                    .unwrap_or(false);
+                if in_this {
+                    continue;
+                }
+                let alive = self
+                    .native(DOES_ENTITY_EXIST, &[veh[0], veh[1]])
+                    .map(|out| out[0] != 0)
+                    .unwrap_or(false);
+                if !alive {
+                    continue;
+                }
+                // SAFETY: as above; ped, vehicle, seat -1 (driver).
+                let _ = self.native(
+                    SET_PED_INTO_VEHICLE,
+                    &[me[0], me[1], veh[0], veh[1], (-1i64) as u64],
+                );
+                if left > 1 {
+                    SPAWN_SEAT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((frame + 4, veh, left - 1));
+                }
                 }
             }
         }

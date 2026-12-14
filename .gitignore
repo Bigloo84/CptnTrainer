@@ -224,3 +224,4 @@ nul
 # The Discord developer application's id for the rich presence (local,
 # never pushed — each fork registers its own)
 **/discord-app.id
+AUDIT-3.4.1.md

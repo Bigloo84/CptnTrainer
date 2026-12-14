@@ -804,6 +804,8 @@ fn read_key(input: HANDLE) -> Result<u16, String> {
 fn is_game_exe(exe: &str) -> bool {
     let exe = exe.to_lowercase();
     exe == "victory.exe"
+        || exe == "vodka.exe"
+        || exe == "larp.exe"
         || exe.contains("scarlett")
         || exe.contains("darner")
 }

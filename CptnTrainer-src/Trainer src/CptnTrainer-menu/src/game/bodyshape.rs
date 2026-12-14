@@ -141,7 +141,9 @@ pub const CONTROLS: [Control; 36] = [
     Control { key: "neck_muscle", label: "Neck Muscle", group: 5, more: 0x97D1_11CF, less: 0, kind: 2 },
 ];
 
+#[allow(dead_code)]
 type EntityFromIdFn = unsafe extern "win64" fn(u32) -> usize;
+#[allow(dead_code)]
 type SetParamFn = unsafe extern "win64" fn(usize, u32, f32);
 
 /// One control entry of the store: its id, and its current value when
@@ -183,10 +185,9 @@ impl BodyShape {
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn entity(&self, id: u32) -> usize {
-        let f: EntityFromIdFn = unsafe { std::mem::transmute(self.base + ENTITY_FROM_ID_RVA) };
         // SAFETY: forwarded from the caller's contract; a verified title
-        // routine answering its own entity table.
-        unsafe { f(id) }
+        // routine answering its own entity table, behind the vehguard.
+        unsafe { super::vehguard::guarded4(self.base + ENTITY_FROM_ID_RVA, u64::from(id), 0, 0, 0) as usize }
     }
 
     /// Writes a control's value through the title's own setter.
@@ -195,9 +196,20 @@ impl BodyShape {
     /// On the title's thread, from the deferred call; `store` must be
     /// the live parameter store of a live ped.
     pub unsafe fn set_param(&self, store: usize, id: u32, value: f32) {
-        let f: SetParamFn = unsafe { std::mem::transmute(self.base + SET_PARAM_RVA) };
-        // SAFETY: forwarded from this function's contract.
-        unsafe { f(store, id, value) }
+        // SAFETY: forwarded from this function's contract — behind the
+        // vehguard, the float in xmm2 as the ABI puts it. The deep
+        // half's writes are the title's own setter walking a store the
+        // streaming may still rebuild: a faulted write is a no-op now,
+        // never the crash it was.
+        unsafe {
+            super::vehguard::guarded4f3(
+                self.base + SET_PARAM_RVA,
+                store as u64,
+                u64::from(id),
+                value.to_bits(),
+                0,
+            )
+        };
     }
 
     /// A component of an object by its type: six candidate slots at

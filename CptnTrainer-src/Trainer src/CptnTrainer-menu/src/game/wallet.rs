@@ -139,17 +139,32 @@ const SIGS: [(usize, [u8; 12]); 11] = [
     ),
 ];
 
+// The signatures the calls below marshal, kept as the ABI's
+// documentation — the calls themselves go through the vehguard's
+// integer slots now.
+#[allow(dead_code)]
 type ReadyFn = unsafe extern "win64" fn(u32, u64) -> u32;
+#[allow(dead_code)]
 type CurrencyDefFn = unsafe extern "win64" fn(u32) -> usize;
+#[allow(dead_code)]
 type EntityFromHandleFn = unsafe extern "win64" fn(u32) -> usize;
+#[allow(dead_code)]
 type BalanceFn = unsafe extern "win64" fn() -> i64;
+#[allow(dead_code)]
 type NewTransactionFn = unsafe extern "win64" fn(usize, u32, u8, u32) -> usize;
+#[allow(dead_code)]
 type FindSlotsFn = unsafe extern "win64" fn(usize, u32, i64, *mut SlotList, usize, usize) -> u8;
+#[allow(dead_code)]
 type MakeChangeFn = unsafe extern "win64" fn(*mut u8, u32, i64, usize, u32, u8, u32, *const u8, u64, u8);
+#[allow(dead_code)]
 type AddChangeFn = unsafe extern "win64" fn(usize, *mut u8, u8);
+#[allow(dead_code)]
 type FreeChangeFn = unsafe extern "win64" fn(*mut u8);
+#[allow(dead_code)]
 type CommitFn = unsafe extern "win64" fn(usize, *mut u32, *mut usize);
+#[allow(dead_code)]
 type FreeFn = unsafe extern "win64" fn(*mut u8);
+#[allow(dead_code)]
 type DeleteTransactionFn = unsafe extern "win64" fn(usize, u32);
 
 /// The list the slot search fills: it starts on its own four inline
@@ -224,11 +239,11 @@ impl Wallet {
         if handle == 0 {
             return Err("Not yet: there is no player in the world.".into());
         }
-        let entity_of: EntityFromHandleFn =
-            unsafe { std::mem::transmute(self.base + ENTITY_FROM_HANDLE_RVA) };
         // SAFETY: forwarded from this function's contract; a verified
-        // title routine answering its own entity table.
-        let entity = unsafe { entity_of(handle) };
+        // title routine answering its own entity table, behind the vehguard.
+        let entity = unsafe {
+            super::vehguard::guarded4(self.base + ENTITY_FROM_HANDLE_RVA, u64::from(handle), 0, 0, 0)
+        } as usize;
         (entity > 0x10000)
             .then_some(entity)
             .ok_or_else(|| "the player's entity was not found".into())
@@ -239,9 +254,8 @@ impl Wallet {
     /// # Safety
     /// On the title's thread, from the deferred call.
     pub unsafe fn bank_balance(&self) -> i64 {
-        let f: BalanceFn = unsafe { std::mem::transmute(self.base + BANK_GETTER_RVA) };
-        // SAFETY: forwarded from this function's contract.
-        unsafe { f() }
+        // SAFETY: forwarded from this function's contract, behind the vehguard.
+        unsafe { super::vehguard::guarded4(self.base + BANK_GETTER_RVA, 0, 0, 0, 0) as i64 }
     }
 
     /// Files a deposit of `amount` into the bank account through the
@@ -270,16 +284,17 @@ impl Wallet {
         if query < 0x10000 {
             return Err("Not yet: the inventory's transaction query isn't there.".into());
         }
-        let ready: ReadyFn = unsafe { std::mem::transmute(self.base + READY_RVA) };
         // SAFETY: forwarded from this function's contract; a verified
-        // title routine asked about the inventory's own identity.
-        if unsafe { ready(id, storage) } == 0 {
+        // title routine asked about the inventory's own identity,
+        // behind the vehguard.
+        if unsafe { super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) } == 0 {
             return Ok(Deposit::NotReady);
         }
-        let currency: CurrencyDefFn = unsafe { std::mem::transmute(self.base + CURRENCY_DEF_RVA) };
-        // SAFETY: as above; the bank's bucket hash is one the currency
-        // table holds.
-        let definition = unsafe { currency(BANK_BUCKET) };
+        // SAFETY: as above, behind the vehguard; the bank's bucket
+        // hash is one the currency table holds.
+        let definition = unsafe {
+            super::vehguard::guarded4(self.base + CURRENCY_DEF_RVA, u64::from(BANK_BUCKET), 0, 0, 0)
+        } as usize;
         if definition == 0 {
             return Ok(Deposit::Refused);
         }
@@ -287,11 +302,11 @@ impl Wallet {
             return Err("the transaction sentinel is unreadable".into());
         };
         let mut transaction = none;
-        let new_transaction: NewTransactionFn =
-            unsafe { std::mem::transmute(self.base + NEW_TRANSACTION_RVA) };
-        // SAFETY: as above; the exact arguments Kerosene passes,
-        // r9 zeroed as #125 found.
-        let mut tx = unsafe { new_transaction(query, PAY_REASON, 0, 0) };
+        // SAFETY: as above, behind the vehguard; the exact arguments
+        // Kerosene passes, r9 zeroed as #125 found.
+        let mut tx = unsafe {
+            super::vehguard::guarded4(self.base + NEW_TRANSACTION_RVA, query as u64, u64::from(PAY_REASON), 0, 0)
+        } as usize;
         if tx == 0 {
             return Ok(Deposit::Refused);
         }
@@ -302,17 +317,22 @@ impl Wallet {
             own: [0; 4 * SLOT_SIZE],
         };
         slots.data = slots.own.as_mut_ptr();
-        let find_slots: FindSlotsFn = unsafe { std::mem::transmute(self.base + FIND_SLOTS_RVA) };
-        // SAFETY: as above; the list is this module's own memory, the
-        // amount positive, the definition the bank's.
-        let found = unsafe { find_slots(query, MONEY_ITEM, amount, &mut slots, definition, 0) } != 0;
+        // SAFETY: as above, behind the vehguard; the list is this
+        // module's own memory, the amount positive, the definition the
+        // bank's.
+        let found = unsafe {
+            super::vehguard::guarded6(
+                self.base + FIND_SLOTS_RVA,
+                query as u64,
+                u64::from(MONEY_ITEM),
+                amount as u64,
+                std::ptr::from_mut::<SlotList>(&mut slots) as u64,
+                definition as u64,
+                0,
+            )
+        } != 0;
         let mut fits: i64 = 0;
         if found && !slots.data.is_null() {
-            let make_change: MakeChangeFn =
-                unsafe { std::mem::transmute(self.base + MAKE_CHANGE_RVA) };
-            let add_change: AddChangeFn = unsafe { std::mem::transmute(self.base + ADD_CHANGE_RVA) };
-            let free_change: FreeChangeFn =
-                unsafe { std::mem::transmute(self.base + FREE_CHANGE_RVA) };
             let mut id16 = ItemId([0; 16]);
             if mem::read(self.base + NO_ITEM_ID_RVA, &mut id16.0) {
                 for k in 0..slots.count.min(64) {
@@ -330,21 +350,35 @@ impl Wallet {
                     // id the title's "a new item" one, and the record
                     // is added and freed exactly the way the title's
                     // own credit does.
+                    // SAFETY: as above, all three behind the vehguard —
+                    // the change record is this module's own, zeroed as
+                    // #125 found, the instance id the title's "a new
+                    // item" one, and the record is added and freed
+                    // exactly the way the title's own credit does.
                     unsafe {
-                        make_change(
-                            change.0.as_mut_ptr(),
-                            MONEY_ITEM,
-                            part,
-                            slot,
-                            slot_id,
-                            0,
-                            PAY_REASON,
-                            id16.0.as_ptr(),
-                            0,
-                            1,
+                        super::vehguard::guarded10(
+                            self.base + MAKE_CHANGE_RVA,
+                            change.0.as_mut_ptr() as u64,
+                            u64::from(MONEY_ITEM),
+                            part as u64,
+                            slot as u64,
+                            [
+                                u64::from(slot_id),
+                                0,
+                                u64::from(PAY_REASON),
+                                id16.0.as_ptr() as u64,
+                                0,
+                                1,
+                            ],
                         );
-                        add_change(tx, change.0.as_mut_ptr(), 0);
-                        free_change(change.0.as_mut_ptr());
+                        super::vehguard::guarded4(
+                            self.base + ADD_CHANGE_RVA,
+                            tx as u64,
+                            change.0.as_mut_ptr() as u64,
+                            0,
+                            0,
+                        );
+                        super::vehguard::guarded4(self.base + FREE_CHANGE_RVA, change.0.as_mut_ptr() as u64, 0, 0, 0);
                     }
                     fits += part;
                 }
@@ -352,10 +386,17 @@ impl Wallet {
         }
         let changes = mem::read_u32(tx + TX_CHANGES_OFF).unwrap_or(0);
         if changes != 0 {
-            let commit: CommitFn = unsafe { std::mem::transmute(self.base + COMMIT_RVA) };
-            // SAFETY: as above; the title owns the transaction from
-            // here — it is never touched again.
-            unsafe { commit(query, &mut transaction, &mut tx) };
+            // SAFETY: as above, behind the vehguard; the title owns
+            // the transaction from here — it is never touched again.
+            unsafe {
+                super::vehguard::guarded4(
+                    self.base + COMMIT_RVA,
+                    query as u64,
+                    std::ptr::from_mut::<u32>(&mut transaction) as u64,
+                    std::ptr::from_mut::<usize>(&mut tx) as u64,
+                    0,
+                )
+            };
         } else {
             // Nothing fit: the transaction is destroyed through its
             // own vtable (slot 3), the way the title's credit does.
@@ -364,18 +405,15 @@ impl Wallet {
                 && let Some(delete) = mem::read_u64(vtable as usize + 0x18)
                 && delete > 0x10000
             {
-                let delete: DeleteTransactionFn =
-                    unsafe { std::mem::transmute(delete as usize) };
-                // SAFETY: as above; the vtable entry of a transaction
-                // nothing was added to.
-                unsafe { delete(tx, 1) };
+                // SAFETY: as above, behind the vehguard; the vtable
+                // entry of a transaction nothing was added to.
+                unsafe { super::vehguard::guarded4(delete as usize as u64 as usize, tx as u64, 1, 0, 0) };
             }
         }
         if !slots.data.is_null() && slots.data != slots.own.as_mut_ptr() {
-            let free: FreeFn = unsafe { std::mem::transmute(self.base + FREE_RVA) };
-            // SAFETY: as above; the list moved to the title's heap is
-            // given back to it.
-            unsafe { free(slots.data) };
+            // SAFETY: as above, behind the vehguard; the list moved to
+            // the title's heap is given back to it.
+            unsafe { super::vehguard::guarded4(self.base + FREE_RVA, slots.data as u64, 0, 0, 0) };
         }
         if transaction != none {
             return Ok(Deposit::Taken(fits));

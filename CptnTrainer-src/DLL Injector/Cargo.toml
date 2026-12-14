@@ -9,7 +9,7 @@
 [package]
 name = "trainer"
 description = "Puts the CptnTrainer.dll beside it into the running title; a plain injector, nothing embedded."
-version = "3.8.1"
+version = "3.4.1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
