@@ -374,8 +374,29 @@ fn frame(opcode: u32, payload: &str) -> Vec<u8> {
 /// pipe breaks: the caller drops the connection and retries later.
 #[cfg(windows)]
 mod pipe {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    /// FILE_FLAG_OVERLAPPED: every operation on the pipe is cancellable
+    /// — a Discord (or a squatter on its well-known pipe names) that
+    /// accepts and never answers must never freeze the presence thread,
+    /// because that thread must be able to leave before the unload.
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x102;
+
+    /// What a read answered: a frame, nothing within the timeout (the
+    /// pipe lives on), or a broken pipe (the connection is done).
+    pub enum Read {
+        Frame(u32, Vec<u8>),
+        Timeout,
+        Broken,
+    }
 
     pub struct Pipe(HANDLE);
 
@@ -396,7 +417,7 @@ mod pipe {
                         0,
                         std::ptr::null(),
                         OPEN_EXISTING,
-                        0,
+                        FILE_FLAG_OVERLAPPED,
                         std::ptr::null_mut(),
                     )
                 };
@@ -408,38 +429,120 @@ mod pipe {
         }
 
         /// One frame written whole — the pipe is message-mode, one
-        /// write is one message.
+        /// write is one message. Overlapped with a timeout: a peer that
+        /// never reads fills the pipe's buffer, and a blocking write
+        /// there would freeze the thread as surely as a blocking read.
         pub fn write(&self, bytes: &[u8]) -> Option<()> {
-            let mut wrote = 0u32;
-            // SAFETY: the handle is live, the buffer outlives the call.
-            let ok = unsafe {
-                WriteFile(
+            unsafe {
+                let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                if event.is_null() {
+                    return None;
+                }
+                let mut overlapped: OVERLAPPED = std::mem::zeroed();
+                overlapped.hEvent = event;
+                let mut wrote = 0u32;
+                // SAFETY: the handle is live; the overlapped and the
+                // buffer outlive the operation — on the timeout path the
+                // cancel is outwaited before either is dropped.
+                let ok = WriteFile(
                     self.0,
                     bytes.as_ptr(),
                     bytes.len() as u32,
                     &mut wrote,
-                    std::ptr::null_mut(),
-                )
-            };
-            (ok != 0 && wrote as usize == bytes.len()).then_some(())
+                    &mut overlapped,
+                );
+                let done = if ok != 0 {
+                    true
+                } else if GetLastError() == ERROR_IO_PENDING {
+                    let wait = WaitForSingleObject(event, 2000);
+                    if wait == WAIT_OBJECT_0 {
+                        let mut transferred = 0u32;
+                        GetOverlappedResult(self.0, &overlapped, &mut transferred, 0) != 0
+                            && {
+                                wrote = transferred;
+                                true
+                            }
+                    } else {
+                        CancelIoEx(self.0, &overlapped);
+                        WaitForSingleObject(event, 0xFFFF_FFFF);
+                        false
+                    }
+                } else {
+                    false
+                };
+                CloseHandle(event);
+                (done && wrote as usize == bytes.len()).then_some(())
+            }
         }
 
-        /// One message read, up to the buffer's size. Discord's frames
-        /// are a few hundred bytes; 64 KiB is generous headroom.
-        pub fn read(&self) -> Option<(u32, Vec<u8>)> {
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0u32;
-            // SAFETY: as above.
-            let ok = unsafe {
-                ReadFile(self.0, buf.as_mut_ptr(), buf.len() as u32, &mut got, std::ptr::null_mut())
-            };
-            if ok == 0 || got < 8 {
-                return None;
+        /// One message read, up to the buffer's size and within
+        /// `timeout_ms`. Discord's frames are a few hundred bytes; 64 KiB
+        /// is generous headroom. Overlapped and cancellable: `Timeout` is
+        /// a quiet pipe, never a frozen thread.
+        pub fn read(&self, timeout_ms: u32) -> Read {
+            unsafe {
+                let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                if event.is_null() {
+                    return Read::Broken;
+                }
+                let mut overlapped: OVERLAPPED = std::mem::zeroed();
+                overlapped.hEvent = event;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut got = 0u32;
+                // SAFETY: as `write`'s.
+                let ok = ReadFile(
+                    self.0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut got,
+                    &mut overlapped,
+                );
+                let outcome = if ok != 0 {
+                    Some(got)
+                } else if GetLastError() == ERROR_IO_PENDING {
+                    let wait = WaitForSingleObject(event, timeout_ms);
+                    if wait == WAIT_OBJECT_0 {
+                        let mut transferred = 0u32;
+                        if GetOverlappedResult(self.0, &overlapped, &mut transferred, 0) != 0 {
+                            Some(transferred)
+                        } else {
+                            None
+                        }
+                    } else if wait == WAIT_TIMEOUT {
+                        CancelIoEx(self.0, &overlapped);
+                        // The overlapped and the buffer stay borrowed
+                        // until the cancel completes — dropping either
+                        // sooner would hand the kernel memory that is no
+                        // longer there. A cancelled pipe read always
+                        // completes.
+                        WaitForSingleObject(event, 0xFFFF_FFFF);
+                        CloseHandle(event);
+                        return Read::Timeout;
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                CloseHandle(event);
+                let Some(got) = outcome else { return Read::Broken };
+                if (got as usize) < 8 {
+                    return Read::Broken;
+                }
+                let Some(opcode) = buf[0..4].try_into().ok().map(u32::from_le_bytes) else {
+                    return Read::Broken;
+                };
+                let Some(len) = buf[4..8]
+                    .try_into()
+                    .ok()
+                    .map(u32::from_le_bytes)
+                    .map(|l| l as usize)
+                else {
+                    return Read::Broken;
+                };
+                let end = 8 + len.min(got as usize - 8);
+                Read::Frame(opcode, buf[8..end].to_vec())
             }
-            let opcode = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-            let len = u32::from_le_bytes(buf[4..8].try_into().ok()?) as usize;
-            let end = 8 + len.min(got as usize - 8);
-            Some((opcode, buf[8..end].to_vec()))
         }
     }
 
@@ -456,6 +559,11 @@ mod pipe {
 /// dormant — the protocol is the Windows client application's.
 #[cfg(not(windows))]
 mod pipe {
+    pub enum Read {
+        Frame(u32, Vec<u8>),
+        Timeout,
+        Broken,
+    }
     pub struct Pipe;
     impl Pipe {
         pub fn connect() -> Option<Pipe> {
@@ -464,8 +572,8 @@ mod pipe {
         pub fn write(&self, _bytes: &[u8]) -> Option<()> {
             None
         }
-        pub fn read(&self) -> Option<(u32, Vec<u8>)> {
-            None
+        pub fn read(&self, _timeout_ms: u32) -> Read {
+            Read::Broken
         }
     }
 }
@@ -482,8 +590,11 @@ pub fn stop() -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .take();
     let Some(thread) = thread else { return true };
-    // The thread's own sleeps come in short slices, so two seconds is
-    // generous; a block inside the pipe's read is the only slow case.
+    // Every wait the thread can sit in is bounded now — the pipe's
+    // reads and writes are overlapped and cancel — so two seconds is
+    // generous. A thread that still is not finished keeps its handle
+    // in the slot: dropped here it would be unjoinable forever, and a
+    // later stop could never even try again.
     for _ in 0..200 {
         if thread.is_finished() {
             let _ = thread.join();
@@ -491,7 +602,12 @@ pub fn stop() -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    thread.is_finished()
+    if thread.is_finished() {
+        let _ = thread.join();
+        return true;
+    }
+    *THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+    false
 }
 
 /// A sleep the shutdown cuts short, in slices small enough that the
@@ -570,7 +686,26 @@ fn presence_thread() {
                 if p.write(&hello).is_none() {
                     return None;
                 }
-                match p.read() {
+                // The answer is waited in slices: a peer that accepts
+                // and never answers — a squatter on the well-known pipe
+                // names — must not hold the thread. Five seconds of
+                // silence is not Discord at all: the pipe drops and the
+                // reconnect cycle goes on, it is not a refusal.
+                let mut answer = None;
+                for _ in 0..10 {
+                    if STOP.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    match p.read(500) {
+                        pipe::Read::Frame(opcode, body) => {
+                            answer = Some((opcode, body));
+                            break;
+                        }
+                        pipe::Read::Timeout => continue,
+                        pipe::Read::Broken => break,
+                    }
+                }
+                match answer {
                     Some((1, body)) if body.windows(5).any(|w| w == b"READY") => {
                         crate::game::log("discord: presence connected");
                         // A fresh connection owes the lines whatever they
@@ -580,6 +715,10 @@ fn presence_thread() {
                         last_sent.clear();
                         last_send_at = backdated();
                         Some(p)
+                    }
+                    None => {
+                        crate::game::log("discord: handshake unanswered — the pipe drops, retried later");
+                        None
                     }
                     other => {
                         crate::game::log(&format!(
@@ -629,10 +768,12 @@ fn presence_thread() {
             last_sent = json;
             last_send_at = std::time::Instant::now();
             // The response and anything riding with it; a ping is
-            // answered, a broken read drops the connection.
+            // answered, a broken read drops the connection. The reads
+            // are bounded: a timeout only means the pipe has nothing
+            // more — the drain ends, the connection lives.
             for _ in 0..4 {
-                match p.read() {
-                    Some((3, body)) => {
+                match p.read(750) {
+                    pipe::Read::Frame(3, body) => {
                         // PING -> PONG, the payload echoed.
                         let mut pong = Vec::with_capacity(8 + body.len());
                         pong.extend_from_slice(&4u32.to_le_bytes());
@@ -642,9 +783,10 @@ fn presence_thread() {
                             break;
                         }
                     }
-                    Some((1, body)) if body.windows(7).any(|w| w == b"\"nonce\"") => break,
-                    Some(_) => break,
-                    None => {
+                    pipe::Read::Frame(1, body) if body.windows(7).any(|w| w == b"\"nonce\"") => break,
+                    pipe::Read::Frame(_, _) => break,
+                    pipe::Read::Timeout => break,
+                    pipe::Read::Broken => {
                         pipe = None;
                         break;
                     }

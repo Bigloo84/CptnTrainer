@@ -142,6 +142,16 @@ fn tick_guarded() {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     {
+        // Whatever happens inside — a panic above the per-job catches —
+        // BUSY goes back down: a stuck flag would silence every later
+        // job for the rest of the process's life.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(tick_inner));
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+fn tick_inner() {
+    {
         let mine: Vec<Job> = {
             match JOBS.try_lock() {
                 Ok(mut q) if !q.is_empty() => {
@@ -191,7 +201,6 @@ fn tick_guarded() {
             super::actions::cost_add(nanos);
             super::actions::region_add(super::actions::REGION_JOBS, nanos);
         }
-        BUSY.store(false, Ordering::SeqCst);
     }
 }
 
@@ -371,15 +380,26 @@ pub(crate) unsafe fn uninstall() -> bool {
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let site = AT.swap(0, Ordering::SeqCst);
     if site != 0 {
-        let _held = super::hold_threads();
-        // SAFETY: the bytes are the handler's own prologue, verified
-        // at install; every other thread of the title is held.
-        if !unsafe { store_code(site, EXPECT) } {
+        // Nothing in the hold allocates or logs: a suspended thread
+        // could be sitting on the lock either of those needs, and the
+        // hold would never lift — the whole title frozen.
+        let restored = {
+            let _held = super::hold_threads();
+            // SAFETY: the bytes are the handler's own prologue, verified
+            // at install; every other thread of the title is held.
+            unsafe { store_code(site, EXPECT) }
+        };
+        if !restored {
             super::actions::log("scriptthread: the handler's prologue would not restore");
         }
     }
-    // A script thread can still be inside on_tick: outwait it.
-    for _ in 0..200 {
+    // A script thread can still be inside on_tick: outwait it. The grace
+    // first is not optional — a thread held (or simply preempted) between
+    // the trampoline's first instruction and IN_FLIGHT's increment is not
+    // counted yet; these few tens of milliseconds are many scheduling
+    // quanta, after which every thread inside is visible in the counter.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..400 {
         if IN_FLIGHT.load(Ordering::SeqCst) == 0 {
             break;
         }

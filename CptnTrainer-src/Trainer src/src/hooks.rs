@@ -99,8 +99,144 @@ static REAL_SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW_INPUT: AtomicUsize = AtomicUsize::new(0);
 static REAL_RAW_INPUT_BUFFER: AtomicUsize = AtomicUsize::new(0);
-/// The user32 imports the New PC menu's mouse detours stand in for.
-const MOUSE_HOOKS: [&str; 3] = ["SetCursorPos", "ClipCursor", "GetRawInputData"];
+/// The threads currently inside one of the import detours — this
+/// module's code running on the title's threads. Restoring the slots
+/// stops new entries but says nothing of a thread already in: the
+/// unload must outwait the last one or it unmaps under it.
+static DETOUR_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one thread inside a detour until the guard drops.
+struct DetourActivity;
+impl DetourActivity {
+    fn enter() -> DetourActivity {
+        DETOUR_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        DetourActivity
+    }
+}
+impl Drop for DetourActivity {
+    fn drop(&mut self) {
+        DETOUR_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Outwaits the threads inside the detours, in 5 ms slices. `false` on
+/// timeout — the module must then stay loaded rather than unmap under
+/// a live thread. Relaxed counting is enough: the wait loops for
+/// milliseconds, ages past the coherence of one atomic.
+pub fn wait_detours_settled(max_ms: u64) -> bool {
+    let mut waited = 0;
+    while DETOUR_ACTIVE.load(Ordering::Relaxed) != 0 {
+        if waited >= max_ms {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        waited += 5;
+    }
+    true
+}
+
+/// One import slot this module rewrote, with everything the restore
+/// needs: where it is, which detour of ours it holds, and what the
+/// loader had put there. The uninstall walks exactly this list — it
+/// never rescans, so it neither misses a slot nor touches one it never
+/// wrote.
+struct PatchedSlot {
+    slot: usize,
+    detour: usize,
+    original: usize,
+}
+
+static PATCHED_SLOTS: std::sync::Mutex<Vec<PatchedSlot>> = std::sync::Mutex::new(Vec::new());
+
+/// The detour addresses of this module — what a slot holding one is
+/// allowed to be restored from.
+fn our_detours() -> [usize; 6] {
+    [
+        gak_detour as *const () as usize,
+        xinput_detour as *const () as usize,
+        set_cursor_detour as *const () as usize,
+        clip_cursor_detour as *const () as usize,
+        raw_input_detour as *const () as usize,
+        raw_input_buffer_detour as *const () as usize,
+    ]
+}
+
+unsafe extern "system" {
+    fn ReadProcessMemory(
+        process: windows_sys::Win32::Foundation::HANDLE,
+        address: usize,
+        buffer: *mut u8,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn WriteProcessMemory(
+        process: windows_sys::Win32::Foundation::HANDLE,
+        address: usize,
+        buffer: *const u8,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+}
+
+/// Fills `out` from `address` in this process; false when any part is
+/// not readable. The import parse walks modules it does not own, possibly
+/// packed or unloading under it: every byte comes through here, so a bad
+/// module is "nothing found", never a crash in the host.
+fn read_mem(address: usize, out: &mut [u8]) -> bool {
+    let mut got = 0usize;
+    // SAFETY: a read of the own process into a buffer of `out.len()` bytes.
+    let ok = unsafe {
+        ReadProcessMemory(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            address,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut got,
+        )
+    };
+    ok != 0 && got == out.len()
+}
+
+fn read_u16_at(address: usize) -> Option<u16> {
+    let mut bytes = [0u8; 2];
+    read_mem(address, &mut bytes).then(|| u16::from_le_bytes(bytes))
+}
+
+fn read_u32_at(address: usize) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    read_mem(address, &mut bytes).then(|| u32::from_le_bytes(bytes))
+}
+
+fn read_u64_at(address: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    read_mem(address, &mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
+/// Writes `value` over the eight bytes at `slot`, through the kernel —
+/// the write is validated as a whole there, so a module unmapping in
+/// the middle of it is an error, not a crash. False when the memory
+/// cannot be made writable or written.
+fn write_slot(slot: usize, value: usize) -> bool {
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: changing the protection of those eight bytes only,
+    // restored below; both calls fail cleanly on unmapped memory.
+    if unsafe { VirtualProtect(slot as *mut _, 8, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        return false;
+    }
+    let bytes = (value as u64).to_le_bytes();
+    let mut written = 0usize;
+    let ok = unsafe {
+        WriteProcessMemory(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            slot,
+            bytes.as_ptr(),
+            bytes.len(),
+            &mut written,
+        )
+    };
+    unsafe { VirtualProtect(slot as *mut _, 8, old, &mut old) };
+    ok != 0 && written == bytes.len()
+}
 
 /// Points the imports at the detours (idempotent; [`ensure`] repeats it
 /// while something is missing).
@@ -445,45 +581,62 @@ pub fn uninstall_mouse_ll() {
     let _ = thread.join();
 }
 
-pub fn uninstall() {
+/// Points every slot this module ever patched back at what the loader
+/// had written, walking exactly the tracked list — never rescanning, so
+/// no foreign slot is touched and none of ours is missed. Answers
+/// whether the process is clean: a slot that no longer holds our detour
+/// was chained over by something else, and a chain through this module
+/// still reaches it after the unload — unrestored means the module must
+/// stay loaded. An unreadable slot is a module already gone: nothing
+/// can call through it any more, it is not counted against the unload.
+pub fn uninstall() -> bool {
     uninstall_mouse_ll();
-    unsafe {
-        let mut targets = [ImportTarget { name: "", detour: 0 }; 5];
-        let mut target_count = 0usize;
-        if let Some(addr) = proc("user32.dll", "GetAsyncKeyState") {
-            targets[target_count] = ImportTarget {
-                name: "GetAsyncKeyState",
-                detour: addr,
-            };
-            target_count += 1;
-        }
-        for name in MOUSE_HOOKS {
-            if let Some(addr) = proc("user32.dll", name) {
-                targets[target_count] = ImportTarget {
-                    name,
-                    detour: addr,
-                };
-                target_count += 1;
+    let slots = std::mem::take(&mut *PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let ours = our_detours();
+    let mut unrestored = 0usize;
+    let mut chained = 0usize;
+    for tracked in slots {
+        match read_u64_at(tracked.slot) {
+            Some(current) if current == tracked.detour as u64 => {
+                if !write_slot(tracked.slot, tracked.original) {
+                    // The write failing on memory that still reads is a
+                    // real failure; on memory gone with its module it is
+                    // already harmless.
+                    if read_u64_at(tracked.slot).is_some() {
+                        unrestored += 1;
+                    }
+                }
+            }
+            Some(current) if ours.contains(&(current as usize)) => {
+                // A detour of ours, but not the one this slot was
+                // tracked with: the tracking and the memory disagree —
+                // nothing is written on a guess.
+                unrestored += 1;
+            }
+            Some(_) => {
+                // Something chained over the detour after it was
+                // written: its chain still leads into this module, so
+                // the module is not free to go. The slot is left
+                // untouched — cutting the chain from under the other
+                // hook would be worse.
+                chained += 1;
+            }
+            None => {
+                // The module owning this slot is gone; the slot with it.
             }
         }
-        for dll in [
-            "xinput1_4.dll",
-            "xinput1_3.dll",
-            "xinput9_1_0.dll",
-            "xinputuap.dll",
-        ] {
-            if let Some(addr) = proc(dll, "XInputGetState") {
-                targets[target_count] = ImportTarget {
-                    name: "XInputGetState",
-                    detour: addr,
-                };
-                target_count += 1;
-                break;
-            }
-        }
-        let mut restored = [0usize; 5];
-        patch_imports_many(&targets[..target_count], &mut restored[..target_count]);
     }
+    if chained != 0 {
+        log(&format!(
+            "input hooks: {chained} slot(s) chained over by another hook — the module stays loaded"
+        ));
+    }
+    if unrestored != 0 {
+        log(&format!(
+            "input hooks: {unrestored} slot(s) could not be restored — the module stays loaded"
+        ));
+    }
+    unrestored == 0 && chained == 0
 }
 
 /// `GetProcAddress` of `name` in the module `dll` (already loaded).
@@ -543,6 +696,7 @@ fn menu_key_blocked(vk: i32) -> bool {
 
 #[inline(never)]
 unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
+    let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(i32) -> i16 =
         std::mem::transmute(REAL_GAKS.load(Ordering::Relaxed));
     // The mouse's buttons belong to the New PC menu while it is open.
@@ -589,6 +743,7 @@ unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
 /// press that closed the menu never reaches the title.
 #[inline(never)]
 unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) -> u32 {
+    let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32 =
         std::mem::transmute(REAL_XINPUT.load(Ordering::Relaxed));
     let result = real(index, state);
@@ -620,6 +775,7 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
 /// is answered "done" without moving the pointer — the player moves it.
 #[inline(never)]
 unsafe extern "system" fn set_cursor_detour(x: i32, y: i32) -> i32 {
+    let _activity = DetourActivity::enter();
     if cptn_trainer_menu::knobs::pc_open() {
         return 1;
     }
@@ -647,6 +803,7 @@ fn foreground_is_here() -> bool {
 /// cursor clipping alone.
 #[inline(never)]
 unsafe extern "system" fn clip_cursor_detour(rect: *const c_void) -> i32 {
+    let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(*const c_void) -> i32 =
         std::mem::transmute(REAL_CLIP_CURSOR.load(Ordering::Relaxed));
     if cptn_trainer_menu::knobs::pc_open() && !rect.is_null() {
@@ -725,12 +882,20 @@ unsafe fn hollow_mouse(mouse: *mut u8) {
 /// menu's keys, mouse packets through the pc menu's state. Both read
 /// paths — the single-packet `GetRawInputData` and the batched
 /// `GetRawInputBuffer` — hollow by the exact same rules.
-unsafe fn hollow_packet(data: *mut u8) {
+unsafe fn hollow_packet(data: *mut u8, available: usize) {
     unsafe {
         let kind = data.cast::<u32>().read_unaligned();
-        if kind == 1 {
+        // The hollowing writes fixed fields of the packet's data: the
+        // packet must own them — a keyboard's first eight bytes past the
+        // header, a mouse's twenty (RAWKEYBOARD's VKey, RAWMOUSE's moves
+        // and buttons). A shorter entry is left alone rather than
+        // written past.
+        if kind == 1 && available >= RAW_HEADER + 8 {
             hollow_keyboard(data.add(RAW_HEADER));
-        } else if kind == RIM_TYPEMOUSE && cptn_trainer_menu::knobs::pc_open() {
+        } else if kind == RIM_TYPEMOUSE
+            && available >= RAW_HEADER + 20
+            && cptn_trainer_menu::knobs::pc_open()
+        {
             hollow_mouse(data.add(RAW_HEADER));
         }
     }
@@ -743,6 +908,7 @@ unsafe extern "system" fn raw_input_detour(
     size: *mut u32,
     header_size: u32,
 ) -> u32 {
+    let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32 =
         std::mem::transmute(REAL_RAW_INPUT.load(Ordering::Relaxed));
     let result = real(raw, command, data, size, header_size);
@@ -755,9 +921,9 @@ unsafe extern "system" fn raw_input_detour(
     if command == RID_INPUT
         && !data.is_null()
         && result != u32::MAX
-        && (result as usize) >= RAW_HEADER + 16
+        && (result as usize) >= RAW_HEADER + 8
     {
-        hollow_packet(data.cast::<u8>());
+        hollow_packet(data.cast::<u8>(), result as usize);
     }
     result
 }
@@ -772,23 +938,32 @@ unsafe extern "system" fn raw_input_buffer_detour(
     size: *mut u32,
     header_size: u32,
 ) -> u32 {
+    let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(*mut c_void, *mut u32, u32) -> u32 =
         std::mem::transmute(REAL_RAW_INPUT_BUFFER.load(Ordering::Relaxed));
     let count = real(data, size, header_size);
-    if count == 0 || count == u32::MAX || data.is_null() {
+    if count == 0 || count == u32::MAX || data.is_null() || size.is_null() {
         return count;
     }
     // The return is the count of RAWINPUT structures written — walk it
     // by NEXTRAWINPUTBLOCK strides: the next entry starts at the first
-    // pointer-aligned address past this one's dwSize.
+    // pointer-aligned address past this one's dwSize. Every entry is
+    // validated against the buffer's own size before it is touched:
+    // the sizes in the stream are data, and data is never a proof —
+    // a corrupt or truncated entry ends the walk instead of writing
+    // a hollowing past the buffer's end.
+    let end = (data as usize).saturating_add((*size) as usize);
     let mut at = data as usize;
     for _ in 0..count {
-        hollow_packet(at as *mut u8);
-        let entry_size = (at as *const u32).add(1).read_unaligned() as usize;
-        if entry_size == 0 {
+        if at < data as usize || at.checked_add(RAW_HEADER).is_none_or(|limit| limit > end) {
             break;
         }
-        at = (at + entry_size + 7) & !7;
+        let entry_size = (at as *const u32).add(1).read_unaligned() as usize;
+        if entry_size < RAW_HEADER || at.checked_add(entry_size).is_none_or(|limit| limit > end) {
+            break;
+        }
+        hollow_packet(at as *mut u8, entry_size);
+        at = (at.saturating_add(entry_size).saturating_add(7)) & !7;
     }
     count
 }
@@ -822,7 +997,7 @@ unsafe fn patch_imports_many(targets: &[ImportTarget<'_>], patched: &mut [usize]
         loop {
             let base = entry.modBaseAddr as usize;
             if base != 0 {
-                patch_module(base, targets, patched);
+                patch_module(base, entry.modBaseSize as usize, targets, patched);
             }
             if Module32NextW(snap, &mut entry) == 0 {
                 break;
@@ -832,17 +1007,44 @@ unsafe fn patch_imports_many(targets: &[ImportTarget<'_>], patched: &mut [usize]
     windows_sys::Win32::Foundation::CloseHandle(snap);
 }
 
-/// The import slots matching `targets` of the module at `base`.
-unsafe fn patch_module(base: usize, targets: &[ImportTarget<'_>], patched: &mut [usize]) {
-    let Some((desc, _size)) = import_directory(base) else {
+/// How deep the import parse is allowed to go before it calls a module
+/// malformed and leaves it alone. Real images carry a few dozen
+/// descriptors of a few hundred thunks; these caps are far past either
+/// and make a corrupt module's cost bounded instead of endless.
+const MAX_DESCRIPTORS: usize = 1024;
+const MAX_THUNKS: usize = 16384;
+
+/// The import slots matching `targets` of the module at `base`, whose
+/// image spans `image_size` bytes. Every structure byte is read through
+/// the kernel and every rva checked against the image's span, so a
+/// malformed, packed or concurrently unloading module is a non-event —
+/// never a wild read in the host.
+unsafe fn patch_module(
+    base: usize,
+    image_size: usize,
+    targets: &[ImportTarget<'_>],
+    patched: &mut [usize],
+) {
+    /// Whether `len` bytes at `rva` lie inside the image.
+    fn inside(rva: usize, len: usize, image_size: usize) -> bool {
+        rva < image_size && len <= image_size - rva
+    }
+    let Some((desc_rva, desc_size)) = import_directory(base, image_size) else {
         return;
     };
-    let mut at = desc;
-    loop {
+    // The descriptors run to the directory's end or a zeroed one; both
+    // are capped — a corrupt directory must not walk the whole image.
+    let max_descriptors = (desc_size / 20).clamp(1, MAX_DESCRIPTORS);
+    for d in 0..max_descriptors {
+        let at_rva = desc_rva + d * 20;
+        if !inside(at_rva, 20, image_size) {
+            break;
+        }
         // IMAGE_IMPORT_DESCRIPTOR, 20 bytes.
-        let original_first = (at as *const u32).read_unaligned();
-        let dll_name = (at as *const u32).add(3).read_unaligned();
-        let first_thunk = (at as *const u32).add(4).read_unaligned();
+        let at = base + at_rva;
+        let Some(original_first) = read_u32_at(at) else { break };
+        let Some(dll_name) = read_u32_at(at + 12) else { break };
+        let Some(first_thunk) = read_u32_at(at + 16) else { break };
         if original_first == 0 && dll_name == 0 && first_thunk == 0 {
             break;
         }
@@ -851,69 +1053,113 @@ unsafe fn patch_module(base: usize, targets: &[ImportTarget<'_>], patched: &mut 
         } else {
             first_thunk as usize
         };
-        let mut i = 0usize;
-        loop {
-            let thunk = (base + names).wrapping_add(i * 8) as *const u64;
-            let entry = thunk.read_unaligned();
+        if !inside(names, 8, image_size) || !inside(first_thunk as usize, 8, image_size) {
+            continue;
+        }
+        for i in 0..MAX_THUNKS {
+            if !inside(names + i * 8, 8, image_size) {
+                break;
+            }
+            let Some(entry) = read_u64_at(base + names + i * 8) else {
+                break;
+            };
             if entry == 0 {
                 break;
             }
             // Ordinal imports have the high bit set; ours are by name.
-            if entry & (1 << 63) == 0 {
-                for (target_index, target) in targets.iter().enumerate() {
-                    if !import_name_is(base, entry as u32, target.name.as_bytes()) {
-                        continue;
-                    }
-                    let slot = (base + first_thunk as usize).wrapping_add(i * 8);
-                    if (slot as *const usize).read_unaligned() == target.detour {
-                        patched[target_index] += 1;
-                        break;
-                    }
-                    let mut old: PAGE_PROTECTION_FLAGS = 0;
-                    if VirtualProtect(slot as *mut _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                        (slot as *mut usize).write_unaligned(target.detour);
-                        VirtualProtect(slot as *mut _, 8, old, &mut old);
-                        patched[target_index] += 1;
-                    }
+            if entry & (1 << 63) != 0 {
+                continue;
+            }
+            for (target_index, target) in targets.iter().enumerate() {
+                if !import_name_is(base, image_size, entry as u32, target.name.as_bytes()) {
+                    continue;
+                }
+                let slot_rva = first_thunk as usize + i * 8;
+                if !inside(slot_rva, 8, image_size) {
                     break;
                 }
+                let slot = base + slot_rva;
+                let already = read_u64_at(slot) == Some(target.detour as u64);
+                if already {
+                    patched[target_index] += 1;
+                    break;
+                }
+                if let Some(current) = read_u64_at(slot) {
+                    if write_slot(slot, target.detour) {
+                        patched[target_index] += 1;
+                        // Tracked for the restore: the slot, the detour
+                        // put there and what the loader had written — a
+                        // slot already known keeps its first original,
+                        // never a chain through ourselves.
+                        let mut slots = PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                        if !slots.iter().any(|s| s.slot == slot) {
+                            slots.push(PatchedSlot {
+                                slot,
+                                detour: target.detour,
+                                original: current as usize,
+                            });
+                        }
+                    }
+                }
+                break;
             }
-            i += 1;
         }
-        at += 20;
     }
 }
 
-/// The import directory (descriptors) of the module at `base`.
-unsafe fn import_directory(base: usize) -> Option<(usize, usize)> {
-    let lfanew = (base as *const u8).add(0x3C).cast::<u32>().read_unaligned() as usize;
+/// The import directory's rva and size of the module at `base`, or none
+/// when the headers are missing, malformed or out of the image's span.
+fn import_directory(base: usize, image_size: usize) -> Option<(usize, usize)> {
+    if image_size < 0x40 {
+        return None;
+    }
+    let lfanew = read_u32_at(base + 0x3C)? as usize;
+    // The optional header's data directories must end inside the image:
+    // signature(4) + file header(20) + 112 + two directories of 8.
+    let need = lfanew.checked_add(24 + 112 + 16)?;
+    if need > image_size {
+        return None;
+    }
     let nt = base + lfanew;
-    // IMAGE_NT_HEADERS64: Signature(4) + FileHeader(20) = OptionalHeader at +24.
-    let magic = (nt as *const u16).add(12).read_unaligned();
-    if magic != 0x20B {
+    // IMAGE_NT_HEADERS64: the PE signature first — a mismatching module
+    // is not parsed at all.
+    if read_u32_at(nt)? != 0x0000_4550 {
+        return None;
+    }
+    // OptionalHeader magic at +24: 0x20B is PE32+.
+    if read_u16_at(nt + 24)? != 0x20B {
         return None;
     }
     // OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT=1]: the
     // directories start 112 bytes into the optional header.
     let entry = nt + 24 + 112 + 8;
-    let rva = (entry as *const u32).read_unaligned() as usize;
-    let size = (entry as *const u32).add(1).read_unaligned() as usize;
-    (rva != 0).then_some((base + rva, size))
+    let rva = read_u32_at(entry)? as usize;
+    let size = read_u32_at(entry + 4)? as usize;
+    if rva == 0 || rva >= image_size {
+        return None;
+    }
+    Some((rva, size.min(image_size - rva)))
 }
 
 /// Whether the imported function at `rva` is named `name` (an
-/// `IMAGE_IMPORT_BY_NAME`: a hint, then the name's bytes).
-unsafe fn import_name_is(base: usize, rva: u32, name: &[u8]) -> bool {
-    let bytes = (base + rva as usize + 2) as *const u8;
-    for (i, &want) in name.iter().enumerate() {
-        // SAFETY: forwarded from this function's contract; the import
-        // name is NUL-terminated inside the image.
-        if unsafe { bytes.add(i).read_unaligned() } != want {
-            return false;
-        }
+/// `IMAGE_IMPORT_BY_NAME`: a hint, then the name's bytes). The compare
+/// reads one bounded window through the kernel — an unterminated or
+/// truncated name is a mismatch, never an overread.
+fn import_name_is(base: usize, image_size: usize, rva: u32, name: &[u8]) -> bool {
+    // The window covers the hint, the longest target name and its NUL.
+    let mut window = [0u8; 2 + 32];
+    let at = base.wrapping_add(rva as usize);
+    if rva as usize >= image_size {
+        return false;
     }
-    // SAFETY: as above; the byte after the name is its NUL.
-    unsafe { bytes.add(name.len()).read_unaligned() == 0 }
+    if !read_mem(at, &mut window) {
+        return false;
+    }
+    if name.len() + 1 > 32 {
+        return false;
+    }
+    let bytes = &window[2..];
+    bytes[..name.len()] == *name && bytes[name.len()] == 0
 }
 
 /// `text` as a null-terminated UTF-16 string.
@@ -932,6 +1178,19 @@ mod tests {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
     };
+
+    /// The tests mutate shared input state (the typing flag) and read
+    /// it through the detour: serialized, or two walkers in flight at
+    /// once would hollow by a flag the other test just flipped.
+    static INPUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The detour's walk advances by NEXTRAWINPUTBLOCK on ABSOLUTE
+    /// addresses — the stride lands on the entries' place only when the
+    /// buffer itself is aligned like the real one's (Windows hands out
+    /// aligned buffers). A bare `[u8; 256]` has no such guarantee, and
+    /// an unaligned one is exactly what made this test flaky.
+    #[repr(align(8))]
+    struct AlignedBuffer([u8; 256]);
 
     struct FakeModule {
         base: usize,
@@ -953,6 +1212,7 @@ mod tests {
                     memory,
                 };
                 module.write_u32(0x3C, 0x80);
+                module.write_u32(0x80, 0x0000_4550);
                 module.write_u16(0x80 + 24, 0x20B);
                 module.write_u32(0x80 + 24 + 112 + 8, 0x200);
                 module.write_u32(0x80 + 24 + 112 + 8 + 4, 0x20);
@@ -1053,6 +1313,7 @@ mod tests {
 
     #[test]
     fn buffer_detour_hollows_masked_presses_and_passes_releases() {
+        let _lock = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cptn_trainer_menu::knobs::set_typing(true);
         unsafe {
             REAL_RAW_INPUT_BUFFER.store(
@@ -1068,16 +1329,16 @@ mod tests {
             STAGED_LEN.store(120, TestOrdering::Relaxed);
             STAGED_COUNT.store(3, TestOrdering::Relaxed);
 
-            let mut out = [0u8; 256];
+            let mut out = AlignedBuffer([0u8; 256]);
             let mut size = 256u32;
             let count = raw_input_buffer_detour(
-                out.as_mut_ptr().cast::<c_void>(),
+                out.0.as_mut_ptr().cast::<c_void>(),
                 &mut size,
                 RAW_HEADER as u32,
             );
             assert_eq!(count, 3);
 
-            let first = out.as_ptr() as usize;
+            let first = out.0.as_ptr() as usize;
             // The press died: make code zeroed, vkey pushed out of the
             // tables.
             let kb = (first + RAW_HEADER) as *const u8;
@@ -1102,6 +1363,7 @@ mod tests {
 
     #[test]
     fn buffer_detour_walks_entries_by_the_aligned_next_block_formula() {
+        let _lock = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cptn_trainer_menu::knobs::set_typing(true);
         unsafe {
             REAL_RAW_INPUT_BUFFER.store(
@@ -1119,19 +1381,19 @@ mod tests {
             STAGED_LEN.store(88, TestOrdering::Relaxed);
             STAGED_COUNT.store(2, TestOrdering::Relaxed);
 
-            let mut out = [0u8; 256];
+            let mut out = AlignedBuffer([0u8; 256]);
             let mut size = 256u32;
             let count = raw_input_buffer_detour(
-                out.as_mut_ptr().cast::<c_void>(),
+                out.0.as_mut_ptr().cast::<c_void>(),
                 &mut size,
                 RAW_HEADER as u32,
             );
             assert_eq!(count, 2);
             // Both presses died — the second only if the walk landed on
             // the aligned 48 exactly.
-            let first_kb = (out.as_ptr() as usize + RAW_HEADER) as *const u8;
+            let first_kb = (out.0.as_ptr() as usize + RAW_HEADER) as *const u8;
             assert_eq!(first_kb.add(6).cast::<u16>().read_unaligned(), 0xFF);
-            let second_kb = (out.as_ptr() as usize + 48 + RAW_HEADER) as *const u8;
+            let second_kb = (out.0.as_ptr() as usize + 48 + RAW_HEADER) as *const u8;
             assert_eq!(second_kb.add(6).cast::<u16>().read_unaligned(), 0xFF);
 
             cptn_trainer_menu::knobs::set_typing(false);
@@ -1152,7 +1414,7 @@ mod tests {
             },
         ];
         let mut patched = [0usize; 2];
-        unsafe { patch_module(module.base, &targets, &mut patched) };
+        unsafe { patch_module(module.base, 0x1000, &targets, &mut patched) };
         assert_eq!(patched, [1, 1]);
         assert_eq!(module.read_u64(0x400), 0xAAAA);
         assert_eq!(module.read_u64(0x408), 0xBBBB);
@@ -1173,10 +1435,10 @@ mod tests {
             },
         ];
         let mut patched = [0usize; 2];
-        unsafe { patch_module(module.base, &targets, &mut patched) };
+        unsafe { patch_module(module.base, 0x1000, &targets, &mut patched) };
         module.write_u64(0x400, 0x1111);
         patched.fill(0);
-        unsafe { patch_module(module.base, &targets, &mut patched) };
+        unsafe { patch_module(module.base, 0x1000, &targets, &mut patched) };
         assert_eq!(patched, [1, 1]);
         assert_eq!(module.read_u64(0x400), 0xAAAA);
         assert_eq!(module.read_u64(0x408), 0xBBBB);
@@ -1191,7 +1453,7 @@ mod tests {
             },
         ];
         patched.fill(0);
-        unsafe { patch_module(module.base, &restore, &mut patched) };
+        unsafe { patch_module(module.base, 0x1000, &restore, &mut patched) };
         assert_eq!(patched, [1, 1]);
         assert_eq!(module.read_u64(0x400), 0x1111);
         assert_eq!(module.read_u64(0x408), 0x2222);

@@ -387,23 +387,18 @@ fn call_distance(call: usize, to: usize) -> Option<[u8; 4]> {
         .map(i32::to_le_bytes)
 }
 
-/// What [`install`] rewired, kept for [`uninstall`] and [`free_stub`]: the
-/// injected build's way out restores the title's call before it goes.
+/// What [`install`] rewired, kept for [`uninstall`]: the injected build's
+/// way out restores the title's call before it goes.
 struct Installed {
     /// The image's base in this process.
     base: usize,
     /// The call site's rva ([`Site::HookCall`]).
     call: usize,
-    /// The stub's allocated memory (a `jmp` to our hook).
-    stub: usize,
     /// The distance bytes `install` wrote over the call's rel32.
     distance: [u8; 4],
 }
 
 static INSTALLED: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
-/// The stub [`uninstall`] freed its call for, until [`free_stub`] releases
-/// the memory itself (a call already inside it must first return).
-static TO_FREE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 /// Memory for code within reach of a `jmp rel32`/`call rel32` at `at`.
 fn near(at: usize) -> Option<usize> {
@@ -433,9 +428,14 @@ fn near(at: usize) -> Option<usize> {
 /// image's pages made writable for the write and restored after. False
 /// when the bytes are not the expected ones or the write failed.
 ///
+/// Deliberately silent: the callers run it with every other thread of
+/// the process suspended, and anything in here that allocates or logs
+/// could grab a lock a frozen thread holds — a deadlock of the whole
+/// title. The callers report the failure once the threads run again.
+///
 /// # Safety
 /// `base` is the mapped image and `rva` a place in its code.
-pub unsafe fn patch(base: usize, rva: usize, expect: &[u8], new: &[u8], what: &str) -> bool {
+pub unsafe fn patch(base: usize, rva: usize, expect: &[u8], new: &[u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     unsafe extern "system" {
@@ -445,9 +445,6 @@ pub unsafe fn patch(base: usize, rva: usize, expect: &[u8], new: &[u8], what: &s
     // SAFETY: the place is inside the mapped image of this exact build.
     let now = unsafe { std::slice::from_raw_parts(at, expect.len()) };
     if now != expect || new.len() != expect.len() {
-        super::log(&format!(
-            "game actions   {what}: skipped, the bytes are not the expected ones"
-        ));
         return false;
     }
     let mut old = 0;
@@ -507,21 +504,10 @@ pub unsafe fn install(base: usize, info: &Image, hook: usize) -> (Sites, Result<
     let _held = crate::game::hold_threads();
     let done = unsafe {
         // The pattern's own bytes: the function right after (`call +7`).
-        patch(
-            base,
-            call + 1,
-            &[0x07, 0, 0, 0],
-            &distance,
-            "game actions: the cheat update's call goes through the trainer",
-        )
+        patch(base, call + 1, &[0x07, 0, 0, 0], &distance)
     };
     if done {
-        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Installed {
-            base,
-            call,
-            stub,
-            distance,
-        });
+        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Installed { base, call, distance });
         (sites, Ok(()))
     } else {
         (sites, Err("the call could not be rewritten".into()))
@@ -534,8 +520,12 @@ pub unsafe fn install(base: usize, info: &Image, hook: usize) -> (Sites, Result<
 /// did. Answers whether the title is clean: `true` when nothing was
 /// hooked or the call was put back; `false` when the rewrite failed —
 /// the stub then still jumps into this module and it must not unload.
-/// [`free_stub`] then releases the stub's memory once no call can still
-/// be inside it.
+///
+/// The stub's memory is deliberately never freed — same discipline as
+/// the trampoline and closure pages: 64 KiB of committed memory is a
+/// negligible leak next to the certainty that no preempted thread can
+/// ever resume into memory that was handed back. No delay can prove a
+/// thread is not inside the stub; not freeing it can.
 ///
 /// # Safety
 /// `base` is the mapped image `install` worked on.
@@ -546,32 +536,12 @@ pub unsafe fn uninstall() -> bool {
     };
     let _held = crate::game::hold_threads();
     // SAFETY: as `patch`; the rel32 field takes the original bytes back.
-    let done = unsafe {
+    unsafe {
         patch(
             installed.base,
             installed.call + 1,
             &installed.distance,
             &[0x07, 0, 0, 0],
-            "game actions: the cheat update's call is the title's again",
         )
-    };
-    if done {
-        *TO_FREE.lock().unwrap_or_else(|e| e.into_inner()) = Some(installed.stub);
-    }
-    done
-}
-
-/// Releases the stub's memory, once [`uninstall`] put the call back and
-/// a frame has passed so no call is still inside it.
-///
-/// # Safety
-/// Nothing may still jump into the stub.
-#[cfg(windows)]
-pub unsafe fn free_stub() {
-    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    let stub = TO_FREE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(stub) = stub {
-        // SAFETY: the region `near` reserved, no longer jumped into.
-        unsafe { VirtualFree(stub as *mut _, 0, MEM_RELEASE) };
     }
 }

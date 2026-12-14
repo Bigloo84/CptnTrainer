@@ -116,8 +116,8 @@ fn closure_page() -> usize {
     // call: jmp [rip+0] to `deferred` (the address right after).
     code[0..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
     code[6..14].copy_from_slice(&(deferred_addr as u64).to_le_bytes());
-    // copy: the ticket's four bytes, null-checked, then ret — what
-    // `copy_ticket` does, with no code of ours needed.
+    // copy: the ticket's four bytes, null-checked, then ret — self-contained,
+    // with no code of ours needed.
     code[CLOSURE_COPY..CLOSURE_COPY + 15].copy_from_slice(&[
         0x48, 0x85, 0xC9, 0x74, 0x09, 0x48, 0x85, 0xD2, 0x74, 0x04, 0x8B, 0x02, 0x89, 0x01, 0xC3,
     ]);
@@ -140,7 +140,54 @@ pub(super) fn quiet_closures() {
     }
     let _held = crate::game::hold_threads();
     // SAFETY: the page is ours and writable.
-    unsafe { (page as *mut u8).write_unaligned(0xC3) };
+    unsafe {
+        (page as *mut u8).write_unaligned(0xC3);
+        // The bytes are executed through a jump read before the write:
+        // without the flush a stale instruction stream could survive on
+        // another core long enough to enter the dying module.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            FlushInstructionCache(GetCurrentProcess(), page as *const _, 1);
+        }
+    };
+}
+
+/// The threads of the title currently inside this module's hook entries
+/// — `frame_hook` or a queued `deferred` running its work. The unload
+/// must outwait the last one: restoring the call site stops new entries
+/// but says nothing of a thread already in, and one resuming after the
+/// module unmapped was the uninject crash.
+static HOOK_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one thread inside the module's hook code until the guard drops.
+struct HookActivity;
+impl HookActivity {
+    fn enter() -> HookActivity {
+        HOOK_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        HookActivity
+    }
+}
+impl Drop for HookActivity {
+    fn drop(&mut self) {
+        HOOK_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Outwaits the threads inside the hook entries, in 5 ms slices so a
+/// quit does not sleep whole seconds. `false` on timeout — the module
+/// must then stay loaded rather than unmap under a live thread.
+pub(crate) fn wait_hooks_settled(max_ms: u64) -> bool {
+    let mut waited = 0;
+    while HOOK_ACTIVE.load(Ordering::SeqCst) != 0 {
+        if waited >= max_ms {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        waited += 5;
+    }
+    true
 }
 
 /// What the menu (or the test script) asks the title's thread to do.
@@ -13251,6 +13298,9 @@ fn cost_publish(frame: u64) {
 }
 
 pub(super) extern "win64" fn frame_hook() {
+    // Counted from the first instruction: the unload outwaits every
+    // thread inside before the module may unmap.
+    let _activity = HookActivity::enter();
     let Some(game) = GAME.get() else { return };
     // SAFETY: the title's own function, called where the title called it,
     // with what it takes: nothing.
@@ -13262,32 +13312,33 @@ pub(super) extern "win64" fn frame_hook() {
         return;
     }
     HOOK_THREAD.store(thread_id(), Ordering::Relaxed);
-    // The closure's words point into the never-freed page when it could
-    // be made: the title's queue may hold the entry past our unload.
+    // The closure's words must point into the never-freed page: the
+    // title's queue may hold the entry past our unload, so module code
+    // is never an acceptable fallback — without the page there is
+    // simply no deferred work this frame (the allocation failing is a
+    // once-in-a-process event, logged once).
     let page = closure_page();
-    let closure = if page != 0 {
-        // SAFETY: the trampolines are executable code of ours, made for
-        // exactly these signatures.
-        unsafe {
-            Closure {
-                data: TICKET.as_ptr().cast(),
-                call: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32)>(
-                    page + CLOSURE_CALL,
-                ),
-                copy: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32, *const u32)>(
-                    page + CLOSURE_COPY,
-                ),
-                drop: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32)>(
-                    page + CLOSURE_DROP,
-                ),
-            }
+    if page == 0 {
+        static NO_PAGE_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !NO_PAGE_LOGGED.swap(true, Ordering::Relaxed) {
+            log("frame: no closure page — the trainer's deferred work stays off");
         }
-    } else {
+        return;
+    }
+    // SAFETY: the trampolines are executable code of ours, made for
+    // exactly these signatures.
+    let closure = unsafe {
         Closure {
             data: TICKET.as_ptr().cast(),
-            call: deferred,
-            copy: copy_ticket,
-            drop: drop_ticket,
+            call: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32)>(
+                page + CLOSURE_CALL,
+            ),
+            copy: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32, *const u32)>(
+                page + CLOSURE_COPY,
+            ),
+            drop: std::mem::transmute::<usize, unsafe extern "win64" fn(*mut u32)>(
+                page + CLOSURE_DROP,
+            ),
         }
     };
     IN_HOOK.store(true, Ordering::Relaxed);
@@ -13301,6 +13352,9 @@ pub(super) extern "win64" fn frame_hook() {
 /// What the title's queue calls: at once when the thread is not inside a
 /// parallel update, else at the queue's next point of rest.
 unsafe extern "win64" fn deferred(_ticket: *mut u32) {
+    // Counted like the frame hook: a queued entry already running when
+    // the unload begins must leave before the module unmaps.
+    let _activity = HookActivity::enter();
     if quit_requested() {
         return;
     }
@@ -13329,16 +13383,6 @@ unsafe extern "win64" fn deferred(_ticket: *mut u32) {
     }
     cost_add(start.elapsed().as_nanos() as u64);
 }
-
-/// Copies the closure's argument into the title's queue.
-unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
-    if !to.is_null() && !from.is_null() {
-        // SAFETY: the queue's storage for one entry and our ticket: four bytes each.
-        unsafe { to.write_unaligned(from.read_unaligned()) };
-    }
-}
-
-unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
 
 fn ask(request: Request) {
     if !crate::trainer_enabled() {

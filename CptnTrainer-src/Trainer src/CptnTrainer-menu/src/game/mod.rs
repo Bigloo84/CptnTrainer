@@ -242,35 +242,74 @@ fn resume_all(ids: &[u32]) {
 }
 
 /// Suspends every thread but the caller's; the returned guard resumes them.
+///
+/// Two passes, on purpose: the first counts so the vector's memory is
+/// reserved before anything is frozen. An allocation while threads are
+/// suspended could need the heap lock one of them holds — the hold
+/// would then never lift, and the whole title with it. (Threads born
+/// between the passes escape the hold; that window existed either way.)
 #[cfg(windows)]
 pub(crate) fn hold_threads() -> HeldThreads {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, SuspendThread, THREAD_SUSPEND_RESUME,
+        GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
     };
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
     }
-    let me = unsafe { GetCurrentThreadId() };
-    let mut ids = Vec::new();
     // SAFETY: a snapshot of this process's threads; the entry is ours.
     unsafe {
+        let me = GetCurrentThreadId();
+        let process = GetCurrentProcessId();
+        let mut count = 0usize;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap as isize == -1 {
+            return HeldThreads(Vec::new());
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                    count += 1;
+                }
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snap);
+        // Sized before the first suspension: no growth can happen while
+        // threads are frozen.
+        let mut ids = Vec::with_capacity(count + 8);
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap as isize != -1 {
             let mut entry: THREADENTRY32 = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
             if Thread32First(snap, &mut entry) != 0 {
                 loop {
-                    if entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != me
-                    {
+                    if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
                         // SAFETY: opens the thread for suspend only.
                         let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
                         if !t.is_null() {
                             SuspendThread(t);
                             windows_sys::Win32::Foundation::CloseHandle(t);
-                            ids.push(entry.th32ThreadID);
+                            // The capacity was reserved above; a spurious
+                            // extra thread id must never grow the vector
+                            // inside the hold.
+                            if ids.len() < ids.capacity() {
+                                ids.push(entry.th32ThreadID);
+                            } else {
+                                // SAFETY: not tracked, so not resumed by
+                                // the guard: undo the suspension at once.
+                                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                                if !t.is_null() {
+                                    ResumeThread(t);
+                                    windows_sys::Win32::Foundation::CloseHandle(t);
+                                }
+                            }
                         }
                     }
                     if Thread32Next(snap, &mut entry) == 0 {
@@ -280,8 +319,8 @@ pub(crate) fn hold_threads() -> HeldThreads {
             }
             windows_sys::Win32::Foundation::CloseHandle(snap);
         }
+        HeldThreads(ids)
     }
-    HeldThreads(ids)
 }
 
 /// The base of the title's module in this process: the largest of the
@@ -427,10 +466,12 @@ pub fn start() {
 }
 
 /// The injected build's way out for the game actions: the queue stops, the
-/// title's call site is put back the way it was, and the hook's stub is
-/// freed once a frame has passed so no call can still be inside it.
+/// title's call site is put back the way it was, and the threads already
+/// inside the hook are outwaited — the hook's stub and closure pages are
+/// never freed, so nothing a preempted thread can resume into is gone.
 /// Answers whether the title is clean — `false` when the call site could
-/// not be put back, in which case this module must stay loaded.
+/// not be put back or a thread would not leave, in which case this
+/// module must stay loaded.
 pub fn shutdown() -> bool {
     actions::quit();
     // The module-wait thread, when it is still looking for the title:
@@ -450,13 +491,24 @@ pub fn shutdown() -> bool {
         // frame once unloaded.
         let scripts_clear = scriptthread::uninstall();
         let clean = sites::uninstall();
-        if clean {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            sites::free_stub();
-        }
         // Entries the title's deferred queue still holds must find a
         // `ret`, not this module's code, once it is gone.
         actions::quiet_closures();
+        // The quiescence the unload stands on: the call sites are
+        // restored, so no thread can newly enter — but a thread already
+        // inside the frame hook or a running deferred says nothing
+        // through the sites. Every one of them is counted, and the
+        // module may only unmap once the last one left. Two seconds is
+        // frames upon frames; a timeout means something is stuck and
+        // the module stays loaded inert instead of unmapping under it.
+        // No fixed sleep can replace this: a preempted thread does not
+        // care about our delays.
+        let hooks_clear = actions::wait_hooks_settled(2000);
+        if !hooks_clear {
+            crate::game::log(
+                "game actions   shutdown: a thread is still inside the hook — staying loaded",
+            );
+        }
         // The presence thread is this module's code too: it leaves
         // before the unload, or the unload does not happen.
         let presence_gone = crate::discord::stop();
@@ -464,7 +516,7 @@ pub fn shutdown() -> bool {
         // uninject crash: staying loaded inert beats taking the game
         // down — the hooks are restored either way, so nothing of the
         // trainer shows any more.
-        return clean && scripts_clear && presence_gone;
+        return clean && scripts_clear && hooks_clear && presence_gone;
     }
     #[cfg(not(windows))]
     {

@@ -43,7 +43,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt,
     ClientToScreen, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GetDC, GetMonitorInfoW, GetStockObject, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    GetDC, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -104,6 +104,12 @@ struct Surface {
     hwnd: HWND,
     dc: HDC,
     dib: HBITMAP,
+    /// The bitmap the fresh DC held before ours — selecting it back is
+    /// the only way our DIB ever leaves the DC, and a bitmap still
+    /// selected cannot be deleted. (The old code selected
+    /// `GetStockObject(0)` — WHITE_BRUSH, never a bitmap: the call
+    /// failed and every resize leaked the old DIB.)
+    original: HBITMAP,
     bits: *mut u8,
     width: i32,
     height: i32,
@@ -170,6 +176,7 @@ impl Surface {
                 hwnd,
                 dc,
                 dib: std::ptr::null_mut(),
+                original: std::ptr::null_mut(),
                 bits: std::ptr::null_mut(),
                 width: 0,
                 height: 0,
@@ -186,6 +193,25 @@ impl Surface {
         }
     }
 
+    /// Releases the GDI side — the DC and any DIB still in it. The
+    /// window itself is DestroyWindow's. Called on the uninject path:
+    /// the module leaves, the process stays, and GDI objects belong to
+    /// the process — unreleased ones leak for the game's whole life.
+    fn destroy(&mut self) {
+        unsafe {
+            if !self.dib.is_null() {
+                SelectObject(self.dc, self.original);
+                DeleteObject(self.dib);
+                self.dib = std::ptr::null_mut();
+                self.bits = std::ptr::null_mut();
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+                self.dc = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// Makes the bitmap `width`x`height` pixels if it is not already.
     /// # Safety
     /// This thread only.
@@ -196,7 +222,7 @@ impl Surface {
         if !self.dib.is_null() {
             // Let go of the old bitmap before it is deleted (a bitmap
             // selected into a DC cannot be).
-            SelectObject(self.dc, GetStockObject(0));
+            SelectObject(self.dc, self.original);
             DeleteObject(self.dib);
             self.dib = std::ptr::null_mut();
             self.bits = std::ptr::null_mut();
@@ -223,7 +249,12 @@ impl Surface {
             self.height = 0;
             return;
         }
-        SelectObject(self.dc, dib);
+        let was = SelectObject(self.dc, dib);
+        if self.original.is_null() {
+            // The first selection says what the fresh DC held; every
+            // later one answers the DIB being replaced.
+            self.original = was;
+        }
         self.dib = dib;
         self.bits = bits.cast();
         self.width = width as i32;
@@ -420,15 +451,32 @@ pub fn run() {
     unsafe {
         timeBeginPeriod(1);
         register_class();
-        let Some(menu) = Surface::new("CptnTrainer menu", true, false) else {
+        // A failure halfway owes the process what was already taken:
+        // the earlier surfaces, the class, the timer resolution — the
+        // game outlives the trainer and keeps whatever is leaked here.
+        let mut menu = Surface::new("CptnTrainer menu", true, false);
+        let mut mods = Surface::new("CptnTrainer overlay", false, true);
+        let mut pointer = Surface::new("CptnTrainer pointer", true, false);
+        if menu.is_none() || mods.is_none() || pointer.is_none() {
+            for surface in [&mut menu, &mut mods, &mut pointer]
+                .into_iter()
+                .filter_map(Option::take)
+            {
+                DestroyWindow(surface.hwnd);
+                let mut surface = surface;
+                surface.destroy();
+            }
+            UnregisterClassW(CLASS.as_ptr(), GetModuleHandleW(std::ptr::null()));
+            timeEndPeriod(1);
+            log("the overlay's surfaces would not all build — the trainer stays asleep");
             return;
-        };
-        let Some(mods) = Surface::new("CptnTrainer overlay", false, true) else {
-            return;
-        };
-        let Some(pointer) = Surface::new("CptnTrainer pointer", true, false) else {
-            return;
-        };
+        }
+        // A failure returned above: the three are built.
+        let (menu, mods, pointer) = (
+            menu.unwrap_or_else(|| unreachable!()),
+            mods.unwrap_or_else(|| unreachable!()),
+            pointer.unwrap_or_else(|| unreachable!()),
+        );
         // Menu and pointer are topmost, so they are already above the
         // passive mods surface by z-order band; no cross-band ordering is
         // needed here.
@@ -774,20 +822,33 @@ pub fn run() {
         log("uninject: trainer threads stopped, title call handled");
         recorder::stop();
         log("uninject: recorder stopped, any recording saved");
-        hooks::uninstall();
+        let slots_clean = hooks::uninstall();
         log("uninject: input hooks restored");
-        // A beat for a call already inside the hook to return.
-        std::thread::sleep(Duration::from_millis(200));
+        // The input detours' quiescence, like the game hooks' inside
+        // shutdown(): the slots are restored, so no thread can newly
+        // enter — but one already inside a detour must leave before
+        // the module unmaps. Counted entries outwaited, never a fixed
+        // sleep: a preempted thread does not care about our delays.
+        let detours_clear = hooks::wait_detours_settled(2000);
+        if !detours_clear {
+            log("uninject: a thread is still inside an input detour — the trainer stays loaded, inert");
+        }
         DestroyWindow(overlay.menu.hwnd);
         DestroyWindow(overlay.mods.hwnd);
         DestroyWindow(overlay.pointer.hwnd);
+        // The GDI side too: the DCs and DIBs are the process's, not the
+        // module's — unreleased they leak for the game's whole life.
+        overlay.menu.destroy();
+        overlay.mods.destroy();
+        overlay.pointer.destroy();
         UnregisterClassW(CLASS.as_ptr(), GetModuleHandleW(std::ptr::null()));
         timeEndPeriod(1);
-        if !clean {
-            // The title's call site could not be put back: its stub
-            // still jumps into this module, so it stays loaded — quiet,
-            // but alive, rather than a crash in the game.
-            log("uninject: the title's call was not restored; the trainer stays loaded, inert");
+        if !clean || !slots_clean || !detours_clear {
+            // The title's call site could not be put back, or a hook
+            // chain or a live thread still leads into this module: it
+            // stays loaded — quiet, but alive, rather than a crash in
+            // the game.
+            log("uninject: something still leads into the module; the trainer stays loaded, inert");
             return;
         }
         log("uninject: unloading");
@@ -852,6 +913,12 @@ unsafe fn unload() {
         )
     };
     if found != 0 && !module.is_null() {
+        // The guard goes first: the next call never returns, and a
+        // handle left open past it would keep the named mutex alive
+        // forever — a fresh inject in this same session would meet the
+        // stale guard and bow out. Closed now, the object dies with the
+        // process's last handle and reinjection works.
+        crate::release_guard();
         // SAFETY: the module is ours; nothing of ours runs after this.
         unsafe { FreeLibraryAndExitThread(module, 0) };
     }
@@ -1155,6 +1222,10 @@ pub(crate) fn log(line: &str) {
 pub(crate) struct Dib {
     pub(crate) dc: windows_sys::Win32::Graphics::Gdi::HDC,
     bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    /// The bitmap the fresh DC held before ours: what must be selected
+    /// back before the delete — a bitmap still selected into a DC is
+    /// never destroyed, it only leaks.
+    original: windows_sys::Win32::Graphics::Gdi::HBITMAP,
     pub(crate) bits: *mut std::ffi::c_void,
 }
 
@@ -1192,8 +1263,13 @@ impl Dib {
                 DeleteDC(dc);
                 return None;
             }
-            SelectObject(dc, bmp);
-            Some(Dib { dc, bmp, bits })
+            let original = SelectObject(dc, bmp);
+            Some(Dib {
+                dc,
+                bmp,
+                original,
+                bits,
+            })
         }
     }
 }
@@ -1202,6 +1278,9 @@ impl Dib {
 impl Drop for Dib {
     fn drop(&mut self) {
         unsafe {
+            // Ours out of the DC first: a selected bitmap is not
+            // deletable, the call would only pretend.
+            SelectObject(self.dc, self.original);
             DeleteObject(self.bmp);
             DeleteDC(self.dc);
         }
