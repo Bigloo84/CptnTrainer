@@ -41,5 +41,13 @@
 ## État des releases
 
 - 3.4.0 quick wins + météo complète (166 types) ; 3.5.0 densités/freeze/gravité/sea level + sandbox ;
-  3.6.0 mod shop ; 3.6.1 presets usine (3 344) + pièces-du-véhicule ; 3.7.0 spooner (4 760 objets).
+  3.6.0 mod shop ; 3.6.1 presets usine (3 344) + pièces-du-véhicule ; 3.7.0 spooner (4 760 objets) ;
+  3.7.1 money gun + ground slam ; 3.7.2 slingshot/teleport guns.
+- Reste à faire : vehicle gun (magazine de véhicules pré-spawnés — gros morceau), car/ped rain
+  (adapter post_ped_spawn : positions paramétrables au lieu du ring doré), zombie mode (risque IA),
+  variantes de saut, spooner freecam/drag, wheels (EXP), langues de/pt-BR/ru.
+  Références : kerosene/src/sandbox.cpp (vehicle gun magazine lignes ~180-420, rain ~424+, zombie),
+  chiev-vi/samples/trainer/trainer.hpp (slingshot case 3, teleport case 4 — faits).
+- La machine objets (post_object_spawn) a un tag kind : 0 spooner → SPOONED_OBJECTS, 1 cash → MONEY_CASH.
+  post_ped_spawn est spécialisé ring doré + sonde sol — à paramétrer pour car/ped rain.
 - Référence recherche : Kerosene dans `C:\Users\kinde\AppData\Local\Temp\kerosene` (peut être effacé — re-extraire si besoin).
