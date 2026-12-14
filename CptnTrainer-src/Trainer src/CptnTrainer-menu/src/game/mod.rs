@@ -414,7 +414,12 @@ pub fn start() {
             Ok(thread) => {
                 *WAIT_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
             }
-            Err(_) => log("the game actions' thread could not be started"),
+            Err(_) => {
+                log("the game actions' thread could not be started");
+                // No thread will ever publish the boot: without this the
+                // dormancy sleeps forever — the degraded wake, as everywhere.
+                BOOT.store(BOOT_FAILED, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     #[cfg(not(windows))]

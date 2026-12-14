@@ -42,6 +42,7 @@
 mod hooks;
 mod overlay;
 mod recorder;
+mod version_proxy;
 
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::core::BOOL;

@@ -15357,7 +15357,7 @@ pub(super) unsafe fn start(base: usize, info: &Image, sites: Sites, hooked: Resu
     // the sticky flag the dormant overlay wakes on, and the watch ends.
     // A scan that gave no player-ped place makes the watch blind for
     // good: better a degraded wake than a trainer that sleeps forever.
-    let _ = std::thread::Builder::new()
+    let watched = std::thread::Builder::new()
         .name("CptnTrainer-world-watch".into())
         .spawn(|| {
             loop {
@@ -15379,6 +15379,12 @@ pub(super) unsafe fn start(base: usize, info: &Image, sites: Sites, hooked: Resu
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         });
+    if watched.is_err() {
+        // No watch will ever answer: better the degraded wake than a
+        // trainer asleep for good.
+        log("world: the watch could not start — the trainer wakes blind");
+        WORLD_REACHED.store(true, Ordering::Relaxed);
+    }
     crate::knobs::provide_game(crate::knobs::GameHook {
         available,
         value,

@@ -1161,6 +1161,33 @@ fn install_in(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&mods).map_err(|e| format!("cannot create the mods folder: {e}"))?;
     std::fs::copy(&trainer_src, mods.join(TRAINER_NAME))
         .map_err(|e| format!("cannot copy {TRAINER_NAME}: {e}"))?;
+    // The second carrying path: the same dll is a `version.dll` proxy,
+    // so a copy beside the exe is loaded by Windows itself at the
+    // process's birth — the runner needs no mods support at all for it.
+    // Both are dropped: whichever loads first runs the trainer, the
+    // other bows out (the per-process mutex in DllMain). A foreign
+    // version.dll — another mod's — is never overwritten: the native
+    // mods path remains, the coexistence note says so.
+    let proxy = dir.join("version.dll");
+    let proxy_note = if proxy.is_file() {
+        let ours = std::fs::read(&proxy)
+            .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
+            .unwrap_or(false);
+        if ours {
+            match std::fs::copy(&trainer_src, &proxy) {
+                Ok(_) => "install: version.dll proxy updated".to_string(),
+                Err(e) => format!("install: version.dll proxy could not be updated: {e}"),
+            }
+        } else {
+            "install: a version.dll is already there (another mod's) — the proxy copy is skipped, the mods copy carries".to_string()
+        }
+    } else {
+        match std::fs::copy(&trainer_src, &proxy) {
+            Ok(_) => "install: version.dll proxy placed beside the exe".to_string(),
+            Err(e) => format!("install: version.dll proxy could not be placed: {e}"),
+        }
+    };
+    log_line(&proxy_note);
     if let Some(parent) = install_state_path().parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1190,6 +1217,25 @@ fn uninstall() -> Result<String, String> {
         std::fs::remove_file(&trainer_path)
             .map_err(|e| format!("cannot remove {TRAINER_NAME}: {e}"))?;
         gone = true;
+    }
+    // The proxy copy goes too — but only when it is ours: a foreign
+    // version.dll (another mod's, never overwritten at install either)
+    // stays untouched whatever happens.
+    let proxy = dir.join("version.dll");
+    if proxy.is_file() {
+        let ours = std::fs::read(&proxy)
+            .map(|bytes| bytes.windows(b"CptnTrainer".len()).any(|w| w == b"CptnTrainer"))
+            .unwrap_or(false);
+        if ours {
+            match std::fs::remove_file(&proxy) {
+                Ok(()) => {
+                    log_line("uninstall: version.dll proxy removed");
+                }
+                Err(e) => log_line(&format!("uninstall: version.dll proxy could not be removed: {e}")),
+            }
+        } else {
+            log_line("uninstall: version.dll is not the trainer's — left in place");
+        }
     }
     let _ = std::fs::remove_file(install_state_path());
     log_line(&format!("uninstall: {} {}", if gone { "trainer removed from" } else { "nothing to remove in" }, dir.display()));

@@ -68,9 +68,22 @@ static REAL_XINPUT: AtomicUsize = AtomicUsize::new(0);
 /// bit `i` is `MASKED_VKS[i]`. A key that closed the menu (Enter,
 /// Backspace) stays hidden from the game until it is let go — the
 /// press that closed it must not reach the title.
-static KEY_HOLD: AtomicU16 = AtomicU16::new(0);
-/// The virtual keys the menu masks while open, as [`KEY_HOLD`] bits.
-const MASKED_VKS: [i32; 7] = [0x08, 0x0D, 0x25, 0x26, 0x27, 0x28, 0x2E];
+static KEY_HOLD: AtomicU32 = AtomicU32::new(0);
+/// The virtual keys the menu masks while open, as [`KEY_HOLD`] bits —
+/// every key the menu reads while open, no exceptions: the arrows and
+/// their number-pad twins (the classic trainer navigation), Enter,
+/// Backspace, Delete, the browsing hotkeys (H stars, J pins, F2
+/// renames) and the toggle keys themselves — the close's own F4 or
+/// Insert is the menu's too, and Insert hidden while the menu is up
+/// keeps a foreign overlay's menu (the scalers' key) from opening
+/// under it. A key the menu consumes must never also reach the title;
+/// everything else passes.
+const MASKED_VKS: [i32; 18] = [
+    0x08, 0x0D, 0x25, 0x26, 0x27, 0x28, 0x2E, // Back, Enter, arrows, Delete
+    0x60, 0x62, 0x64, 0x65, 0x66, 0x68, // numpad 0, 2, 4, 5, 6, 8
+    0x48, 0x4A, 0x71, // H, J, F2
+    0x2D, 0x73, // Insert, F4
+];
 /// The pad buttons the menu masks while open that were down at the
 /// close: they stay hidden until let go.
 static PAD_HOLD: AtomicU16 = AtomicU16::new(0);
@@ -186,17 +199,6 @@ pub fn ensure() {
 /// detours are this module's code and go with it, so they must not be
 /// left behind.
 
-/// The click gestures' swallow decisions, one bit a button (0 left,
-/// 1 right, 2 middle, 3 X1, 4 X2), taken at the press. A press and
-/// its release are one gesture: they must share one fate. Deciding
-/// again at the release — by where the cursor happens to be then —
-/// strands the window that got the press: drag a foreign window over
-/// the game and let go above it, and a freshly-looked-up release is
-/// swallowed while the press went to the window — it believes the
-/// button is still down and sticks to the cursor. The release reads
-/// its fate here instead and the bit clears.
-static GESTURE_SWALLOW: AtomicU32 = AtomicU32::new(0);
-
 /// The low-level mouse hook's handle and thread: the wheel and the
 /// buttons' swallowing do not depend on how the title reads its mouse
 /// (raw input, DirectInput) — the messages are seen before either.
@@ -238,11 +240,16 @@ static MOUSE_LL_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
 unsafe extern "system" fn keyboard_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: lparam is the hook's KBDLLHOOKSTRUCT.
-        let vk = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) }.vkCode as i32;
-        let swallowed = (cptn_trainer_menu::knobs::typing()
-            && matches!(vk, 0x10 | 0x11 | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0xA0..=0xA3 | 0xBD))
-            || (cptn_trainer_menu::is_open() && MASKED_VKS.contains(&vk));
-        if swallowed {
+        let keys = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let vk = keys.vkCode as i32;
+        // Presses of the menu's keys die here; releases ALWAYS pass —
+        // a key held when the menu opened must still deliver its
+        // release to the title, or the title keeps it down forever
+        // (the stuck-key bug this split exists to kill). An orphaned
+        // release is a no-op in every input handler, a missing one is
+        // a stuck key — the choice is not close.
+        let release = keys.flags & 0x80 != 0; // LLKHF_UP
+        if !release && menu_key_blocked(vk) {
             return 1;
         }
     }
@@ -274,15 +281,13 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Some((bit, down)) = gesture {
             knobs::set_ll_button(bit as u8, down);
         }
-        // A release follows its press's fate, whatever is under the
-        // cursor now: the bit the press left decides, and clears.
-        // Without it the window that took the press could keep the
-        // release stolen — a half-delivered click never ends.
-        let mut gesture_forced: Option<bool> = None;
-        if let Some((bit, false)) = gesture {
-            let prev = GESTURE_SWALLOW.fetch_and(!(1u32 << bit), Ordering::Relaxed);
-            gesture_forced = Some(prev & (1u32 << bit) != 0);
-        }
+        // Releases ALWAYS pass, whatever the press's fate was: a button
+        // held when the menu opened (still firing, still aiming) must
+        // deliver its release to the title or the title keeps it down
+        // forever — the stuck-button bug. A release whose press was
+        // swallowed is a harmless no-op in every input handler; a
+        // missing release is a stuck button — the choice is not close.
+        let is_release = matches!(gesture, Some((_, false)));
         // Only what truly lands on the title: WindowFromPoint answers
         // the window under the cursor in z-order, so a click for
         // another window floating over the game — the very click that
@@ -297,9 +302,7 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // the window it aimed at. Menu closed, this hook costs two
         // atomics and nothing more.
         let mut swallow = false;
-        // A forced pass — the press went through, so must its release —
-        // skips the whole verdict; a forced swallow is applied below.
-        if gesture_forced != Some(false)
+        if !is_release
             && knobs::pc_open()
             && knobs::in_game_rect(mouse.pt.x, mouse.pt.y) == Some(true)
         {
@@ -354,26 +357,10 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     WM_MOUSEWHEEL
                         | WM_MOUSEHWHEEL
                         | WM_LBUTTONDOWN
-                        | WM_LBUTTONUP
                         | WM_RBUTTONDOWN
-                        | WM_RBUTTONUP
                         | WM_MBUTTONDOWN
-                        | WM_MBUTTONUP
                         | WM_XBUTTONDOWN
-                        | WM_XBUTTONUP
                 );
-        }
-        // The press remembers its fate for its release; the forced
-        // release's fate overrides whatever the point says now.
-        if let Some((bit, true)) = gesture {
-            if swallow {
-                GESTURE_SWALLOW.fetch_or(1u32 << bit, Ordering::Relaxed);
-            } else {
-                GESTURE_SWALLOW.fetch_and(!(1u32 << bit), Ordering::Relaxed);
-            }
-        }
-        if gesture_forced == Some(true) {
-            swallow = true;
         }
         if swallow {
             if msg == WM_MOUSEWHEEL {
@@ -510,6 +497,44 @@ unsafe fn proc(dll: &str, name: &str) -> Option<usize> {
 /// function through `poll`'s own pointer. A masked key still held when
 /// the menu closes stays "up" until it is let go, so the press that
 /// closed the menu never reaches the title.
+/// The keys the menu's text entry types: letters, digits, space, minus,
+/// Escape and the modifiers — while a search or a rename is written,
+/// none of them may walk or shoot in the title.
+fn typing_key(vk: i32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0xA0..=0xA3 | 0xBD
+    )
+}
+
+/// Whether Ctrl is physically down, read through the real
+/// `GetAsyncKeyState` — the detour's own masking must never blind it.
+fn ctrl_really_down() -> bool {
+    let at = REAL_GAKS.load(Ordering::Relaxed);
+    if at == 0 {
+        return false;
+    }
+    let real: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(at) };
+    // SAFETY: a plain query of a virtual key.
+    let state = unsafe { real(0x11) };
+    state < 0
+}
+
+/// Whether this key is the menu's while the menu is open — the masking
+/// decision every path (key state, raw input, messages) shares. The
+/// masked set first; then F, but only while Ctrl is held — bare F is
+/// the game's own (it enters vehicles), Ctrl+F is the menu's search,
+/// and only the chord may be kept. While typing, every typing key.
+fn menu_key_blocked(vk: i32) -> bool {
+    if cptn_trainer_menu::knobs::typing() && typing_key(vk) {
+        return true;
+    }
+    if !cptn_trainer_menu::is_open() {
+        return false;
+    }
+    MASKED_VKS.contains(&vk) || (vk == 0x46 && ctrl_really_down())
+}
+
 #[inline(never)]
 unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
     let real: unsafe extern "system" fn(i32) -> i16 =
@@ -518,36 +543,37 @@ unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
     if MOUSE_VKS.contains(&vk) && cptn_trainer_menu::knobs::pc_open() {
         return 0;
     }
-    // The menu's text entry takes the typing keys: no walking with WASD
-    // while a search or a name is typed.
-    if cptn_trainer_menu::knobs::typing()
-        && matches!(vk, 0x10 | 0x11 | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0xA0..=0xA3 | 0xBD)
-    {
-        return 0;
+    if !menu_key_blocked(vk) {
+        // Not the menu's — except a masked key still held from the
+        // close: it stays hidden until let go, so the press that
+        // closed the menu never reaches the title.
+        let physical = real(vk);
+        if let Some(bit) = MASKED_VKS.iter().position(|&k| k == vk).map(|i| 1u32 << i) {
+            if physical < 0 {
+                if KEY_HOLD.load(Ordering::Relaxed) & bit != 0 {
+                    return 0;
+                }
+            } else {
+                KEY_HOLD.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+        return physical;
     }
-    let Some(bit) = MASKED_VKS.iter().position(|&k| k == vk).map(|i| 1u16 << i) else {
-        return real(vk);
+    let Some(bit) = MASKED_VKS.iter().position(|&k| k == vk).map(|i| 1u32 << i) else {
+        // A typing key or the chord's F: hidden while the state says
+        // so, no hold to track — they are never the close's own press.
+        return 0;
     };
     let physical = real(vk);
     let down = physical < 0;
-    if cptn_trainer_menu::is_open() {
-        // Held or not, the game sees "up"; remember which masked keys
-        // are down so the ones held at the close stay hidden.
-        if down {
-            KEY_HOLD.fetch_or(bit, Ordering::Relaxed);
-        } else {
-            KEY_HOLD.fetch_and(!bit, Ordering::Relaxed);
-        }
-        return 0;
-    }
+    // Held or not, the game sees "up"; remember which masked keys
+    // are down so the ones held at the close stay hidden.
     if down {
-        if KEY_HOLD.load(Ordering::Relaxed) & bit != 0 {
-            return 0;
-        }
+        KEY_HOLD.fetch_or(bit, Ordering::Relaxed);
     } else {
         KEY_HOLD.fetch_and(!bit, Ordering::Relaxed);
     }
-    physical
+    0
 }
 
 /// `XInputGetState`, with the pad buttons the menu consumes hidden while
@@ -650,12 +676,13 @@ unsafe extern "system" fn raw_input_detour(
     let result = real(raw, command, data, size, header_size);
     // A keyboard packet: the port reads the keyboard through raw input
     // (the translated image itself imports no input API at all), so this
-    // is THE keyboard channel into the title. While the menu's text
-    // entry types every packet is emptied — no walking with WASD
-    // mid-sentence; while it is merely open the navigation keys are,
-    // the same set `gak_detour` masks — arrows, Enter, Backspace,
-    // Delete — so navigating the menu never steers the game.
-    // (RAWKEYBOARD: MakeCode +0, VKey +6 after the header.)
+    // is THE keyboard channel into the title. While the menu is open the
+    // menu's keys are emptied here — the same set `gak_detour` masks —
+    // so navigating the menu never steers the game. Presses only:
+    // releases pass always, or a key held when the menu opened would
+    // stay down in the title forever — the stuck keys this split kills.
+    // (RAWKEYBOARD: MakeCode +0, Flags +2, VKey +6 after the header;
+    // RI_KEY_BREAK is the flags' low bit.)
     if command == RID_INPUT
         && !data.is_null()
         && result != u32::MAX
@@ -663,10 +690,9 @@ unsafe extern "system" fn raw_input_detour(
         && data.cast::<u32>().read_unaligned() == 1
     {
         let kb = data.cast::<u8>().add(RAW_HEADER);
+        let flags = kb.add(2).cast::<u16>().read_unaligned();
         let vkey = kb.add(6).cast::<u16>().read_unaligned() as i32;
-        let masked = cptn_trainer_menu::knobs::typing()
-            || (cptn_trainer_menu::is_open() && MASKED_VKS.contains(&vkey));
-        if masked {
+        if flags & 1 == 0 && menu_key_blocked(vkey) {
             kb.cast::<u16>().write_unaligned(0);
             kb.add(6).cast::<u16>().write_unaligned(0xFF);
         }
@@ -690,7 +716,16 @@ unsafe extern "system" fn raw_input_detour(
     // Relative moves only: an absolute packet (a tablet, a remote
     // desktop) keeps its place, a zero there would jump to the corner.
     let absolute = mouse.cast::<u16>().read_unaligned() & 1 != 0;
-    mouse.add(4).cast::<u32>().write_unaligned(0);
+    // Presses, wheel and moves die here — but the RELEASE bits survive:
+    // a button held when the menu opened must still deliver its release
+    // to the title, or the title keeps firing forever. (usButtonFlags:
+    // the ups are 0x0002/0x0008/0x0020/0x0080; writing them back alone
+    // clears the downs, the wheel bits and the wheel delta in one pass.)
+    let buttons = mouse.add(4).cast::<u16>().read_unaligned();
+    mouse
+        .add(4)
+        .cast::<u32>()
+        .write_unaligned(u32::from(buttons & 0x00AA));
     mouse.add(8).cast::<u32>().write_unaligned(0);
     if !absolute {
         mouse.add(12).cast::<i32>().write_unaligned(0);
