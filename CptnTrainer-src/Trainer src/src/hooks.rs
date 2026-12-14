@@ -153,8 +153,9 @@ static PATCHED_SLOTS: std::sync::Mutex<Vec<PatchedSlot>> = std::sync::Mutex::new
 
 /// The detour addresses of this module — what a slot holding one is
 /// allowed to be restored from.
-fn our_detours() -> [usize; 8] {
+fn our_detours() -> [usize; 9] {
     [
+        pad_state_detour as *const () as usize,
         translate_detour as *const () as usize,
         dispatch_detour as *const () as usize,
         gak_detour as *const () as usize,
@@ -251,6 +252,29 @@ pub fn install() {
     log("input hooks installed");
 }
 
+/// The last [`ensure_async`] pass's thread, joined before the next one
+/// and by the uninstall: nothing of it may still run when the module
+/// leaves.
+static KEEPER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// [`ensure`] on a thread of its own: the overlay's loop asks for it on
+/// its beat and goes on drawing — a pass over every module's imports
+/// never holds up the speedometer or the pointer. A pass still running
+/// is left to finish; the next beat asks again.
+pub fn ensure_async() {
+    let mut keeper = KEEPER.lock().unwrap_or_else(|e| e.into_inner());
+    if keeper.as_ref().is_some_and(|h| !h.is_finished()) {
+        return;
+    }
+    if let Some(done) = keeper.take() {
+        let _ = done.join();
+    }
+    *keeper = std::thread::Builder::new()
+        .name("CptnTrainer-imports".into())
+        .spawn(ensure)
+        .ok();
+}
+
 /// Again, for the modules loaded since (the pads' dll on its first use):
 /// one pass patches every target, and already-patched slots are left alone,
 /// so repeating it keeps late modules covered without rewriting them all.
@@ -338,13 +362,25 @@ pub fn ensure() {
             }
         }
         let mut patched = [0usize; 8];
-        patch_imports_many(&targets[..target_count], &mut patched[..target_count]);
+        // A full walk on the first pass and every ten seconds; between,
+        // the late-loaded modules only.
+        let full = {
+            static LAST_FULL: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            let mut last = LAST_FULL.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        };
+        patch_imports_many(&targets[..target_count], &mut patched[..target_count], full);
         for (mouse_index, name) in ["SetCursorPos", "ClipCursor", "GetRawInputData", "GetRawInputBuffer"]
             .into_iter()
             .enumerate()
         {
             let target = mouse_targets[mouse_index];
-            if target != usize::MAX && patched[target] == 0 {
+            if full && target != usize::MAX && patched[target] == 0 {
                 // The title resolves it dynamically: the detour never
                 // fires and the lock survives — the unlock beat in
                 // overlay.rs is what frees the pointer then.
@@ -354,6 +390,8 @@ pub fn ensure() {
         // The menu reads the real functions itself: its own import slots
         // are detoured like everyone else's.
         cptn_trainer_menu::poll::set_real_inputs(gaks, xinput);
+        // The game's own pad door, past every backend the port has.
+        ensure_pad_state();
     }
 }
 
@@ -382,8 +420,12 @@ static MSG_BLOCKED: AtomicU32 = AtomicU32::new(0);
 static RAW_HOLLOWED: AtomicU32 = AtomicU32::new(0);
 static GAKS_MASKED: AtomicU32 = AtomicU32::new(0);
 static LL_REARMS: AtomicU32 = AtomicU32::new(0);
+static PAD_HIDDEN: AtomicU32 = AtomicU32::new(0);
 /// The hook thread's message asking it to set its hooks afresh.
 const WM_REARM: u32 = 0x8000 + 0x31;
+/// The hook thread's message asking it to set or remove the mouse hook
+/// as the New PC menu's state asks.
+const WM_MOUSE_SYNC: u32 = 0x8000 + 0x32;
 static MOUSE_LL_TID: AtomicU32 = AtomicU32::new(0);
 static MOUSE_LL_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
@@ -586,6 +628,8 @@ pub fn install_mouse_ll() {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_REARM {
                 arm_ll();
+            } else if msg.message == WM_MOUSE_SYNC {
+                sync_mouse_ll();
             }
         }
         disarm_ll();
@@ -601,6 +645,7 @@ unsafe fn disarm_ll() {
         let mouse = MOUSE_LL.swap(0, Ordering::Relaxed);
         if mouse != 0 {
             UnhookWindowsHookEx(mouse as _);
+            cptn_trainer_menu::knobs::ll_gone();
         }
         let kb = KB_LL.swap(0, Ordering::Relaxed);
         if kb != 0 {
@@ -635,13 +680,48 @@ unsafe fn arm_ll() -> bool {
         } else {
             KB_LL.store(kb_hook as usize, Ordering::Relaxed);
         }
+        sync_mouse_ll();
+        !kb_hook.is_null() || MOUSE_LL.load(Ordering::Relaxed) != 0
+    }
+}
+
+/// Sets the low-level mouse hook while the New PC menu is open and
+/// removes it otherwise, on the hook thread. A mouse hook puts every
+/// mouse event of the whole desktop through this thread before anyone
+/// gets it — a few microseconds each, but a game thread's camera reads
+/// them by the thousand a second, and any delay of this thread is felt
+/// as a stutter in the aim. Only that menu needs the mouse kept from
+/// the title, so only it pays for the hook. Its button view restarts
+/// from the key state at each setting — nothing is swallowed then.
+unsafe fn sync_mouse_ll() {
+    unsafe {
+        let want = cptn_trainer_menu::knobs::pc_open();
+        let have = MOUSE_LL.load(Ordering::Relaxed) != 0;
+        if want == have {
+            return;
+        }
+        if !want {
+            let mouse = MOUSE_LL.swap(0, Ordering::Relaxed);
+            if mouse != 0 {
+                UnhookWindowsHookEx(mouse as _);
+            }
+            cptn_trainer_menu::knobs::ll_gone();
+            return;
+        }
+        let real = REAL_GAKS.load(Ordering::Relaxed);
+        if real != 0 {
+            let gaks: unsafe extern "system" fn(i32) -> i16 = std::mem::transmute(real);
+            for (bit, vk) in MOUSE_VKS.iter().enumerate() {
+                cptn_trainer_menu::knobs::set_ll_button(bit as u8, gaks(*vk) < 0);
+            }
+        }
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), std::ptr::null_mut(), 0);
         if hook.is_null() {
             log("mouse hook: SetWindowsHookExW failed");
+            cptn_trainer_menu::knobs::ll_gone();
         } else {
             MOUSE_LL.store(hook as usize, Ordering::Relaxed);
         }
-        !(hook.is_null() && kb_hook.is_null())
     }
 }
 
@@ -679,6 +759,13 @@ pub fn ll_watchdog() {
     let gaks: unsafe extern "system" fn(i32) -> i16 = unsafe { std::mem::transmute(real) };
     let open = cptn_trainer_menu::is_open();
     let was_open = WAS_OPEN.swap(open, Ordering::Relaxed);
+    static WAS_PC: AtomicBool = AtomicBool::new(false);
+    let pc = cptn_trainer_menu::knobs::pc_open();
+    if WAS_PC.swap(pc, Ordering::Relaxed) != pc {
+        let tid = MOUSE_LL_TID.load(Ordering::Relaxed);
+        // SAFETY: a plain post to the hook thread's queue.
+        unsafe { PostThreadMessageW(tid, WM_MOUSE_SYNC, 0, 0) };
+    }
     let now = Instant::now();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let (last_event, last_rearm) = last.get_or_insert((now, now));
@@ -692,11 +779,12 @@ pub fn ll_watchdog() {
     }
     if was_open && !open {
         log(&format!(
-            "input barrier while open: hook swallowed {}, messages blocked {}, raw hollowed {}, key state masked {}, hook re-arms {}",
+            "input barrier while open: hook swallowed {}, messages blocked {}, raw hollowed {}, key state masked {}, pad states hollowed {}, hook re-arms {}",
             KB_SWALLOWED.swap(0, Ordering::Relaxed),
             MSG_BLOCKED.swap(0, Ordering::Relaxed),
             RAW_HOLLOWED.swap(0, Ordering::Relaxed),
             GAKS_MASKED.swap(0, Ordering::Relaxed),
+            PAD_HIDDEN.swap(0, Ordering::Relaxed),
             LL_REARMS.swap(0, Ordering::Relaxed),
         ));
     }
@@ -768,6 +856,10 @@ pub fn uninstall_mouse_ll() {
 /// can call through it any more, it is not counted against the unload.
 pub fn uninstall() -> bool {
     uninstall_mouse_ll();
+    // A pass in flight would write a slot behind the restore's back.
+    if let Some(pass) = KEEPER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = pass.join();
+    }
     let slots = std::mem::take(&mut *PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()));
     let ours = our_detours();
     let mut unrestored = 0usize;
@@ -1018,6 +1110,221 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
     result
 }
 
+/// The title's own pad reader. The port hands the game the console's
+/// GameInput API, and every pad the port knows — XInput, its native
+/// PlayStation HID reader, SDL — is merged into the gamepad state a
+/// GameInput reading returns. That reading's `GetGamepadState` is the
+/// one door every controller press goes through on its way to the
+/// game, whatever the pad and the backend: hollowed there, nothing of
+/// the menu's buttons is left for the title.
+///
+/// The reading's vtable lies in the host image's read-only data; it is
+/// found by its shape, not by an address, so a rebuilt port still
+/// matches: an array of at least 25 code pointers (IUnknown and the 22
+/// methods of `IGameInputReading`) whose `GetInputKind` (slot 3)
+/// answers keyboard (0x10) or gamepad (0x40000) and whose
+/// `GetGamepadState` (slot 22) begins by testing its out pointer.
+const READING_SLOTS: usize = 25;
+const SLOT_INPUT_KIND: usize = 3;
+const SLOT_GAMEPAD_STATE: usize = 22;
+
+/// The real `GetGamepadState` of the reading vtable(s) patched.
+static REAL_PAD_STATE: AtomicUsize = AtomicUsize::new(0);
+/// The vtable slots found (patched or due), so the search runs once.
+static PAD_SLOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// The menu buttons held at the close, in XInput's bit space: hidden
+/// until let go, like the XInput path's own hold.
+static GI_HOLD: AtomicU16 = AtomicU16::new(0);
+
+/// XInput's buttons against GameInput's `GameInputGamepadButtons`.
+const GI_BUTTONS: [(u16, u32); 14] = [
+    (0x0001, 0x0040), // D-pad up
+    (0x0002, 0x0080), // D-pad down
+    (0x0004, 0x0100), // D-pad left
+    (0x0008, 0x0200), // D-pad right
+    (0x0010, 0x0001), // Start / Menu
+    (0x0020, 0x0002), // Back / View
+    (0x0040, 0x1000), // L3
+    (0x0080, 0x2000), // R3
+    (0x0100, 0x0400), // LB
+    (0x0200, 0x0800), // RB
+    (0x1000, 0x0004), // A
+    (0x2000, 0x0008), // B
+    (0x4000, 0x0010), // X
+    (0x8000, 0x0020), // Y
+];
+
+fn gi_to_xinput(gi: u32) -> u16 {
+    GI_BUTTONS
+        .iter()
+        .filter(|(_, g)| gi & g != 0)
+        .fold(0, |acc, (x, _)| acc | x)
+}
+
+fn xinput_to_gi(x: u16) -> u32 {
+    GI_BUTTONS
+        .iter()
+        .filter(|(b, _)| x & b != 0)
+        .fold(0, |acc, (_, g)| acc | g)
+}
+
+/// The buttons the title may see of `buttons` (GameInput bits), with
+/// the menu's open state and the close's hold applied — the XInput
+/// path's exact rules, in GameInput's bit space.
+fn pad_visible(buttons: u32) -> u32 {
+    let down = gi_to_xinput(buttons);
+    let hidden = if cptn_trainer_menu::is_open() {
+        // Which menu buttons are down right now: at the close these
+        // are the ones that must stay hidden.
+        GI_HOLD.store(down & PAD_MASK, Ordering::Relaxed);
+        PAD_MASK
+    } else {
+        // The buttons still held from the close stay hidden; a press
+        // after it reaches the game. PAD_LINGER is the menu thread's
+        // snapshot of the press that closed the menu.
+        let hold = (GI_HOLD.load(Ordering::Relaxed) | cptn_trainer_menu::input::pad_linger()) & down;
+        GI_HOLD.store(GI_HOLD.load(Ordering::Relaxed) & down, Ordering::Relaxed);
+        hold
+    };
+    buttons & !xinput_to_gi(hidden)
+}
+
+/// `IGameInputReading::GetGamepadState`: the reading's state, its menu
+/// buttons hollowed while the menu is open. The sticks and triggers
+/// pass — the menu never reads them.
+#[inline(never)]
+unsafe extern "system" fn pad_state_detour(this: *mut c_void, state: *mut u32) -> bool {
+    let _activity = DetourActivity::enter();
+    let real: unsafe extern "system" fn(*mut c_void, *mut u32) -> bool =
+        std::mem::transmute(REAL_PAD_STATE.load(Ordering::Relaxed));
+    let ok = real(this, state);
+    if ok && !state.is_null() {
+        // GameInputGamepadState: the buttons word first.
+        let buttons = state.read_unaligned();
+        let visible = pad_visible(buttons);
+        if visible != buttons {
+            PAD_HIDDEN.fetch_add(1, Ordering::Relaxed);
+            state.write_unaligned(visible);
+        }
+    }
+    ok
+}
+
+/// The executable and the read-only spans of the module at `base`, from
+/// its section table.
+fn image_spans(base: usize) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    let lfanew = read_u32_at(base + 0x3C)? as usize;
+    let nt = base + lfanew;
+    if read_u32_at(nt)? != 0x0000_4550 {
+        return None;
+    }
+    let sections = usize::from(read_u16_at(nt + 6)?);
+    let optional = usize::from(read_u16_at(nt + 20)?);
+    let table = nt + 24 + optional;
+    let (mut code, mut data) = (Vec::new(), Vec::new());
+    for k in 0..sections.min(96) {
+        let at = table + k * 40;
+        let size = read_u32_at(at + 8)? as usize;
+        let rva = read_u32_at(at + 12)? as usize;
+        let flags = read_u32_at(at + 36)?;
+        let span = (base + rva, base + rva + size);
+        // IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE
+        if flags & 0x2000_0000 != 0 {
+            code.push(span);
+        } else if flags & 0x8000_0000 == 0 && flags & 0x4000_0000 != 0 {
+            data.push(span);
+        }
+    }
+    Some((code, data))
+}
+
+/// Whether `bytes` holds `needle`.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The reading vtables' `GetGamepadState` slots in the image at `base`.
+fn find_pad_slots(base: usize) -> Vec<usize> {
+    let Some((code, data)) = image_spans(base) else {
+        return Vec::new();
+    };
+    let is_code = |q: u64| code.iter().any(|&(a, b)| (a as u64..b as u64).contains(&q));
+    let mut found = Vec::new();
+    for (start, end) in data {
+        let mut bytes = vec![0u8; end - start];
+        if !read_mem(start, &mut bytes) {
+            continue;
+        }
+        let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap_or([0; 8]));
+        let mut i = 0usize;
+        while i + READING_SLOTS * 8 <= bytes.len() {
+            // A vtable starts after a non-pointer: a run's start only.
+            if (i >= 8 && is_code(word(i - 8))) || !(0..READING_SLOTS).all(|k| is_code(word(i + k * 8))) {
+                i += 8;
+                continue;
+            }
+            let mut kind = [0u8; 24];
+            let mut gamepad = [0u8; 3];
+            if read_mem(word(i + SLOT_INPUT_KIND * 8) as usize, &mut kind)
+                && read_mem(word(i + SLOT_GAMEPAD_STATE * 8) as usize, &mut gamepad)
+                // mov e?x, 0x10 / mov e?x, 0x40000 — keyboard or gamepad
+                && holds(&kind, &[0x10, 0, 0, 0])
+                && holds(&kind, &[0, 0, 4, 0])
+                && kind.contains(&0xC3)
+                // test rdx, rdx
+                && gamepad == [0x48, 0x85, 0xD2]
+            {
+                found.push(start + i + SLOT_GAMEPAD_STATE * 8);
+            }
+            i += 8;
+        }
+    }
+    found
+}
+
+/// Finds the reading vtables once and points their `GetGamepadState`
+/// at the detour; later calls only re-point a slot something reverted.
+/// Logged once: how many were found — none means the controller goes
+/// through the XInput detour alone.
+fn ensure_pad_state() {
+    static SEARCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut slots = PAD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !SEARCHED.swap(true, Ordering::Relaxed) {
+        // SAFETY: the process's own exe, always mapped.
+        *slots = find_pad_slots(unsafe { GetModuleHandleW(std::ptr::null()) } as usize);
+        log(&format!(
+            "pad hook: {} GameInput reading vtable(s) found{}",
+            slots.len(),
+            if slots.is_empty() { " — the controller is masked through XInput only" } else { "" }
+        ));
+    }
+    let detour = pad_state_detour as *const () as usize;
+    for &slot in slots.iter() {
+        let Some(current) = read_u64_at(slot) else { continue };
+        if current as usize == detour {
+            continue;
+        }
+        // Every reading vtable shares the one real function or each has
+        // its own: the first real one is kept, a differing one is left
+        // alone rather than routed to the wrong function.
+        let real = REAL_PAD_STATE.load(Ordering::Relaxed);
+        if real != 0 && real != current as usize {
+            continue;
+        }
+        REAL_PAD_STATE.store(current as usize, Ordering::Relaxed);
+        if write_slot(slot, detour) {
+            let mut tracked = PATCHED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            if !tracked.iter().any(|s| s.slot == slot) {
+                tracked.push(PatchedSlot {
+                    slot,
+                    detour,
+                    original: current as usize,
+                });
+            }
+        }
+    }
+}
+
 /// `SetCursorPos`: while the New PC menu is open the title's re-centring
 /// is answered "done" without moving the pointer — the player moves it.
 #[inline(never)]
@@ -1226,7 +1533,13 @@ struct ImportTarget<'a> {
 /// that target's detour, with one module snapshot for the whole batch.
 /// `patched` counts the slots holding the wanted detour, whether they were
 /// written now or had survived since an earlier pass.
-unsafe fn patch_imports_many(targets: &[ImportTarget<'_>], patched: &mut [usize]) {
+///
+/// `full` walks every module; otherwise only the modules this pass has
+/// never seen are walked — the 500 ms beat looks for the late-loaded
+/// ones at the cost of one module snapshot, and the full walk (which
+/// also repairs a slot something reverted) comes every few seconds.
+unsafe fn patch_imports_many(targets: &[ImportTarget<'_>], patched: &mut [usize], full: bool) {
+    static SEEN: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
     if targets.len() != patched.len() {
         return;
     }
@@ -1244,8 +1557,17 @@ unsafe fn patch_imports_many(targets: &[ImportTarget<'_>], patched: &mut [usize]
     if Module32FirstW(snap, &mut entry) != 0 {
         loop {
             let base = entry.modBaseAddr as usize;
+            let size = entry.modBaseSize as usize;
             if base != 0 {
-                patch_module(base, entry.modBaseSize as usize, targets, patched);
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let new = !seen.contains(&(base, size));
+                if new {
+                    seen.push((base, size));
+                }
+                drop(seen);
+                if full || new {
+                    patch_module(base, size, targets, patched);
+                }
             }
             if Module32NextW(snap, &mut entry) == 0 {
                 break;
@@ -1304,43 +1626,58 @@ unsafe fn patch_module(
         if !inside(names, 8, image_size) || !inside(first_thunk as usize, 8, image_size) {
             continue;
         }
-        for i in 0..MAX_THUNKS {
-            if !inside(names + i * 8, 8, image_size) {
+        // The thunks come in blocks of one kernel read each, and every
+        // import's name is read once and held against all the targets:
+        // a pass over a game's modules is a few thousand reads, not the
+        // hundreds of thousands a read per thunk per target came to.
+        const BLOCK: usize = 256;
+        let mut block = [0u8; BLOCK * 8];
+        let mut i = 0usize;
+        'thunks: while i < MAX_THUNKS {
+            let room = (image_size.saturating_sub(names + i * 8) / 8).min(BLOCK);
+            if room == 0 {
                 break;
             }
-            let Some(entry) = read_u64_at(base + names + i * 8) else {
-                break;
-            };
-            if entry == 0 {
+            let chunk = &mut block[..room * 8];
+            if !read_mem(base + names + i * 8, chunk) {
                 break;
             }
-            // Ordinal imports have the high bit set; ours are by name.
-            if entry & (1 << 63) != 0 {
-                continue;
-            }
-            for (target_index, target) in targets.iter().enumerate() {
-                // The message pair is the title's barrier, never this
-                // module's own: our windows' loops dispatch through them,
-                // and the unload itself must not count as a thread inside.
-                if base == own_base()
-                    && matches!(target.name, "TranslateMessage" | "DispatchMessageW")
-                {
+            for k in 0..room {
+                let entry = u64::from_le_bytes(chunk[k * 8..k * 8 + 8].try_into().unwrap_or([0; 8]));
+                if entry == 0 {
+                    break 'thunks;
+                }
+                let index = i + k;
+                // Ordinal imports have the high bit set; ours are by name.
+                if entry & (1 << 63) != 0 {
                     continue;
                 }
-                if !import_name_is(base, image_size, entry as u32, target.name.as_bytes()) {
+                let Some(name) = import_name(base, image_size, entry as u32) else {
                     continue;
-                }
-                let slot_rva = first_thunk as usize + i * 8;
+                };
+                let Some(target_index) = targets.iter().position(|target| {
+                    // The message pair is the title's barrier, never this
+                    // module's own: our windows' loops dispatch through
+                    // them, and the unload itself must not count as a
+                    // thread inside.
+                    name.is(target.name.as_bytes())
+                        && !(base == own_base()
+                            && matches!(target.name, "TranslateMessage" | "DispatchMessageW"))
+                }) else {
+                    continue;
+                };
+                let target = &targets[target_index];
+                let slot_rva = first_thunk as usize + index * 8;
                 if !inside(slot_rva, 8, image_size) {
-                    break;
+                    break 'thunks;
                 }
                 let slot = base + slot_rva;
-                let already = read_u64_at(slot) == Some(target.detour as u64);
-                if already {
+                let current = read_u64_at(slot);
+                if current == Some(target.detour as u64) {
                     patched[target_index] += 1;
-                    break;
+                    continue;
                 }
-                if let Some(current) = read_u64_at(slot)
+                if let Some(current) = current
                     && write_slot(slot, target.detour)
                 {
                     patched[target_index] += 1;
@@ -1357,8 +1694,8 @@ unsafe fn patch_module(
                         });
                     }
                 }
-                break;
             }
+            i += room;
         }
     }
 }
@@ -1401,21 +1738,27 @@ fn import_directory(base: usize, image_size: usize) -> Option<(usize, usize)> {
 /// `IMAGE_IMPORT_BY_NAME`: a hint, then the name's bytes). The compare
 /// reads one bounded window through the kernel — an unterminated or
 /// truncated name is a mismatch, never an overread.
-fn import_name_is(base: usize, image_size: usize, rva: u32, name: &[u8]) -> bool {
+fn import_name(base: usize, image_size: usize, rva: u32) -> Option<ImportName> {
     // The window covers the hint, the longest target name and its NUL.
     let mut window = [0u8; 2 + 32];
-    let at = base.wrapping_add(rva as usize);
     if rva as usize >= image_size {
-        return false;
+        return None;
     }
-    if !read_mem(at, &mut window) {
-        return false;
+    // A name near the image's end reads short: the window shrinks to
+    // what is inside, so the read never fails on the last import.
+    let len = window.len().min(image_size - rva as usize);
+    read_mem(base.wrapping_add(rva as usize), &mut window[..len]).then_some(ImportName(window))
+}
+
+/// An import's `IMAGE_IMPORT_BY_NAME` window: the hint, then the name.
+struct ImportName([u8; 34]);
+
+impl ImportName {
+    /// Whether the name is exactly `name` (its NUL right after).
+    fn is(&self, name: &[u8]) -> bool {
+        let bytes = &self.0[2..];
+        name.len() < bytes.len() && bytes[..name.len()] == *name && bytes[name.len()] == 0
     }
-    if name.len() + 1 > 32 {
-        return false;
-    }
-    let bytes = &window[2..];
-    bytes[..name.len()] == *name && bytes[name.len()] == 0
 }
 
 /// `text` as a null-terminated UTF-16 string.
@@ -1521,6 +1864,52 @@ mod tests {
         fn drop(&mut self) {
             unsafe { VirtualFree(self.memory, 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn gameinput_buttons_map_both_ways() {
+        // A, B, the D-pad, RB, L3 and R3 in GameInput's bits.
+        assert_eq!(super::xinput_to_gi(PAD_MENU), 0x3BCC);
+        for bit in 0..16 {
+            let x = 1u16 << bit;
+            if super::GI_BUTTONS.iter().any(|(b, _)| *b == x) {
+                assert_eq!(super::gi_to_xinput(super::xinput_to_gi(x)), x);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn the_reading_vtable_is_found_in_the_real_port() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW,
+        };
+        let path: Vec<u16> = "E:/GTA 6/VODKA/vodka.exe".encode_utf16().chain([0]).collect();
+        let module = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
+        assert!(!module.is_null(), "vodka.exe not loadable here");
+        let base = module as usize;
+        let slots = super::find_pad_slots(base);
+        eprintln!("FOUND {:?}", slots.iter().map(|s| format!("{:#x}", s - base)).collect::<Vec<_>>());
+        assert_eq!(slots.len(), 1);
+        // The real function through the detour, on a reading laid out
+        // as the port lays it: kind byte at +0x28, the state at +0x2C.
+        let real = unsafe { (slots[0] as *const usize).read() };
+        super::REAL_PAD_STATE.store(real, std::sync::atomic::Ordering::Relaxed);
+        let mut reading = [0u8; 0x50];
+        reading[0x2C..0x30].copy_from_slice(&0x3BDCu32.to_le_bytes());
+        reading[0x30..0x34].copy_from_slice(&0.5f32.to_le_bytes());
+        let mut state = [0u32; 7];
+        let ok = unsafe { super::pad_state_detour(reading.as_mut_ptr().cast(), state.as_mut_ptr()) };
+        assert!(ok);
+        // Menu closed: everything passes, the stick value included.
+        assert_eq!(state[0], 0x3BDC);
+        assert_eq!(f32::from_bits(state[1]), 0.5);
+        // A keyboard reading answers false and leaves the state alone.
+        reading[0x28] = 1;
+        let mut untouched = [7u32; 7];
+        let ok = unsafe { super::pad_state_detour(reading.as_mut_ptr().cast(), untouched.as_mut_ptr()) };
+        assert!(!ok);
+        assert_eq!(untouched, [7; 7]);
     }
 
     #[test]
@@ -1715,3 +2104,4 @@ mod tests {
         assert_eq!(module.read_u64(0x408), 0x2222);
     }
 }
+

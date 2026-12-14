@@ -525,8 +525,9 @@ pub fn run() {
             if last_find.elapsed() >= FIND_EVERY {
                 last_find = Instant::now();
                 game.find();
-                // Modules loaded since (the pads' dll on first use).
-                hooks::ensure();
+                // Modules loaded since (the pads' dll on first use), off
+                // this thread: the drawing never waits on the walk.
+                hooks::ensure_async();
                 match (had_window, game.rect) {
                     (false, Some((_, _, w, h))) => {
                         had_window = true;
