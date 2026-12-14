@@ -6077,8 +6077,9 @@ impl Game {
     /// cash items (CptnMath's validated walk), then reads the balance
     /// back through the title's stat engine. The HUD's update message
     /// is deliberately not posted for the bank: the screens showed
-    /// about double the balance when it was — the title redraws it on
-    /// its own.
+    /// about double the balance when it was. The money display's own
+    /// copy of the totals is refreshed instead (the wallet's
+    /// `refresh_display`, VISE's way).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
