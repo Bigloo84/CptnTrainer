@@ -304,6 +304,7 @@ Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and
 - **Ejector seat** — out of the vehicle and straight up.
 - **Fire trail** — fires behind you as you move.
 - **Ignition touch** — people you brush against catch fire.
+- **Money Gun**: cash drops where your shots land — the spooner-loot props that pay when picked up. **Ground Slam**: in the air on foot, straight down fast, and everything around the landing is thrown away, no fall damage.
 
 The toys do not start by themselves after a restart (only the chosen fun-gun mode is remembered) — like the other menus, the destructive ones are opt-in every session.
 

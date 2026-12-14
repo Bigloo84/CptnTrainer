@@ -306,7 +306,7 @@ const DENSITY_NAMES: [&str; 7] = [
     "x2",
 ];
 const GRAVITY_NAMES: [&str; 4] = ["Normal", "Low", "Very Low", "None"];
-const SBX_GUN_NAMES: [&str; 5] = ["Off", "Freeze", "Gravity", "Ragdoll", "Delete"];
+const SBX_GUN_NAMES: [&str; 6] = ["Off", "Freeze", "Gravity", "Ragdoll", "Delete", "Money"];
 const SEA_NAMES: [&str; 9] = [
     "Normal",
     "+2 m",
@@ -2116,6 +2116,11 @@ pub fn pages() -> Vec<Page> {
                 "A point ahead of you pulls everything in — what reaches the core is gone.",
             ),
             action("sbx.dash", "Dash", "A short jump the way you look, stopped before walls."),
+            action(
+                "sbx.slam",
+                "Ground slam",
+                "In the air on foot: straight down fast, and everything around the landing is thrown away.",
+            ),
             action(
                 "sbx.eject",
                 "Ejector seat",

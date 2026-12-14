@@ -306,6 +306,7 @@ Onların spooner'ı serbest kamera uçurur ve fareyle sürükler; bu, menünün 
 - **Fırlatma koltuğu** — araçtan çıkıp dümdüz yukarı.
 - **Ateş izi** — hareket ettikçe arkanızda ateşler.
 - **Tutuşturma dokunuşu** — sürtündüğünüz insanlar alev alır.
+- **Money Gun**: mermilerinizin düştüğü yere para düşer — toplandığında ödeyen ganimet propları. **Yere çarpma**: havada yürüyerek, dümdüz aşağı hızla, inişin etrafındaki her şey savrulur, düşme hasarı yok.
 
 Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen silah modu hatırlanır) — diğer menülerde olduğu gibi yıkıcı olanlar her oturumda isteğe bağlıdır.
 

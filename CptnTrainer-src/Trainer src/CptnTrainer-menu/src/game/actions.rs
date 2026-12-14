@@ -527,8 +527,29 @@ static SBX_LIFTED: Mutex<Vec<(u64, u64, f32)>> = Mutex::new(Vec::new());
 /// Meteor Shower / Chain Explosions.
 static SBX_METEOR: AtomicBool = AtomicBool::new(false);
 static SBX_CHAIN: AtomicBool = AtomicBool::new(false);
-/// The gun mode: 0 off, 1 freeze, 2 gravity, 3 ragdoll, 4 delete.
+/// The gun mode: 0 off, 1 freeze, 2 gravity, 3 ragdoll, 4 delete, 5 money.
 static SBX_GUN: AtomicUsize = AtomicUsize::new(0);
+/// The money gun's drop points, bounded — each becomes a cash prop
+/// through the object create machine.
+static MONEY_QUEUE: Mutex<VecDeque<[f32; 3]>> = Mutex::new(VecDeque::new());
+/// The cash in the world, oldest dropped past thirty (Kerosene's keep).
+static MONEY_CASH: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+/// The cash props' model keys — the spooner-loot props that pay when
+/// picked up (Kerosene's money gun, checked in game): the roll, the
+/// clip, the envelope, the marked bills. MurmurHash3 low-64 keys of
+/// the model names, the fourth read from memory.
+const MONEY_KEYS: [u64; 4] = [
+    0xC8EB_ED70_ABE6_C7A3,
+    0x1C98_EAD6_BDF2_E1C0,
+    0xE80F_A4F4_5C02_1B76,
+    0xCD61_8C56_1719_50A2,
+];
+/// The ground slam's state: not-in-the-air frame, armed-until frame,
+/// invincibility-restore frame — frame numbers, 0 is idle.
+static SLAM_STARTED: AtomicU64 = AtomicU64::new(0);
+static SLAM_ARMED: AtomicU64 = AtomicU64::new(0);
+static SLAM_SAFE_UNTIL: AtomicU64 = AtomicU64::new(0);
+static SLAM_SAFE_ON: AtomicBool = AtomicBool::new(false);
 /// The ragdoll gun's downed peds: (handle, health before, get-up frame).
 static SBX_DOWNED: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 /// The gun's frozen targets (freeze gun): shooting again lets go.
@@ -1023,6 +1044,9 @@ static SPAWN_JOBS: Mutex<Vec<PedSpawnJob>> = Mutex::new(Vec::new());
 struct ObjSpawnJob {
     state: SpawnState,
     frame0: u64,
+    /// 0 the spooner's, 1 the money gun's cash — the completion list
+    /// differs, the machine is the same.
+    kind: u8,
 }
 static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
 /// What the spooner placed and still stands: the entity handles and
@@ -9732,6 +9756,30 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if SBX_GUN.load(Ordering::Relaxed) != 0 {
                 unsafe { self.sbx_gun_tick(frame) };
             }
+            // ---- Money Gun: the queued drops become cash, one spawn
+            // a frame at most — the create machine is the bottleneck,
+            // not the trigger ----
+            {
+                let front = {
+                    let q = MONEY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    q.front().copied()
+                };
+                if let Some(at) = front {
+                    let active = OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    if active < 4 {
+                        MONEY_QUEUE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        // The kind rotates through the four props so a
+                        // burst of shots drops a mix.
+                        let key = MONEY_KEYS[(frame as usize / 7) % MONEY_KEYS.len()];
+                        self.post_object_spawn(key, [at[0], at[1], at[2] + 0.4], frame, 1);
+                    }
+                }
+            }
+            // ---- Ground Slam ----
+            unsafe { self.sbx_slam_tick(frame) };
             // ---- Fire Trail / Ignition Touch ----
             if SBX_FIRETRAIL.load(Ordering::Relaxed) && frame.is_multiple_of(8) {
                 if let Some((h, at)) = self.sbx_me() {
@@ -9999,7 +10047,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// whose program owns the object task type — the ped machine's
     /// exact shape, Kyuhl's cells over it: the key, the position
     /// packed as the vectors are, the one flag, the token.
-    fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64) {
+    fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64, kind: u8) {
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(OBJECT_TASK), move |ctx| {
             let result = (|| {
@@ -10057,6 +10105,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             .push(ObjSpawnJob {
                 state: SpawnState::Submitting(rx),
                 frame0: frame,
+                kind,
             });
     }
 
@@ -10075,7 +10124,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         let mut keep = Vec::new();
         for job in std::mem::take(&mut *jobs) {
-            let ObjSpawnJob { state, frame0 } = job;
+            let ObjSpawnJob { state, frame0, kind } = job;
             if frame.wrapping_sub(frame0) > 300 {
                 log("spooner: an object spawn timed out (300 frames)");
                 continue;
@@ -10090,6 +10139,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 waiting: None,
                             },
                             frame0,
+                            kind,
                         });
                     }
                     Ok(Err(e)) => log(&format!("spooner: {e}")),
@@ -10097,6 +10147,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         keep.push(ObjSpawnJob {
                             state: SpawnState::Submitting(rx),
                             frame0,
+                            kind,
                         });
                     }
                     Err(TryRecvError::Disconnected) => {
@@ -10135,11 +10186,24 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             let _ = unsafe {
                                 self.native(SET_ENTITY_AS_MISSION_ENTITY, &[obj[0], obj[1], 1, 1])
                             };
-                            SPOONED_OBJECTS
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((obj, false));
-                            self.spooner_publish();
+                            if kind == 1 {
+                                // The money gun's cash: kept to thirty,
+                                // the oldest deleted past it.
+                                let mut cash = MONEY_CASH.lock().unwrap_or_else(|e| e.into_inner());
+                                cash.push(obj);
+                                while cash.len() > 30 {
+                                    let old = cash.remove(0);
+                                    // SAFETY: the poll runs on the script
+                                    // thread, the delete's own contract.
+                                    unsafe { self.spooner_delete(old) };
+                                }
+                            } else {
+                                SPOONED_OBJECTS
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((obj, false));
+                                self.spooner_publish();
+                            }
                             log("spooner: the object is in the world");
                         }
                         continue;
@@ -10191,6 +10255,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             waiting,
                         },
                         frame0,
+                        kind,
                     });
                 }
             }
@@ -10252,7 +10317,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             } else {
                                 at[2]
                             };
-                            self.post_object_spawn(key, [at[0], at[1], z], frame);
+                            self.post_object_spawn(key, [at[0], at[1], z], frame, 0);
                         }
                     }
                     crate::spooner::Request::Nudge { axis, sign } => {
@@ -11098,8 +11163,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let Some((at, ent)) = (unsafe { self.sbx_camera_hit(300.0) }) else {
                 return;
             };
-            let _ = at;
-            if ent[0] == 0 {
+            // The money gun only needs the spot — the other guns need
+            // the thing the shot hit.
+            if ent[0] == 0 && mode != 5 {
                 return;
             }
             match mode {
@@ -11137,6 +11203,16 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         SBX_DOWNED.lock().unwrap_or_else(|e| e.into_inner()).push((ent[0], ent[1], hp, frame + 180));
                     }
                 }
+                5 => {
+                    // Money gun: cash where the shot lands, backed off
+                    // the surface a little toward the camera (Kerosene's
+                    // own distance math is the probe's already); the
+                    // create machine does the rest over the next frames.
+                    let mut q = MONEY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() < 8 {
+                        q.push_back(at);
+                    }
+                }
                 _ => {
                     // Delete gun: the game's own delete, after the entity
                     // is made the script's so the call accepts it.
@@ -11164,6 +11240,120 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             }
             *restore = keep;
     
+        }
+    }
+
+    /// The ground slam (Kerosene's sandbox): pressed in the air on
+    /// foot — or armed during the jump's take-off — you are moved
+    /// straight down each frame (a ped's velocity barely holds in the
+    /// air, so the position itself moves), and where you land everything
+    /// around is thrown away from you. No damage from the fall:
+    /// invincible until half a second after the landing.
+    #[allow(unused_unsafe)]
+    unsafe fn sbx_slam_tick(&self, frame: u64) {
+        // SAFETY: the whole body runs on the game's script thread with
+        // the natives as the ticks above use them.
+        unsafe {
+            // Armed during the take-off: the jump leaves the ground
+            // within sixty frames or the arming lapses.
+            let mut armed = SLAM_ARMED.load(Ordering::Relaxed);
+            if armed == u64::MAX {
+                armed = frame + 60;
+                SLAM_ARMED.store(armed, Ordering::Relaxed);
+            }
+            if armed != 0 {
+                if frame > armed {
+                    SLAM_ARMED.store(0, Ordering::Relaxed);
+                } else if let Some((me, _)) = self.sbx_me() {
+                    let in_air = self.native(IS_ENTITY_IN_AIR, &[me[0], me[1]]).is_ok_and(|r| r[0] != 0)
+                        || self.native(IS_PED_FALLING, &[me[0], me[1]]).is_ok_and(|r| r[0] != 0);
+                    if in_air {
+                        SLAM_ARMED.store(0, Ordering::Relaxed);
+                        SLAM_STARTED.store(frame, Ordering::Relaxed);
+                        if !SLAM_SAFE_ON.load(Ordering::Relaxed) {
+                            SLAM_SAFE_ON.store(true, Ordering::Relaxed);
+                            let _ = self.native(SET_ENTITY_INVINCIBLE, &[me[0], me[1], 1]);
+                        }
+                    }
+                }
+            }
+            let started = SLAM_STARTED.load(Ordering::Relaxed);
+            if started == 0 {
+                // The safe landing's end: the invincibility comes off
+                // half a second after the landing — never if god mode
+                // holds it for itself, the god flag is the truth there.
+                if SLAM_SAFE_ON.load(Ordering::Relaxed)
+                    && frame > SLAM_SAFE_UNTIL.load(Ordering::Relaxed)
+                    && SLAM_SAFE_UNTIL.load(Ordering::Relaxed) != 0
+                {
+                    SLAM_SAFE_ON.store(false, Ordering::Relaxed);
+                    if GOD.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some((me, _)) = self.sbx_me() {
+                        let _ = self.native(SET_ENTITY_INVINCIBLE, &[me[0], me[1], 0]);
+                    }
+                }
+                return;
+            }
+            let Some((me, at)) = self.sbx_me() else {
+                SLAM_STARTED.store(0, Ordering::Relaxed);
+                return;
+            };
+            // The floor under you — the spawn snap's own query, asked
+            // for from high above so the height never looks under the
+            // map.
+            let mut ground = [0u64; 2];
+            let mut normal = [0u64; 2];
+            let hit = self.native(
+                GET_GROUND_Z_AND_NORMAL,
+                &[
+                    u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32),
+                    3000.0f32.to_bits() as u64,
+                    std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
+                    std::ptr::from_mut(&mut normal).cast::<u8>() as usize as u64,
+                ],
+            );
+            let gz = f32::from_bits(ground[1] as u32);
+            let floor_near = hit.is_ok() && gz.is_finite() && gz.abs() > 0.01 && gz.abs() < 1.0e5;
+            let landing = floor_near && at[2] - gz < 1.3;
+            let in_air = self.native(IS_ENTITY_IN_AIR, &[me[0], me[1]]).is_ok_and(|r| r[0] != 0);
+            let elapsed = frame.wrapping_sub(started);
+            if landing || (elapsed > 18 && !in_air) || elapsed > 360 {
+                SLAM_STARTED.store(0, Ordering::Relaxed);
+                SLAM_SAFE_UNTIL.store(frame + 36, Ordering::Relaxed);
+                // Everything around the landing is thrown away — the
+                // slam's own strength and up-share (Kerosene: 50, 0.5
+                // over 12 m). The scan already excludes you and your
+                // vehicle.
+                for (e, ent_at, d) in self.sbx_scan(at, 12.0, true, true) {
+                    self.sbx_push_away(e, ent_at, at, 12.0, d, 50.0, 0.5);
+                }
+                // The look of it: the one shake that moves the camera.
+                let _ = self.native(
+                    SHAKE_GAMEPLAY_CAM,
+                    &[u64::from(joaat("JOLT_SHAKE")), 1.5f32.to_bits() as u64],
+                );
+                log("sandbox: ground slam landed");
+            } else {
+                // Moved down each frame — a ped's velocity barely holds
+                // in the air — never below a metre over the floor.
+                let step = 40.0 / 60.0;
+                let mut z = at[2] - step;
+                if floor_near {
+                    z = z.max(gz + 1.0);
+                }
+                let xym = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+                let _ = self.native(
+                    SET_ENTITY_COORDS_NO_OFFSET,
+                    &[me[0], me[1], xym, u64::from(z.to_bits()), 0, 0, 0, u64::from((-1.0f32).to_bits())],
+                );
+                let vel_xy = u64::from(0.0f32.to_bits()) | (u64::from(0.0f32.to_bits()) << 32);
+                let _ = self.native(
+                    SET_ENTITY_VELOCITY,
+                    &[me[0], me[1], vel_xy, u64::from((-40.0f32).to_bits())],
+                );
+            }
         }
     }
 
@@ -18958,7 +19148,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             }))
         }
         ("sbx.gun", Value::Index(i)) => {
-            let i = i.min(4);
+            let i = i.min(5);
             SBX_GUN.store(i, Ordering::Relaxed);
             crate::settings::save_current();
             Ok(Some(match i {
@@ -18966,6 +19156,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 2 => "Gravity gun: what you shoot floats up for a few seconds.".into(),
                 3 => "Ragdoll gun: people you shoot fall over, then get back up.".into(),
                 4 => "Delete gun: what you shoot is gone — careful, no undo.".into(),
+                5 => "Money gun: cash drops where your shots land — pick it up.".into(),
                 _ => "The fun guns are off.".into(),
             }))
         }
@@ -19018,6 +19209,15 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("sbx.dash", _) => {
             SBX_DASH_ARMED.store(true, Ordering::Relaxed);
             Ok(Some("Asked for a dash the way you look.".into()))
+        }
+        ("sbx.slam", _) => {
+            // The take-off check itself happens in the tick — arming
+            // covers both presses (already in the air, or mid-jump).
+            // u64::MAX is "pending": the tick turns it into its own
+            // frame count plus the arming window — apply has no frame.
+            SLAM_ARMED.store(u64::MAX, Ordering::Relaxed);
+            SLAM_STARTED.store(0, Ordering::Relaxed);
+            Ok(Some("Ground slam armed — get some air.".into()))
         }
         ("sbx.eject", _) => {
             SBX_EJECT_ARMED.store(true, Ordering::Relaxed);

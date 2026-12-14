@@ -306,6 +306,7 @@ Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les
 - **Siège éjectable** — hors du véhicule, tout droit vers le haut.
 - **Traînée de feu** — des feux derrière vous quand vous bougez.
 - **Toucher incendiaire** — les gens que vous frôlez prennent feu.
+- **Money Gun** : du cash tombe la ou vos tirs atterrissent — les props a butin qui paient quand on les ramasse. **Impact au sol** : en l'air a pied, tout droit vers le bas, et tout ce qui entoure l'atterrissage est projete, sans degats de chute.
 
 Les jouets ne démarrent pas tout seuls après un redémarrage (seul le mode d'arme choisi est mémorisé) — comme dans les autres menus, les destructeurs demandent un opt-in à chaque session.
 

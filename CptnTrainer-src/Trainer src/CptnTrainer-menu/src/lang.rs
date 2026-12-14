@@ -915,6 +915,9 @@ lang!(tr_tr,
     "Pick a category above: the object lands in front of you and the adjustment rows appear here." => "Yukarıdan bir kategori seçin: nesne önünüze düşer ve ayar satırları burada belirir.",
     "The object is being made — it lands in front of you." => "Nesne yapılıyor — önünüze düşer.",
     "Pick a category — the object lands in front of you." => "Bir kategori seçin — nesne önünüze düşer.",
+    "Money" => "Para",
+    "Ground slam" => "Yere çarpma",
+    "In the air on foot: straight down fast, and everything around the landing is thrown away." => "Havada, yürüyerek: dümdüz aşağı, hızlı — ve inişin etrafındaki her şey savrulur.",
 );
 
 lang!(fr,
@@ -1588,6 +1591,9 @@ lang!(fr,
     "Pick a category above: the object lands in front of you and the adjustment rows appear here." => "Choisissez une categorie au-dessus : l'objet tombe devant vous et les lignes d'ajustement apparaissent ici.",
     "The object is being made — it lands in front of you." => "L'objet est en cours de creation — il tombe devant vous.",
     "Pick a category — the object lands in front of you." => "Choisissez une categorie — l'objet tombe devant vous.",
+    "Money" => "Argent",
+    "Ground slam" => "Impact au sol",
+    "In the air on foot: straight down fast, and everything around the landing is thrown away." => "En l'air, a pied : tout droit vers le bas, vite — et tout ce qui entoure l'atterrissage est projete.",
 );
 
 lang!(es,
@@ -2262,6 +2268,9 @@ lang!(es,
     "Pick a category above: the object lands in front of you and the adjustment rows appear here." => "Elige una categoria arriba: el objeto cae delante de ti y las filas de ajuste aparecen aqui.",
     "The object is being made — it lands in front of you." => "El objeto se esta creando — cae delante de ti.",
     "Pick a category — the object lands in front of you." => "Elige una categoria — el objeto cae delante de ti.",
+    "Money" => "Dinero",
+    "Ground slam" => "Golpe al suelo",
+    "In the air on foot: straight down fast, and everything around the landing is thrown away." => "En el aire, a pie: directo hacia abajo, rapido — y todo alrededor del aterrizaje sale despedido.",
 );
 
 lang!(zh,
@@ -3032,6 +3041,9 @@ lang!(zh,
     "Pick a category above: the object lands in front of you and the adjustment rows appear here." => "在上方选择一个类别:物体会落在你面前,调整行会出现在这里。",
     "The object is being made — it lands in front of you." => "物体正在生成——它会落在你面前。",
     "Pick a category — the object lands in front of you." => "选择一个类别——物体会落在你面前。",
+    "Money" => "现金",
+    "Ground slam" => "落地冲击",
+    "In the air on foot: straight down fast, and everything around the landing is thrown away." => "在空中时:快速直落——落地时周围的物体都被击飞。",
 );
 
 lang!(zh_hant,
@@ -3802,6 +3814,9 @@ lang!(zh_hant,
     "Pick a category above: the object lands in front of you and the adjustment rows appear here." => "在上方選擇一個類別:物體會落在你面前,調整行會出現在這裡。",
     "The object is being made — it lands in front of you." => "物體正在生成——它會落在你面前。",
     "Pick a category — the object lands in front of you." => "選擇一個類別——物體會落在你面前。",
+    "Money" => "現金",
+    "Ground slam" => "落地衝擊",
+    "In the air on foot: straight down fast, and everything around the landing is thrown away." => "在空中時:快速直落——落地時周圍的物體都被擊飛。",
 );
 
 #[cfg(test)]
