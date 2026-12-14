@@ -44,6 +44,13 @@
   3.6.0 mod shop ; 3.6.1 presets usine (3 344) + pièces-du-véhicule ; 3.7.0 spooner (4 760 objets) ;
   3.7.1 money gun + ground slam ; 3.7.2 slingshot/teleport guns ;
   3.8.0 car/ped rain + zombie mode + vehicle gun + stunts (sandbox complet).
+- REGLE CRITIQUE (bug 3.8.1) : tout nouvel item de menu doit avoir un bras de disponibilite,
+  sinon il est GRISE « not yet » pour toujours. La chaine : tree.rs `CptnTrainer::available`
+  (ids menu/go./settings.) → sinon Player::available → le match cote jeu `fn available(id)`
+  dans game/actions.rs (~ligne 17843) → sinon NotYet = Err. Donc pour chaque nouvel id :
+  l'ajouter au match cote jeu (style `game.ready(&[], true)` pour la machinerie propre au
+  trainer) — y compris les prefixes dynamiques (`sbx.`, `spooner.`, `vshop.` couverts par
+  starts_with). Verifier avec le script d'audit des ids (tree.rs x bras) avant chaque release.
 - Fait en 3.8.0 : car/ped rain, zombie mode, vehicle gun (mode 8), stunts vehicule (dash/big/side jump).
 - Machines de création : objets post_object_spawn (kind 0 spooner/1 cash), peds post_ped_spawn_at
   (exact=position exacte sinon ring doré ; kind 5 = rain), véhicules post_vehicle_spawn
