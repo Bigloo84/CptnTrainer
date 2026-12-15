@@ -21713,6 +21713,8 @@ fn run_script(script: Vec<(f32, Command)>) {
 /// `base` is the title's executable `info` describes, mapped, and its code
 /// may run: only reads of it are done here, and the hook was already made.
 pub(super) unsafe fn start(base: usize, info: &Image, sites: Sites, hooked: Result<(), String>) {
+    super::crashtrap::install();
+    super::crashtrap::note_title(base, info.size_of_image as usize);
     // The found config, first thing in the log every run: which port's
     // image, its build, and what the patterns and the natives scan gave.
     log(&format!(

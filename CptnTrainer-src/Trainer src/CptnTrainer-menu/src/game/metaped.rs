@@ -234,7 +234,10 @@ impl MetaPed {
         let ped = unsafe {
             super::vehguard::guarded4(self.base + RESOLVE_RVA, reference.0.as_ptr() as u64, 0, 0, 0)
         } as usize;
-        (ped > 0x10000)
+        // plausible_ptr, not a bare threshold: the port's ECS chain
+        // answers counters and hashes where the console build answers
+        // addresses — the crash reports read exactly those as pointers.
+        super::mem::plausible_ptr(ped)
             .then_some(ped)
             .ok_or_else(|| "this body has no live ped object".into())
     }
@@ -251,7 +254,7 @@ impl MetaPed {
         let meta = unsafe {
             super::vehguard::guarded4(self.base + META_RVA, u64::from(ecs), 0, 0, 0)
         } as usize;
-        (meta > 0x10000)
+        super::mem::plausible_ptr(meta)
             .then_some(meta)
             .ok_or_else(|| "this body has no MetaPed look".into())
     }

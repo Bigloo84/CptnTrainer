@@ -34,6 +34,7 @@
 
 mod actions;
 pub(crate) mod bodyshape;
+mod crashtrap;
 mod mem;
 mod metaped;
 mod natives;

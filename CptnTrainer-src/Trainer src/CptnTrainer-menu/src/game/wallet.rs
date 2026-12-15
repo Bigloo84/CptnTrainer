@@ -317,7 +317,12 @@ impl Wallet {
                 0,
                 0,
             ) as usize;
-            let handle = if entity > 0x10000 {
+            // The port's memory is not the console build's: every
+            // answer of a title routine is a suspect, never a proof.
+            // A small integer, a hash or a counter mistaken for an
+            // address is exactly what the crash reports showed read
+            // as a pointer — plausible_ptr turns them all away.
+            let handle = if mem::plausible_ptr(entity) {
                 mem::read_u32(entity + HANDLE_OFF).unwrap_or(0)
             } else {
                 0
@@ -332,7 +337,7 @@ impl Wallet {
                 0,
                 0,
             ) as usize;
-            if inventory <= 0x10000 {
+            if !mem::plausible_ptr(inventory) {
                 return Err("this character has no wallet of its own".into());
             }
             let (Some(id), Some(storage), Some(query)) = (
@@ -342,7 +347,7 @@ impl Wallet {
             ) else {
                 return Err("the inventory could not be read".into());
             };
-            if query < 0x10000 || mem::read_u64(query as usize).is_none() {
+            if !mem::plausible_ptr(query as usize) || mem::read_u64(query as usize).is_none() {
                 return Err("Not yet: the inventory isn't ready.".into());
             }
             if super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) as u32
