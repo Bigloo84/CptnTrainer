@@ -33,6 +33,10 @@ pub(crate) mod presets {
     include!("game/vehshop_presets.inc");
 }
 
+pub(crate) mod standout {
+    include!("game/standout_vehicles.inc");
+}
+
 /// The model key is the game's own: the low 64 bits of
 /// MurmurHash3_x64_128 (seed 0) of the lower-case model name. The
 /// tables are keyed by it ahead of time; this is here so the tests
@@ -135,6 +139,15 @@ pub(crate) fn model_parts(model: u64) -> &'static [u32] {
         .unwrap_or(&[])
 }
 
+/// Every standout, story, gang, or mission configuration matching `model`.
+pub(crate) fn standouts_of(model: u64) -> Vec<(usize, &'static standout::StandoutVehicle)> {
+    standout::STANDOUT_VEHICLES
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.model_key == model)
+        .collect()
+}
+
 /// The part names by hash, looked up in the generated table.
 pub fn part_name(hash: u32) -> Option<&'static str> {
     data::PART_NAMES
@@ -193,6 +206,8 @@ pub enum Request {
     /// Turn the car into one of its factory versions: the preset's
     /// kit, parts and livery at once.
     ApplyPreset { preset: u32 },
+    /// Turn the car into a special/standout/gang/mission configuration.
+    ApplyStandout { index: usize },
     /// A random part in every looks slot: body, wheels, paint, lights.
     RandomLook,
     /// Fit the parts saved in build `n`.
@@ -450,7 +465,16 @@ pub fn pages(first: usize) -> Vec<Page> {
             ));
         }
     }
-    let builds_at = versions_at + usize::from(!version_rows.is_empty());
+    let mut standout_rows: Vec<Item> = Vec::new();
+    for (idx, s) in standouts_of(car.model) {
+        standout_rows.push(action(
+            intern(&format!("vshop.standout.{idx}")),
+            s.name,
+            "Applies this special/standout configuration (kit, parts, and livery) to the car you're in.",
+        ));
+    }
+    let standouts_at = versions_at + usize::from(!version_rows.is_empty());
+    let builds_at = standouts_at + usize::from(!standout_rows.is_empty());
     let colour_at = builds_at + 1;
 
     let mut root = vec![
@@ -479,6 +503,14 @@ pub fn pages(first: usize) -> Vec<Page> {
             "Factory Versions",
             "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets.",
             Kind::Submenu(versions_at),
+        ));
+    }
+    if !standout_rows.is_empty() {
+        root.push(Item::new(
+            "go.vshop.standouts",
+            "Special & Standout Versions",
+            "Unique, story, gang, and mission configurations for this model — applied to the car you're in.",
+            Kind::Submenu(standouts_at),
         ));
     }
     root.push(Item::new(
@@ -538,6 +570,9 @@ pub fn pages(first: usize) -> Vec<Page> {
     }
     if !version_rows.is_empty() {
         out.push(Page { title: "Factory Versions", items: version_rows });
+    }
+    if !standout_rows.is_empty() {
+        out.push(Page { title: "Special & Standout Versions", items: standout_rows });
     }
     let mut builds = Vec::new();
     for n in 1..=BUILDS {
@@ -630,6 +665,14 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
         let preset = u32::from_str_radix(hash, 16).map_err(|_| "Not a preset.".to_string())?;
         ask(Request::ApplyPreset { preset });
         return Ok(Some("The version goes on — the car re-reads itself a moment later.".into()));
+    }
+    if let Some(idx) = id.strip_prefix("vshop.standout.") {
+        let index: usize = idx.parse().map_err(|_| "Not a standout version.".to_string())?;
+        if index >= standout::STANDOUT_VEHICLES.len() {
+            return Err("No such standout version.".into());
+        }
+        ask(Request::ApplyStandout { index });
+        return Ok(Some("The special configuration goes on — the car re-reads itself a moment later.".into()));
     }
     if let Some(n) = id.strip_prefix("vshop.build.save.") {
         let n: usize = n.parse().map_err(|_| "Not a build.".to_string())?;
