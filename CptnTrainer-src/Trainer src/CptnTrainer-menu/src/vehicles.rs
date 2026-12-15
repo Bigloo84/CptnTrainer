@@ -1731,4 +1731,9 @@ pub const VEHICLES: &[Vehicle] = &[
         model: "trailerwyman",
         name: "Wyman Trailer",
     },
+    Vehicle {
+        kind: "Other",
+        model: "armyflatbed",
+        name: "Army Flatbed",
+    },
 ];

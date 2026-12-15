@@ -146,7 +146,10 @@ const WX_MORE: usize = BODY_GROUP_FIRST + crate::game::bodyshape::GROUPS;
 const WX_GROUP_FIRST: usize = WX_MORE + 1;
 /// Fun > Sandbox: the physics toys.
 const SANDBOX: usize = WX_GROUP_FIRST + 6;
-pub const MODS: usize = SANDBOX + 1;
+/// Spawn vehicle > Special & Standout: the root page and its five category pages.
+const SPAWN_SPECIAL: usize = SANDBOX + 1;
+const SPAWN_SPECIAL_FIRST: usize = SPAWN_SPECIAL + 1;
+pub const MODS: usize = SPAWN_SPECIAL_FIRST + 5;
 
 /// The weapon catalog's category names, in `weapon_catalog.inc` order.
 const WPN_CATS: [&str; WPN_PAGES] = [
@@ -1434,6 +1437,12 @@ pub fn pages() -> Vec<Page> {
                 "Army & Emergency",
                 "Military, police, fire and medical.",
                 SPAWN_EMERGENCY,
+            ),
+            page(
+                "go.spawn_special",
+                "Special & Standout",
+                "Story, gang, mission, and unique custom vehicles.",
+                SPAWN_SPECIAL,
             ),
             page("go.spawn_other", "Other", "The rest.", SPAWN_OTHER),
         ],
@@ -3058,6 +3067,42 @@ pub fn pages() -> Vec<Page> {
                 "Where the trainer's caches, save, logs, screenshot are saved.",
             ),
         ],
+    };
+    const STANDOUT_CATS: [(&str, &str, &str); 5] = [
+        ("Story & Garage Standouts", "story", "Unique story-mode and garage standout builds."),
+        ("Game Variants", "variants", "Custom variants and special editions from the game data."),
+        ("Mission Looks", "mission", "Mission-specific vehicle configurations."),
+        ("Special Configurations", "configs", "Special factory configurations."),
+        ("Aircraft Standouts", "aircraft", "Unique aircraft builds."),
+    ];
+    let mut special_root = Vec::with_capacity(STANDOUT_CATS.len());
+    for (i, &(cat, slug, help)) in STANDOUT_CATS.iter().enumerate() {
+        let items: Vec<Item> = crate::vehshop::standout::STANDOUT_VEHICLES
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == cat)
+            .map(|(idx, s)| {
+                action(
+                    Box::leak(format!("spawn.standout.{idx}").into_boxed_str()),
+                    s.name,
+                    Box::leak(format!("Spawns {} ({}) with its special configuration.", s.name, s.model).into_boxed_str()),
+                )
+            })
+            .collect();
+        special_root.push(page(
+            Box::leak(format!("go.spawn_special_{slug}").into_boxed_str()),
+            Box::leak(format!("{cat} ({})", items.len()).into_boxed_str()),
+            help,
+            SPAWN_SPECIAL_FIRST + i,
+        ));
+        pages[SPAWN_SPECIAL_FIRST + i] = Page {
+            title: cat,
+            items,
+        };
+    }
+    pages[SPAWN_SPECIAL] = Page {
+        title: "Special & Standout",
+        items: special_root,
     };
     pages
 }

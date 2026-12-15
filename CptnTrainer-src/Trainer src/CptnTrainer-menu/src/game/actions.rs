@@ -225,6 +225,9 @@ enum Request {
     /// vehicle spawn, as its vehicle cheats make theirs (ahead of the
     /// player; the vehicle the spawn made before goes, as with the cheats).
     Spawn(u64),
+    /// Spawn a special/standout vehicle by index into `vehshop::standout::STANDOUT_VEHICLES`
+    /// and apply its preset/parts once settled.
+    SpawnStandout(usize),
     /// The player's ped invincible or not: SET_ENTITY_INVINCIBLE on
     /// PLAYER_PED_ID's reference ([`natives`]).
     God(bool),
@@ -2676,6 +2679,9 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
+/// Pending standout preset `(model_key, standout_index)` to apply when the
+/// next spawned vehicle of `model_key` wakes up.
+static SPAWN_PENDING_STANDOUT: Mutex<Option<(u64, usize)>> = Mutex::new(None);
 /// Spawn-inside retries (frame due, vehicle, attempts left): Kerosene
 /// waits up to twenty frames for the seat to take — the warp is not
 /// instant and a fresh vehicle can refuse it while it is still being
@@ -5233,142 +5239,17 @@ impl Game {
                     "ped at {here:?}: its position is written as {to:?} for {frames} frames"
                 ))
             }
+            Request::SpawnStandout(index) => {
+                let entry = crate::vehshop::standout::STANDOUT_VEHICLES
+                    .get(index)
+                    .ok_or("unknown standout vehicle")?;
+                *SPAWN_PENDING_STANDOUT.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((entry.model_key, index));
+                self.dispatch_spawn(entry.model_key, frame)
+            }
             Request::Spawn(key) => {
-                self.ped().ok_or("no player")?;
-                // The spawn call below runs synchronously on the
-                // title's own thread: asked too close together — the
-                // same model twice in a second, a spam of picks — the
-                // title's spawn function can block and freeze the
-                // whole game. One ask per ~45 frames (~2 s at 24 fps)
-                // keeps it a click, not a machine-gun.
-                let last = LAST_SPAWN_CALL.swap(frame, Ordering::Relaxed);
-                if last != 0 && frame > last && frame - last < 45 {
-                    return Err("a spawn was just asked — wait a moment".into());
-                }
-                // The title's own spawn call first — synchronous, the
-                // vehicle is made the same update and the settle below
-                // puts it on a free spot at the class's own reach.
-                // CptnTrainer's creation request stays the fallback for
-                // a build whose cheat table yields no spawn function.
-                let spawn = match self.spawn_function() {
-                    Ok(spawn) => spawn,
-                    Err(why) => {
-                        if let Some(line) = unsafe { self.vehicle_spawn_begin(key, frame) }? {
-                            return Ok(line);
-                        }
-                        return Err(why);
-                    }
-                };
-                // Aircraft and boats settle the safe way — memory
-                // proofs only, no enumeration of the world's vehicles
-                // anywhere in the spawn: even the remember-the-closest
-                // search below is skipped for them, since a previous
-                // big spawn can still be standing up when the next is
-                // asked, and the search is exactly what cannot survive
-                // touching it.
-                let safe = self.spawn_needs_safe_settle(key);
-                // The vehicle already closest of the spawned model is
-                // remembered first: the settle must never pick it (the
-                // player's own car, a parked one) instead of the fresh
-                // spawn.
-                // SAFETY: forwarded from this function's contract; the
-                // player's place, then the closest vehicle of the model.
-                let ignore = (|| -> Option<u64> {
-                    if safe {
-                        return None;
-                    }
-                    let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok()?;
-                    if me[0] == 0 {
-                        return None;
-                    }
-                    let here =
-                        unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }.ok()?;
-                    let (x, y, z) = (
-                        f32::from_bits(here[0] as u32),
-                        f32::from_bits((here[0] >> 32) as u32),
-                        f32::from_bits(here[1] as u32),
-                    );
-                    let [xb, yb, zb] = [x, y, z].map(f32::to_bits);
-                    let pos = [u64::from(xb) | u64::from(yb) << 32, u64::from(zb)];
-                    unsafe {
-                        self.native(
-                            GET_CLOSEST_VEHICLE,
-                            &[pos[0], pos[1], 150.0f32.to_bits() as u64, key, 0],
-                        )
-                    }
-                    .ok()
-                    .map(|v| v[0])
-                    .filter(|&h| h != 0)
-                })();
-                // The spawn goes through the vehguard: the title's own
-                // spawner faults inside its natives when the world is
-                // not ready for it, and that fault was the crashlog's
-                // second family — a refused spawn is not a crash.
-                let call_at = spawn;
-                // The pool's slots as they stand before the call: the
-                // settle's diff names the vehicle the spawn made even
-                // when the closest search cannot (a same-model car
-                // nearer, or a drop past its radius) — and the safe
-                // settle's own scan proves its vehicle in the same
-                // slots, by memory reads alone.
-                let snap = self
-                    .vehicle_pool()
-                    .and_then(|(storage, stride, slots_addr, capacity)| {
-                        self.pool_slots(capacity, slots_addr)
-                            .map(|before| SpawnSnap {
-                                storage,
-                                stride,
-                                slots_addr,
-                                capacity,
-                                before,
-                                born: frame,
-                            })
-                    });
-                // SAFETY: what the title's vehicle cheats do on this
-                // thread: the spawn with a model's key, behind the vehguard.
-                let answer = unsafe { super::vehguard::guarded4(call_at, key, 0, 0, 0) };
-                // A few seconds on, the vehicle it made has its live locks
-                // and wanted state cleared (see `work`), then the settle
-                // finds it and puts it on a free spot at the class's
-                // reach — 4 m ahead for cars, motos and bikes, further
-                // for the bigger classes — retiring earlier spawns
-                // nearby and waking its physics. Like the settles,
-                // only the latest spawn keeps its clean-up: piled-up
-                // cleans would strip whatever vehicle is closest —
-                // the player's own car included.
-                {
-                    let mut cleans = SPAWN_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
-                    cleans.clear();
-                    cleans.push(frame + 90);
-                }
-                // A newer spawn supersedes the pending settles: only
-                // the latest pick is teleported in — stale settles
-                // would fight over the same closest vehicle, none
-                // would finish, and the pile-up is what crashes the
-                // game at the end.
-                {
-                    let mut pending = SPAWN_SETTLE.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.clear();
-                    let mut safe_pending = SAFE_SPAWN_SETTLE.lock().unwrap_or_else(|e| e.into_inner());
-                    safe_pending.clear();
-                    if !safe {
-                        pending.push((frame + 8, 40, ignore.unwrap_or(0), answer, key, snap));
-                    } else {
-                        // The cheat system's completion global as it
-                        // stood before the call — the safe settle
-                        // watches it change.
-                        let cheat_before =
-                            mem::read_u32(self.base + CHEAT_SPAWNED_ID_RVA).unwrap_or(0);
-                        log(&format!(
-                            "safe settle: armed for {key:#018x} — the completion global stands at {cheat_before:#x}"
-                        ));
-                        safe_pending.push(SafeSettle::armed(key, cheat_before, snap));
-                    }
-                }
-                Ok(format!(
-                    "vehicle {key:#018x} asked of the title's spawn (+{:#x}), answered {answer:#x}",
-                    spawn - self.base,
-                ))
+                *SPAWN_PENDING_STANDOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.dispatch_spawn(key, frame)
             }
             Request::God(on) => {
                 GOD.store(on, Ordering::Relaxed);
@@ -13233,6 +13114,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     crate::vehshop::Request::ApplyPreset { preset } => {
                         self.vshop_apply_preset(preset, frame);
                     }
+                    crate::vehshop::Request::ApplyStandout { index } => {
+                        self.vshop_apply_standout(None, index, frame);
+                    }
                     crate::vehshop::Request::RandomLook => {
                         self.vshop_random_look(frame);
                     }
@@ -13656,6 +13540,44 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         });
         // The kit and the parts change with the version: the car is
         // read again so the pages show the new truth.
+        VSHOP_INSPECTED_AT.store(0, Ordering::Relaxed);
+        crate::vehshop::ask(crate::vehshop::Request::Inspect);
+    }
+
+    /// Applies a special/standout configuration (preset hash when registered,
+    /// otherwise its catalog parts) to `target` or the player's current vehicle.
+    #[allow(unused_unsafe)]
+    unsafe fn vshop_apply_standout(&self, target: Option<[u64; 2]>, index: usize, frame: u64) {
+        let Some(entry) = crate::vehshop::standout::STANDOUT_VEHICLES.get(index) else {
+            return;
+        };
+        let Some(veh) = target.or_else(|| unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        if entry.preset != 0 {
+            let bodyless = PRESET_BODYLESS.iter().any(|(p, _)| *p == entry.preset);
+            let mut before = Vec::new();
+            if bodyless {
+                if let Some(info) = unsafe { self.vshop_info(veh) } {
+                    before = crate::game::vehmods::parts(&info);
+                }
+            }
+            let _ = unsafe {
+                self.native(VSHOP_PRESET_APPLY, &[veh[0], veh[1], u64::from(entry.preset)])
+            };
+            *VSHOP_PRESET_JOB.lock().unwrap_or_else(|e| e.into_inner()) = Some(PresetJob {
+                veh,
+                preset: entry.preset,
+                before,
+                at: frame,
+            });
+        } else if let Some(info) = unsafe { self.vshop_info(veh) } {
+            for &part in entry.parts {
+                if let Some(def) = unsafe { self.vshop_find_def(part) } {
+                    let _ = unsafe { crate::game::vehmods::add_part(self.base, &info, def) };
+                }
+            }
+        }
         VSHOP_INSPECTED_AT.store(0, Ordering::Relaxed);
         crate::vehshop::ask(crate::vehshop::Request::Inspect);
     }
@@ -16616,6 +16538,89 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// roster's kind: cars and bikes close, the bigger classes further
     /// — a truck or a plane 4 m out sits inside the player and inside
     /// the spawn before it.
+    fn dispatch_spawn(&self, key: u64, frame: u64) -> Result<String, String> {
+        self.ped().ok_or("no player")?;
+        let last = LAST_SPAWN_CALL.swap(frame, Ordering::Relaxed);
+        if last != 0 && frame > last && frame - last < 45 {
+            return Err("a spawn was just asked — wait a moment".into());
+        }
+        let spawn = match self.spawn_function() {
+            Ok(spawn) => spawn,
+            Err(why) => {
+                if let Some(line) = unsafe { self.vehicle_spawn_begin(key, frame) }? {
+                    return Ok(line);
+                }
+                return Err(why);
+            }
+        };
+        let safe = self.spawn_needs_safe_settle(key);
+        let ignore = (|| -> Option<u64> {
+            if safe {
+                return None;
+            }
+            let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok()?;
+            if me[0] == 0 {
+                return None;
+            }
+            let here = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }.ok()?;
+            let (x, y, z) = (
+                f32::from_bits(here[0] as u32),
+                f32::from_bits((here[0] >> 32) as u32),
+                f32::from_bits(here[1] as u32),
+            );
+            let [xb, yb, zb] = [x, y, z].map(f32::to_bits);
+            let pos = [u64::from(xb) | u64::from(yb) << 32, u64::from(zb)];
+            unsafe {
+                self.native(
+                    GET_CLOSEST_VEHICLE,
+                    &[pos[0], pos[1], 150.0f32.to_bits() as u64, key, 0],
+                )
+            }
+            .ok()
+            .map(|v| v[0])
+            .filter(|&h| h != 0)
+        })();
+        let call_at = spawn;
+        let snap = self
+            .vehicle_pool()
+            .and_then(|(storage, stride, slots_addr, capacity)| {
+                self.pool_slots(capacity, slots_addr).map(|before| SpawnSnap {
+                    storage,
+                    stride,
+                    slots_addr,
+                    capacity,
+                    before,
+                    born: frame,
+                })
+            });
+        let answer = unsafe { super::vehguard::guarded4(call_at, key, 0, 0, 0) };
+        {
+            let mut cleans = SPAWN_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+            cleans.clear();
+            cleans.push(frame + 90);
+        }
+        {
+            let mut pending = SPAWN_SETTLE.lock().unwrap_or_else(|e| e.into_inner());
+            pending.clear();
+            let mut safe_pending = SAFE_SPAWN_SETTLE.lock().unwrap_or_else(|e| e.into_inner());
+            safe_pending.clear();
+            if !safe {
+                pending.push((frame + 8, 40, ignore.unwrap_or(0), answer, key, snap));
+            } else {
+                let cheat_before =
+                    mem::read_u32(self.base + CHEAT_SPAWNED_ID_RVA).unwrap_or(0);
+                log(&format!(
+                    "safe settle: armed for {key:#018x} — the completion global stands at {cheat_before:#x}"
+                ));
+                safe_pending.push(SafeSettle::armed(key, cheat_before, snap));
+            }
+        }
+        Ok(format!(
+            "vehicle {key:#018x} asked of the title's spawn (+{:#x}), answered {answer:#x}",
+            spawn - self.base,
+        ))
+    }
+
     fn spawn_reach(&self, key: u64) -> f32 {
         let kind = crate::vehicles::VEHICLES
             .iter()
@@ -20222,6 +20227,27 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     // SAFETY: as above; the wake's natives were answered
                     // before on this image.
                     unsafe { self.wake_vehicle(veh) };
+                    let pending_standout = {
+                        let mut slot = SPAWN_PENDING_STANDOUT
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some((expected_model, idx)) = *slot {
+                            let model = unsafe { self.native(ENTITY_MODEL, &[veh[0], veh[1]]) }
+                                .map(|r| r[0])
+                                .unwrap_or(0);
+                            if model == expected_model {
+                                *slot = None;
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(idx) = pending_standout {
+                        unsafe { self.vshop_apply_standout(Some(veh), idx, frame) };
+                    }
                 }
             }
         }
@@ -21004,6 +21030,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         "spawn.cheat" | "spawn.sanchez" => game.ready(CHEAT_SITES, true),
         id if id.starts_with("spawn.model.") => game.ready(CHEAT_SITES, true),
+        id if id.starts_with("spawn.standout.") => game.ready(CHEAT_SITES, true),
         "display.no_vignette" => [ANIMPOSTFX_GET_STACKHASH, SET_ANIMPOSTFX_STRENGTH]
             .iter()
             .all(|&hash| game.natives.find(hash).is_some())
@@ -21903,6 +21930,18 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         return Some(asked(
             Request::Spawn(model_key(name)),
             format!("Asked the title's spawn for the model \"{name}\"."),
+        ));
+    }
+    if let Some(idx) = id.strip_prefix("spawn.standout.") {
+        let Ok(index) = idx.parse::<usize>() else {
+            return Some(Err("Not a standout vehicle.".into()));
+        };
+        let Some(entry) = crate::vehshop::standout::STANDOUT_VEHICLES.get(index) else {
+            return Some(Err("No such standout vehicle.".into()));
+        };
+        return Some(asked(
+            Request::SpawnStandout(index),
+            format!("Spawning special vehicle \"{}\".", entry.name),
         ));
     }
     Some(match (id, value) {
