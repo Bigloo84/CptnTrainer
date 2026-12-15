@@ -316,7 +316,9 @@ pub fn start() {
             crate::game::set_speedo_refresh(num("speedo.refresh", 2));
         }
         #[cfg(windows)]
-        crate::game::set_esp(num("esp.mode", 0), num("esp.range", 1));
+        // esp.mode is session-only (the owner's rule, 2026-12-15):
+        // never restored — the range still is, it harms nothing.
+        crate::game::set_esp(0, num("esp.range", 1));
         {
             // Only the black bars off-switch persists across sessions;
             // the other cheats always start off.

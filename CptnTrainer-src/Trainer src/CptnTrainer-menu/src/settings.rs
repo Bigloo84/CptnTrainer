@@ -617,8 +617,10 @@ pub fn save_current() {
         );
         s.set("speedo.units", integer(crate::game::speedo_units() as i64));
         s.set("speedo.refresh", integer(crate::game::speedo_refresh() as i64));
-        let (esp_mode, esp_range) = crate::game::esp_state();
-        s.set("esp.mode", integer(esp_mode as i64));
+        let (_esp_mode, esp_range) = crate::game::esp_state();
+        // Session-only, by the owner's rule (2026-12-15): esp.mode is
+        // never written, never restored — the file is cleaned of it.
+        s.remove("esp.mode");
         s.set("esp.range", integer(esp_range as i64));
     }
     let look = crate::knobs::ui_look();

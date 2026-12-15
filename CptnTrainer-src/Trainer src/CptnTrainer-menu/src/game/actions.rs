@@ -1143,6 +1143,29 @@ struct VehSpawnJob {
     kind: u8,
     aim: [f32; 3],
     speed: f32,
+    /// The model asked for — the broken-list's key when the create
+    /// never finishes (Kerosene's lesson: some models never do).
+    key: u64,
+}
+/// Models whose create task never finishes — Kerosene's broken list
+/// (their in-game finding, 2026-12-12: some models hang the create
+/// every time). A timeout puts the key here; the rain's and the gun's
+/// rosters skip them for the rest of the session.
+static BROKEN_VEHICLE_MODELS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn vehicle_model_broken(key: u64) -> bool {
+    BROKEN_VEHICLE_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+fn mark_vehicle_model_broken(key: u64) {
+    let mut list = BROKEN_VEHICLE_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&key) {
+        list.push(key);
+        log(&format!("create: vehicle model {key:#x} never finished — skipped from now on"));
+    }
 }
 static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
 static VEH_SPAWN_JOBS: Mutex<Vec<VehSpawnJob>> = Mutex::new(Vec::new());
@@ -1643,20 +1666,27 @@ pub(crate) fn extra_saves(s: &mut crate::settings::Settings) {
     // The wave-one knobs: restored at the boot, everything but the
     // pause — a game that loads frozen would look broken.
     s.set("kept.spawn_inside", boolean(SPAWN_INSIDE.load(Ordering::Relaxed)));
-    s.set("kept.brake_power", integer(BRAKE_POWER.load(Ordering::Relaxed) as i64));
     s.set("kept.jump_height", float(f32::from_bits(SUPERJUMP_HEIGHT.load(Ordering::Relaxed) as u32) as f64));
     s.set("kept.menu_slowmo", integer(MENU_SLOWMO_MODE.load(Ordering::Relaxed) as i64));
-    s.set("kept.one_hit", boolean(WPN_ONE_HIT.load(Ordering::Relaxed)));
-    s.set("kept.super_jump", boolean(SUPERJUMP_ON.load(Ordering::Relaxed)));
+    // Session-only, by the owner's rule (2026-12-15): never written,
+    // never restored — pinned or not. The file is actively cleaned of
+    // them, so an older session's save stops applying too.
+    for key in [
+        "kept.one_hit",
+        "kept.super_jump",
+        "kept.brake_power",
+        "kept.weather_keep",
+        "kept.weather_wind",
+        "kept.traffic_density",
+        "kept.ped_density",
+        "kept.world_gravity",
+        "kept.sea_level",
+        "kept.sbx_gun",
+    ] {
+        s.remove(key);
+    }
     s.set("kept.lock_cash", integer(LOCK_CASH.load(Ordering::Relaxed)));
     s.set("kept.lock_bank", integer(LOCK_BANK.load(Ordering::Relaxed)));
-    s.set("kept.weather_keep", boolean(WEATHER_KEEP.load(Ordering::Relaxed)));
-    s.set("kept.weather_wind", integer(WEATHER_WIND.load(Ordering::Relaxed) as i64));
-    s.set("kept.traffic_density", integer(TRAFFIC_DENSITY.load(Ordering::Relaxed) as i64));
-    s.set("kept.ped_density", integer(PED_DENSITY.load(Ordering::Relaxed) as i64));
-    s.set("kept.world_gravity", integer(WORLD_GRAVITY.load(Ordering::Relaxed) as i64));
-    s.set("kept.sea_level", integer(SEA_LEVEL.load(Ordering::Relaxed) as i64));
-    s.set("kept.sbx_gun", integer(SBX_GUN.load(Ordering::Relaxed) as i64));
 }
 
 
@@ -1718,53 +1748,12 @@ pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
             saved.get("kept.spawn_inside").is_none_or(|_| saved.boolean("kept.spawn_inside")),
             Ordering::Relaxed,
         );
-        BRAKE_POWER.store(
-            saved.integer("kept.brake_power").unwrap_or(0).clamp(0, 3) as usize,
-            Ordering::Relaxed,
-        );
         MENU_SLOWMO_MODE.store(
             saved.integer("kept.menu_slowmo").unwrap_or(0).clamp(0, 3) as usize,
             Ordering::Relaxed,
         );
-        WPN_ONE_HIT.store(saved.boolean("kept.one_hit"), Ordering::Relaxed);
-        SUPERJUMP_ON.store(saved.boolean("kept.super_jump"), Ordering::Relaxed);
         LOCK_CASH.store(saved.integer("kept.lock_cash").unwrap_or(-1), Ordering::Relaxed);
         LOCK_BANK.store(saved.integer("kept.lock_bank").unwrap_or(-1), Ordering::Relaxed);
-        WEATHER_KEEP.store(saved.boolean("kept.weather_keep"), Ordering::Relaxed);
-        WEATHER_WIND.store(
-            saved.integer("kept.weather_wind").unwrap_or(0).clamp(0, 5) as usize,
-            Ordering::Relaxed,
-        );
-        TRAFFIC_DENSITY.store(
-            saved.integer("kept.traffic_density").unwrap_or(4).clamp(0, 6) as usize,
-            Ordering::Relaxed,
-        );
-        if TRAFFIC_DENSITY.load(Ordering::Relaxed) == 0 {
-            NO_TRAFFIC.store(true, Ordering::Relaxed);
-        }
-        PED_DENSITY.store(
-            saved.integer("kept.ped_density").unwrap_or(4).clamp(0, 6) as usize,
-            Ordering::Relaxed,
-        );
-        WORLD_GRAVITY.store(
-            saved.integer("kept.world_gravity").unwrap_or(0).clamp(0, 3) as usize,
-            Ordering::Relaxed,
-        );
-        // Gravity is one-shot: re-ask it once the script threads open.
-        if WORLD_GRAVITY.load(Ordering::Relaxed) != 0 {
-            GRAVITY_REARM.store(true, Ordering::Relaxed);
-        }
-        SEA_LEVEL.store(
-            saved.integer("kept.sea_level").unwrap_or(0).clamp(0, 8) as usize,
-            Ordering::Relaxed,
-        );
-        if SEA_LEVEL.load(Ordering::Relaxed) != 0 {
-            SEA_ARMED.store(true, Ordering::Relaxed);
-        }
-        SBX_GUN.store(
-            saved.integer("kept.sbx_gun").unwrap_or(0).clamp(0, 8) as usize,
-            Ordering::Relaxed,
-        );
         if let Some(h) = saved.number("kept.jump_height") {
             SUPERJUMP_HEIGHT.store((h as f32).clamp(2.0, 50.0).to_bits() as u64, Ordering::Relaxed);
         }
@@ -3061,6 +3050,7 @@ const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
 const DELETE_ENTITY_NATIVE: u64 = 0x42E6_5B68_B32C_7387;
 const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
 const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
+const IS_ENTITY_A_VEHICLE: u64 = 0xA033_13B3_3C26_950B;
 const IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
 const SET_PED_CAN_RAGDOLL_SBX: u64 = 0xA95A_B1D5_4ED7_C88F;
 /// The particle effects (unnamed in the SDK, found and tested by
@@ -3173,6 +3163,16 @@ const SET_MINIMAP_HIDE_FOW: u64 = 0x1B95_E258_670B_3C14;
 /// GET_CLOSEST_VEHICLE: a place (two slots), a radius, a model hash and
 /// flags; the nearest vehicle's reference, whatever spawned it.
 const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+/// GET_PED_NEARBY_PEDS: the ped, a managed-array answer (eight cells of
+/// buffer), -1 — Kerosene's enumeration, the title's own nearby list.
+const GET_PED_NEARBY_PEDS: u64 = 0x8173_B594_DC07_0A03;
+/// GET_PED_NEARBY_VEHICLES: the ped and the buffer — same answer shape.
+const GET_PED_NEARBY_VEHICLES: u64 = 0x05DE_F27D_3007_9634;
+/// GET_CLOSEST_PED: the ring sampling's fallback probe.
+const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+/// REQUEST_MODEL / HAS_MODEL_LOADED: the spawn machines' streaming.
+const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
+const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
 /// ENTITY::GET_ENTITY_MODEL (CptnTrainer's `entity_model`): the
 /// candidate's model key — the settle's proof when the
 /// closest-vehicle search is unfiltered. VEHICLE::IS_VEHICLE_MODEL is
@@ -9594,56 +9594,154 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         want_peds: bool,
         want_vehs: bool,
     ) -> Vec<([u64; 2], [f32; 3], f32)> {
-        let mut out = Vec::new();
+        // Kerosene's enumeration (their game.cpp nearbyPeds /
+        // nearbyVehicles), not the console build's pool layouts: the
+        // title's own nearby lists through the natives, the managed
+        // array read with the checked memory reads, the ring sampling
+        // with GET_CLOSEST_* as the fallback when the managed answer
+        // cannot be read at all. On the port the pool walk found
+        // nothing — every scan-fed feature starved silently.
+        let mut out: Vec<([u64; 2], [f32; 3], f32)> = Vec::new();
         let me = unsafe { self.native(PLAYER_PED_ID, &[]) }
             .ok()
             .filter(|r| r[0] != 0);
-        let own_vehicle = me.and_then(|me| {
-            unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
-                .ok()
-                .filter(|r| r[0] != 0)
-        });
+        let Some(me) = me else { return out };
+        let own_vehicle = unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
+            .ok()
+            .filter(|r| r[0] != 0);
         let r2 = radius * radius;
-        for (rva, want) in [(PED_POOL_RVA, want_peds), (VEHICLE_POOL_RVA, want_vehs)] {
+        for (peds, want) in [(true, want_peds), (false, want_vehs)] {
             if !want {
                 continue;
             }
-            let Some((storage, stride, slots_addr, capacity)) = self.pool_at(rva) else {
-                continue;
-            };
-            let Some(slots) = self.pool_slots(capacity, slots_addr) else {
-                continue;
-            };
-            let cap = if rva == PED_POOL_RVA { 48 } else { 32 };
-            let mut taken = 0usize;
-            for (i, &slot) in slots.iter().enumerate() {
-                if taken >= cap {
-                    break;
-                }
-                if (slot & 0x1FFFF) != 0x1FFFF {
+            let cap = if peds { 48 } else { 32 };
+            for e in unsafe { self.nearby_entities([me[0], me[1]], peds, radius, cap) } {
+                if e[0] == 0 || (me[0] == e[0] && me[1] == e[1]) {
                     continue;
                 }
-                let entity = storage + i * stride as usize;
-                let Some(pos) = self.entity_pos(entity) else {
+                if own_vehicle.is_some_and(|own| own[0] == e[0] && own[1] == e[1]) {
+                    continue;
+                }
+                let ok_type = if peds {
+                    self.native(IS_ENTITY_A_PED, &[e[0], e[1]]).is_ok_and(|r| r[0] != 0)
+                } else {
+                    self.native(IS_ENTITY_A_VEHICLE, &[e[0], e[1]]).is_ok_and(|r| r[0] != 0)
+                };
+                if !ok_type {
+                    continue;
+                }
+                let Ok(here) = self.native(GET_ENTITY_COORDS, &[e[0], e[1], 0]) else {
                     continue;
                 };
+                let pos = [
+                    f32::from_bits(here[0] as u32),
+                    f32::from_bits((here[0] >> 32) as u32),
+                    f32::from_bits(here[1] as u32),
+                ];
                 let d = sub3(pos, at);
                 let dist2 = dot3(d, d);
                 if dist2 > r2 {
                     continue;
                 }
-                let h = unsafe { self.entity_guid(entity) };
-                if h[0] == 0 {
+                if out.iter().any(|(o, _, _)| *o == e) {
                     continue;
                 }
-                if me.is_some_and(|me| me[0] == h[0] && me[1] == h[1]) {
-                    continue;
+                out.push((e, pos, dist2.sqrt()));
+            }
+        }
+        out.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
+    /// The title's own nearby list (Kerosene's scanManaged): the
+    /// native fills a managed array through the buffer; buf[0] is then
+    /// the array's address, its count at +0x10 and the two-cell
+    /// entities from +0x28. None when the native or the array cannot
+    /// answer — the caller falls back to the ring sampling.
+    unsafe fn nearby_managed(&self, me: [u64; 2], peds: bool) -> Option<Vec<[u64; 2]>> {
+        let mut buf = [0u64; 8];
+        let ptr = buf.as_mut_ptr() as u64;
+        let cells = if peds {
+            &[me[0], me[1], ptr, u64::MAX][..]
+        } else {
+            &[me[0], me[1], ptr][..]
+        };
+        let hash = if peds { GET_PED_NEARBY_PEDS } else { GET_PED_NEARBY_VEHICLES };
+        unsafe { self.native(hash, cells) }.ok()?;
+        let arr = buf[0] as usize;
+        let count = mem::read_u64(arr + 0x10)?;
+        if count > 512 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for i in 0..count as usize {
+            if let (Some(a), Some(b)) = (
+                mem::read_u64(arr + 0x28 + i * 16),
+                mem::read_u64(arr + 0x28 + i * 16 + 8),
+            ) {
+                if a != 0 {
+                    out.push([a, b]);
                 }
-                if own_vehicle.is_some_and(|own| own[0] == h[0] && own[1] == h[1]) {
-                    continue;
+            }
+        }
+        Some(out)
+    }
+
+    /// The entities around, Kerosene's way: the managed list when it
+    /// answers, the ring of GET_CLOSEST_* probes when it does not
+    /// (their ring sampling — nine points, the closest to each).
+    unsafe fn nearby_entities(&self, me: [u64; 2], peds: bool, radius: f32, cap: usize) -> Vec<[u64; 2]> {
+        if let Some(list) = unsafe { self.nearby_managed(me, peds) } {
+            return list;
+        }
+        let mut out: Vec<[u64; 2]> = Vec::new();
+        let Ok(here) = (unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 0]) }) else {
+            return out;
+        };
+        let cx = f32::from_bits(here[0] as u32);
+        let cy = f32::from_bits((here[0] >> 32) as u32);
+        let cz = f32::from_bits(here[1] as u32);
+        let r = radius * 0.6;
+        for i in -1..8i32 {
+            if out.len() >= cap {
+                break;
+            }
+            let (px, py) = if i >= 0 {
+                (cx + r * (i as f32 * 0.785398).cos(), cy + r * (i as f32 * 0.785398).sin())
+            } else {
+                (cx, cy)
+            };
+            let xy = u64::from(px.to_bits()) | (u64::from(py.to_bits()) << 32);
+            let probe = radius * 0.5;
+            if peds {
+                let mut found = [0u64; 2];
+                let cells = [
+                    xy,
+                    u64::from(cz.to_bits()),
+                    u64::from(probe.to_bits()),
+                    1,
+                    1,
+                    found.as_mut_ptr() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                if unsafe { self.native(GET_CLOSEST_PED, &cells) }.is_ok() && found[0] != 0 {
+                    out.push(found);
                 }
-                taken += 1;
-                out.push((h, pos, dist2.sqrt()));
+            } else if let Ok(v) = unsafe {
+                self.native(
+                    GET_CLOSEST_VEHICLE,
+                    &[xy, u64::from(cz.to_bits()), u64::from(probe.to_bits()), 0, 70],
+                )
+            } {
+                // The answer is the entity's two cells when one was
+                // near enough — 70, the flags ViceMenu passes
+                // (Kerosene's tested value).
+                if v[0] != 0 {
+                    out.push([v[0], v.get(1).copied().unwrap_or(0)]);
+                }
             }
         }
         out
@@ -10267,6 +10365,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 kind,
                 aim,
                 speed,
+                key,
             });
     }
 
@@ -10290,9 +10389,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 kind,
                 aim,
                 speed,
+                key,
             } = job;
             if frame.wrapping_sub(frame0) > 300 {
                 log("rain: a vehicle spawn timed out (300 frames)");
+                mark_vehicle_model_broken(key);
                 continue;
             }
             match state {
@@ -10308,6 +10409,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             kind,
                             aim,
                             speed,
+                            key,
                         });
                     }
                     Ok(Err(e)) => log(&format!("rain: {e}")),
@@ -10318,6 +10420,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             kind,
                             aim,
                             speed,
+                            key,
                         });
                     }
                     Err(TryRecvError::Disconnected) => log("rain: a vehicle submit never answered"),
@@ -10450,6 +10553,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         kind,
                         aim,
                         speed,
+                        key,
                     });
                 }
             }
@@ -12569,6 +12673,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                 .iter()
                                 .filter(|v| v.kind != "Boats" && v.kind != "Trailers & Trains")
                                 .map(|v| crate::peds::model_key(v.model))
+                                .filter(|&k| !vehicle_model_broken(k))
                                 .collect();
                             if !keys.is_empty() {
                                 let (r1, _) = sbx_random01(frame, 0xBE61);
@@ -12796,6 +12901,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     .iter()
                     .filter(|v| v.kind != "Boats" && v.kind != "Trailers & Trains")
                     .map(|v| crate::peds::model_key(v.model))
+                    .filter(|&k| !vehicle_model_broken(k))
                     .collect();
                 if !keys.is_empty() {
                     let (r1, r2) = sbx_random01(frame, 0xCA12);
