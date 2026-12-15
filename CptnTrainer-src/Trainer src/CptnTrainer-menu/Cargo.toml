@@ -16,7 +16,6 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-memchr = "2.8.3"
 toml = { version = "1.2.3", features = ["preserve_order"] }
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 

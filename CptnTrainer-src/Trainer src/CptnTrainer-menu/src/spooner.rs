@@ -11,9 +11,13 @@
 //! spawned by their names from the game's own lists, then moved, turned,
 //! snapped, frozen, copied, undone and saved as scenes.
 //!
-//! The freecam flies, a HUD shows the library, the inspector and the
-//! keys that act right now. The camera-creation native crashes this
-//! build, so the freecam is the invisible player flown around.
+//! Navigation as in Unity's scene view: the pointer is free, a held
+//! right button turns it into the camera (look, ZQSD/WASD to fly), the
+//! left button selects, drags the handles (move along an axis, turn
+//! around a ring) and places. An object picked in the library is a ghost
+//! at the pointer until it is placed. The camera-creation native
+//! crashes this build, so the freecam is the invisible player flown
+//! around.
 //!
 //! This module owns what the HUD shows and the files; the game thread
 //! does every create and move inside the script threads.
@@ -34,8 +38,8 @@ pub(crate) mod data {
 /// the flight keys, while the editor is on.
 pub const EDITOR_KEYS: &[u8] = &[
     0x08, 0x09, 0x0D, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, b'B', b'C', b'E', b'F',
-    b'G', b'H', b'I', b'J', b'K', b'L', b'M', b'N', b'O', b'P', b'Q', b'R', b'T', b'U', b'V',
-    b'X', 0x74, 0x75, 0x76,
+    b'G', b'H', b'I', b'J', b'K', b'L', b'N', b'O', b'P', b'Q', b'R', b'T', b'U', b'V', b'W',
+    b'X', 0x6B, 0x6D, 0x74, 0x75, 0x76,
 ];
 /// The freecam's own keys, and the shifts and controls by side.
 const FLIGHT_KEYS: &[u8] = &[
@@ -61,7 +65,8 @@ pub fn editor_on() -> bool {
 }
 
 pub fn set_editor(on: bool) {
-    crate::knobs::set_editor_cursor(false);
+    // Entering the editor leaves the pointer free, as in Unity.
+    crate::knobs::set_editor_cursor(on);
     if EDITOR_ON.swap(on, Ordering::Relaxed) != on {
         DIRTY.store(true, Ordering::Relaxed);
     }
@@ -139,8 +144,35 @@ pub fn toggle_help() {
     HELP.fetch_xor(true, Ordering::Relaxed);
 }
 
+/// The tools: the hand (select only), move and rotate.
+pub const TOOLS: [&str; 3] = ["Hand", "Move", "Rotate"];
+static TOOL: AtomicUsize = AtomicUsize::new(1);
+/// Whether the move handles follow the object's own axes.
+static LOCAL: AtomicBool = AtomicBool::new(false);
+
+pub fn tool() -> usize {
+    TOOL.load(Ordering::Relaxed) % TOOLS.len()
+}
+
+pub fn set_tool(n: usize) {
+    let n = n % TOOLS.len();
+    if TOOL.swap(n, Ordering::Relaxed) != n {
+        note(format!("{}: {}", tr("Tool"), tr(TOOLS[n])));
+    }
+}
+
+/// Whether the move handles use the object's own axes (else the world's).
+pub fn local_axes() -> bool {
+    LOCAL.load(Ordering::Relaxed)
+}
+
+pub fn toggle_local() {
+    let now = !LOCAL.fetch_xor(true, Ordering::Relaxed);
+    note(format!("{}: {}", tr("Handles"), tr(if now { "Object" } else { "World" })));
+}
+
 /// The selected object, as the HUD shows it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Selected {
     pub number: usize,
     pub key: u64,
@@ -151,9 +183,37 @@ pub struct Selected {
     pub collision: bool,
 }
 
-/// The selected object on the picture: its origin and the ends of its
-/// X, Y and Z axes, each in picture fractions.
-pub type Gizmo = [[f32; 2]; 4];
+/// The handles of the selection on the picture, in picture fractions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gizmo {
+    pub origin: [f32; 2],
+    /// Move: the ends of the three axes.
+    pub arrows: Vec<[f32; 2]>,
+    /// Rotate: one ring of points per axis; NaN where it is behind.
+    pub rings: Vec<Vec<[f32; 2]>>,
+    /// The handle under the pointer or being dragged: 0-2 an axis or a
+    /// ring, 3 the centre.
+    pub hot: Option<usize>,
+    pub dragging: bool,
+}
+
+/// What the game side tells the HUD each tick.
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    pub count: usize,
+    pub selected: Option<Selected>,
+    pub held: bool,
+    pub gizmo: Option<Gizmo>,
+    /// The model being placed, and whether its preview is in the world.
+    pub ghost: Option<u64>,
+    pub ghost_ready: bool,
+    /// The right button is down: the pointer is the camera.
+    pub looking: bool,
+    /// The pointer has moved lately: else the crosshair aims.
+    pub mouse_active: bool,
+    /// The fly speed, as a factor.
+    pub speed: f32,
+}
 
 /// The pages before the game's categories.
 const FAVOURITES: usize = 0;
@@ -167,10 +227,7 @@ struct Editor {
     row: usize,
     favourites: Option<Vec<u64>>,
     recent: Vec<u64>,
-    count: usize,
-    selected: Option<Selected>,
-    held: bool,
-    gizmo: Option<Gizmo>,
+    view: View,
     status: Option<(Instant, String)>,
 }
 
@@ -179,10 +236,17 @@ static EDITOR: Mutex<Editor> = Mutex::new(Editor {
     row: 0,
     favourites: None,
     recent: Vec::new(),
-    count: 0,
-    selected: None,
-    held: false,
-    gizmo: None,
+    view: View {
+        count: 0,
+        selected: None,
+        held: false,
+        gizmo: None,
+        ghost: None,
+        ghost_ready: false,
+        looking: false,
+        mouse_active: false,
+        speed: 1.0,
+    },
     status: None,
 });
 
@@ -323,12 +387,13 @@ pub fn note(text: String) {
     editor().status = Some((Instant::now(), text));
 }
 
-pub fn publish_view(count: usize, selected: Option<Selected>, held: bool, gizmo: Option<Gizmo>) {
-    let mut e = editor();
-    e.count = count;
-    e.selected = selected;
-    e.held = held;
-    e.gizmo = gizmo;
+pub fn publish_view(view: View) {
+    editor().view = view;
+}
+
+/// The model being placed, if any.
+pub fn ghost_key() -> Option<u64> {
+    editor().view.ghost
 }
 
 /// One object of a scene: model, place, pitch/roll/yaw in radians,
@@ -434,17 +499,61 @@ fn first_row(row: usize, len: usize, rows: usize) -> usize {
     row.saturating_sub(rows / 2).min(len.saturating_sub(rows))
 }
 
+/// The tool bar, top of the picture.
+const TB_X: f32 = 668.0;
+const TB_Y: f32 = 30.0;
+const TB_W: f32 = 404.0;
+const TB_H: f32 = 92.0;
+const TB_BTN_W: f32 = 88.0;
+
+/// The button of the tool bar at (`x`, `y`): 0-2 the tools, 3 the
+/// handles' space.
+fn toolbar_hit(x: f32, y: f32) -> Option<usize> {
+    if x < TB_X || x >= TB_X + TB_W || y < TB_Y || y >= TB_Y + TB_H {
+        return None;
+    }
+    let i = ((x - TB_X - 12.0) / (TB_BTN_W + 6.0)).floor();
+    (i >= 0.0 && i < 4.0).then_some(i as usize)
+}
+
 /// Where a click of the free pointer fell.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Click {
     /// Handled here, or on a panel with nothing to do.
     Panel,
-    /// Outside every panel: place at the crosshair.
+    /// A row of the list: its model is to be placed.
+    Pick,
+    /// Outside every panel: the world's.
     World,
+}
+
+/// Whether (`x`, `y`) is over the object list.
+pub fn over_list(x: f32, y: f32) -> bool {
+    y >= TOP && y < TOP + PANEL_H && x >= LIST_X && x < LIST_X + LIST_W
+}
+
+/// Whether (`x`, `y`) is on the world itself, under no panel.
+pub fn in_world(x: f32, y: f32, wide: f32) -> bool {
+    if toolbar_hit(x, y).is_some() || over_list(x, y) {
+        return false;
+    }
+    let categories = y >= TOP && y < TOP + PANEL_H && x >= CAT_X && x < CAT_X + CAT_W;
+    let inspector = x >= wide - INSPECT_W - 24.0 && y >= TOP && y < TOP + INSPECT_H;
+    let header = y < TOP && x < TB_X + TB_W;
+    let low = if ghost_key().is_some() { 134.0 } else { 48.0 };
+    !(categories || inspector || header || y >= BAR_Y - low)
 }
 
 /// A left click at (`x`, `y`) on the HUD, `wide` across.
 pub fn click(x: f32, y: f32, wide: f32) -> Click {
+    if let Some(button) = toolbar_hit(x, y) {
+        if button < TOOLS.len() {
+            set_tool(button);
+        } else {
+            toggle_local();
+        }
+        return Click::Panel;
+    }
     if y >= TOP && y < TOP + PANEL_H {
         let line = y - TOP - HEAD;
         if x >= CAT_X && x < CAT_X + CAT_W {
@@ -463,13 +572,16 @@ pub fn click(x: f32, y: f32, wide: f32) -> Click {
             let i = first_row(e.row, len, ROWS) + shown;
             if line >= 0.0 && shown < ROWS && i < len {
                 e.row = i;
+                return Click::Pick;
             }
             return Click::Panel;
         }
     }
     let inspector = x >= wide - INSPECT_W - 24.0 && y >= TOP && y < TOP + INSPECT_H;
-    let header = y < TOP && x < LIST_X + LIST_W;
-    if inspector || header || y >= BAR_Y - 48.0 {
+    let header = y < TOP && x < TB_X + TB_W;
+    // The banner of what is being placed is no click for the world.
+    let low = if ghost_key().is_some() { 134.0 } else { 48.0 };
+    if inspector || header || y >= BAR_Y - low {
         Click::Panel
     } else {
         Click::World
@@ -540,19 +652,49 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// A colour a shade brighter, for what the pointer is on.
+fn bright(c: [u8; 4]) -> [u8; 4] {
+    let up = |v: u8| v.saturating_add(((255 - u16::from(v)) * 6 / 10) as u8);
+    [up(c[0]), up(c[1]), up(c[2]), 255]
+}
+
 /// The editor's HUD on a picture 1080 lines tall and `wide` across.
 pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
     let zqsd = crate::knobs::zqsd();
     let step_name = STEPS[STEP.load(Ordering::Relaxed) % STEPS.len()].0;
+    let tool_now = tool();
     let mut e = editor();
     let mut d = Draw(cmds);
 
     // The title block.
     d.panel(CAT_X, 30.0, LIST_X + LIST_W - CAT_X, 92.0);
     d.text(CAT_X + 18.0, 42.0, 34.0, WHITE, tr("EDITOR MODE"));
-    d.text(CAT_X + 20.0, 88.0, 17.0, PINK, format!("{} / {MAX_OBJECTS} {}", e.count, tr("objects")));
+    d.text(CAT_X + 20.0, 88.0, 17.0, PINK, format!("{} / {MAX_OBJECTS} {}", e.view.count, tr("objects")));
     d.text(CAT_X + 230.0, 88.0, 17.0, SOFT, format!("{} {}", tr("Scene slot"), slot() + 1));
     d.text(CAT_X + 400.0, 88.0, 17.0, TEAL, format!("{}: {}", tr("Step"), tr(step_name)));
+
+    // The tools.
+    d.panel(TB_X, TB_Y, TB_W, TB_H);
+    let keys: [&str; 3] = if zqsd { ["A", "Z", "E"] } else { ["Q", "W", "E"] };
+    for i in 0..4 {
+        let x = TB_X + 12.0 + i as f32 * (TB_BTN_W + 6.0);
+        let lit = i < TOOLS.len() && i == tool_now;
+        d.round(x, TB_Y + 14.0, TB_BTN_W, 64.0, 8.0, if lit { ROW_LIT } else { GLASS_SOFT });
+        if lit {
+            d.rect(x + 8.0, TB_Y + 76.0, TB_BTN_W - 16.0, 3.0, PINK);
+        }
+        let (label, cap) = if i < TOOLS.len() {
+            (tr(TOOLS[i]), keys[i])
+        } else {
+            (tr(if local_axes() { "Object" } else { "World" }), "V")
+        };
+        d.text(x + 10.0, TB_Y + 24.0, 17.0, if lit { WHITE } else { SOFT }, label);
+        d.round(x + 10.0, TB_Y + 50.0, 22.0, 20.0, 4.0, [255, 255, 255, 36]);
+        d.text(x + 15.0, TB_Y + 53.0, 14.0, TEAL, cap);
+        if i == 3 {
+            d.text(x + 38.0, TB_Y + 53.0, 14.0, SOFT, tr("Handles"));
+        }
+    }
 
     // The categories.
     d.panel(CAT_X, TOP, CAT_W, PANEL_H);
@@ -585,6 +727,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
     d.text(LIST_X + LIST_W - 90.0, TOP + 16.0, 16.0, SOFT, format!("{shown_row} / {len}"));
     let favs = favourites(&mut e).clone();
     let first = first_row(e.row, len, ROWS);
+    let placing = e.view.ghost;
     for (line, i) in (first..len.min(first + ROWS)).enumerate() {
         let y = TOP + HEAD + line as f32 * LIST_ROW;
         let lit = i == e.row;
@@ -593,10 +736,14 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
             d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, PINK);
         }
         let Some(key) = page_key(&mut e, i) else { continue };
+        if placing == Some(key) {
+            d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, TEAL);
+            d.text(LIST_X + LIST_W - 112.0, y + 8.0, 14.0, TEAL, tr("PLACING"));
+        }
         if favs.contains(&key) {
             d.round(LIST_X + LIST_W - 28.0, y + 10.0, 9.0, 9.0, 4.5, ORANGE);
         }
-        d.text(LIST_X + 18.0, y + 6.0, 16.0, if lit { WHITE } else { SOFT }, clip(name_of(key), 38));
+        d.text(LIST_X + 18.0, y + 6.0, 16.0, if lit { WHITE } else { SOFT }, clip(name_of(key), 34));
     }
     if len == 0 {
         let why = match e.page {
@@ -610,12 +757,12 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
     let x = wide - INSPECT_W - 24.0;
     d.panel(x, TOP, INSPECT_W, INSPECT_H);
     d.text(x + 16.0, TOP + 16.0, 17.0, SOFT, tr("SELECTION"));
-    match e.selected {
+    match e.view.selected {
         Some(s) => {
             d.text(x + 16.0, TOP + 46.0, 20.0, WHITE, clip(name_of(s.key), 30));
             let what = format!("#{}  ·  {}", s.number, clip(tr(category_of(s.key)), 30));
             d.text(x + 16.0, TOP + 76.0, 15.0, PINK, what);
-            if e.held {
+            if e.view.held {
                 d.text(x + INSPECT_W - 76.0, TOP + 16.0, 17.0, ORANGE, tr("HELD"));
             }
             for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -638,7 +785,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         }
         None => {
             d.text(x + 16.0, TOP + 46.0, 17.0, SOFT, tr("Nothing selected."));
-            d.text(x + 16.0, TOP + 76.0, 15.0, SOFT, tr("Aim at one of your objects, press T."));
+            d.text(x + 16.0, TOP + 76.0, 15.0, SOFT, tr("Click one of your objects."));
         }
     }
     // The keys that act on the selection.
@@ -646,7 +793,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         ("G", "Grab / drop"),
         ("C", "Duplicate"),
         ("N", "To ground"),
-        ("V", "Turn axis"),
+        ("F", "Focus"),
         ("Del", "Delete"),
         ("U", "Undo"),
     ];
@@ -656,57 +803,104 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         d.chip(cx, cy, key, label);
     }
 
-    // The marker on the selection: its own axes.
-    if let Some(g) = e.gizmo {
+    // The handles on the selection.
+    if let Some(g) = &e.view.gizmo {
         let px = |p: [f32; 2]| (p[0] * wide, p[1] * 1080.0);
-        let (ox, oy) = px(g[0]);
-        for (i, end) in g[1..].iter().enumerate() {
-            let (ex, ey) = px(*end);
-            d.0.push(Cmd::Line { x1: ox, y1: oy, x2: ex, y2: ey, width: 3.0, colour: AXIS_COLOURS[i] });
+        let (ox, oy) = px(g.origin);
+        let hot = |i: usize| g.hot == Some(i);
+        match tool_now {
+            1 => {
+                for (i, end) in g.arrows.iter().enumerate() {
+                    let (ex, ey) = px(*end);
+                    let colour = if hot(i) { bright(AXIS_COLOURS[i]) } else { AXIS_COLOURS[i] };
+                    let width = if hot(i) { 6.0 } else { 3.5 };
+                    d.0.push(Cmd::Line { x1: ox, y1: oy, x2: ex, y2: ey, width, colour });
+                    let tip = if hot(i) { 8.0 } else { 6.0 };
+                    d.rect(ex - tip, ey - tip, tip * 2.0, tip * 2.0, colour);
+                }
+            }
+            2 => {
+                for (i, ring) in g.rings.iter().enumerate() {
+                    let colour = if hot(i) { bright(AXIS_COLOURS[i]) } else { AXIS_COLOURS[i] };
+                    let width = if hot(i) { 5.0 } else { 3.0 };
+                    for pair in ring.windows(2) {
+                        if pair[0][0].is_nan() || pair[1][0].is_nan() {
+                            continue;
+                        }
+                        let (x1, y1) = px(pair[0]);
+                        let (x2, y2) = px(pair[1]);
+                        d.0.push(Cmd::Line { x1, y1, x2, y2, width, colour });
+                    }
+                }
+            }
+            _ => {}
         }
-        let colour = if e.held { ORANGE } else { PINK };
-        d.0.push(Cmd::Circle { x: ox, y: oy, radius: 11.0, width: 2.5, colour });
+        let colour = if g.dragging || e.view.held {
+            ORANGE
+        } else if hot(3) {
+            WHITE
+        } else {
+            PINK
+        };
+        d.0.push(Cmd::Circle { x: ox, y: oy, radius: if hot(3) { 15.0 } else { 11.0 }, width: 2.5, colour });
     }
 
-    // The crosshair.
-    let (cx, cy) = (wide / 2.0, 540.0);
-    d.0.push(Cmd::Circle { x: cx, y: cy, radius: 9.0, width: 1.5, colour: WHITE });
-    d.rect(cx - 1.5, cy - 1.5, 3.0, 3.0, PINK);
+    // The crosshair: only where the camera aims, not under a free pointer.
+    if e.view.looking || !e.view.mouse_active {
+        let (cx, cy) = (wide / 2.0, 540.0);
+        d.0.push(Cmd::Circle { x: cx, y: cy, radius: 9.0, width: 1.5, colour: WHITE });
+        d.rect(cx - 1.5, cy - 1.5, 3.0, 3.0, PINK);
+    }
+    if e.view.looking {
+        let text = format!("{} x{:.1}", tr("Fly speed"), e.view.speed);
+        d.panel(wide / 2.0 - 120.0, 30.0, 240.0, 40.0);
+        d.text(wide / 2.0 - 100.0, 40.0, 18.0, TEAL, text);
+    }
 
     // The context bar.
     let bar_w = (wide - 48.0).min(1500.0);
     let bx = (wide - bar_w) / 2.0;
     d.panel(bx, BAR_Y, bar_w, 84.0);
     let fly = if zqsd { "ZQSD" } else { "WASD" };
-    let turn = if zqsd { "A / E" } else { "Q / E" };
-    let first: [(&str, &str); 7] = if e.held {
+    let tools_keys = if zqsd { "A Z E" } else { "Q W E" };
+    let first: [(&str, &str); 7] = if e.view.held {
         [
-            (fly, "Fly"),
-            ("Enter", "Put down"),
+            ("Click / Enter", "Put down"),
             ("R / F", "Raise / lower"),
-            (turn, "Turn"),
-            ("V", "Axis"),
+            (fly, "Fly"),
+            ("Right mouse", "Look"),
             ("P", "Step"),
             ("U", "Undo"),
+            ("H", "All controls"),
+        ]
+    } else if e.view.ghost.is_some() {
+        [
+            ("Click", "Place"),
+            ("Shift + click", "Place several"),
+            ("Wheel / R", "Turn"),
+            ("Right click", "Cancel"),
+            ("Right mouse", "Look"),
+            (fly, "Fly"),
+            ("H", "All controls"),
         ]
     } else {
         [
+            ("Right mouse", "Look and fly"),
             (fly, "Fly"),
-            ("Space / Ctrl", "Up / down"),
-            ("Arrows", "Browse"),
-            ("Enter", "Place"),
-            ("T", "Select"),
-            ("B", "Favourite"),
-            ("M", "Mouse"),
+            ("Click", "Select / pick"),
+            (tools_keys, "Tools"),
+            ("F", "Focus"),
+            ("V", "Handles"),
+            ("H", "All controls"),
         ]
     };
     let second: [(&str, &str); 7] = [
-        ("IJKL", "Move"),
-        ("X", "Freeze"),
-        ("O", "Collision"),
-        ("F5", "Slot"),
+        ("Wheel", "Dolly"),
+        ("Ctrl", "Snap"),
+        ("P", "Step"),
+        ("C", "Duplicate"),
+        ("Del", "Delete"),
         ("F6 / F7", "Save / load"),
-        ("H", "All controls"),
         ("Backspace", "Quit"),
     ];
     for (row, chips) in [first, second].into_iter().enumerate() {
@@ -716,10 +910,24 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         }
     }
 
-    if crate::knobs::editor_cursor() {
-        d.panel(bx, BAR_Y - 92.0, bar_w, 36.0);
-        let hint = "Mouse free: click a category or an object, click the world to place, wheel scrolls, right click frees the camera.";
-        d.text(bx + 16.0, BAR_Y - 83.0, 16.0, TEAL, tr(hint));
+    if let Some(key) = e.view.ghost {
+        let w = 780.0;
+        let gx = (wide - w) / 2.0;
+        d.panel(gx, BAR_Y - 130.0, w, 76.0);
+        d.text(gx + 20.0, BAR_Y - 120.0, 16.0, TEAL, tr("PLACING"));
+        let name = if e.view.ghost_ready {
+            clip(name_of(key), 48)
+        } else {
+            format!("{}  ({})", clip(name_of(key), 38), tr("loading"))
+        };
+        d.text(gx + 20.0, BAR_Y - 98.0, 22.0, WHITE, name);
+        d.text(
+            gx + 20.0,
+            BAR_Y - 70.0,
+            15.0,
+            SOFT,
+            tr("Click in the world to place it. Another object in the list replaces it."),
+        );
     }
     if let Some((at, note)) = &e.status
         && at.elapsed() < Duration::from_secs(4)
@@ -736,41 +944,47 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
 
 /// Every control, over the whole picture.
 fn help(d: &mut Draw, wide: f32, zqsd: bool) {
-    let (w, h) = (1080.0, 710.0);
-    let (x, y) = ((wide - w) / 2.0, 160.0);
+    let (w, h) = (1100.0, 860.0);
+    let (x, y) = ((wide - w) / 2.0, 100.0);
     d.rect(0.0, 0.0, wide, 1080.0, [6, 4, 16, 150]);
     d.panel(x, y, w, h);
     d.text(x + 30.0, y + 24.0, 28.0, WHITE, tr("CONTROLS"));
     d.text(x + w - 190.0, y + 32.0, 16.0, SOFT, tr("H closes this"));
     let fly = if zqsd { "ZQSD" } else { "WASD" };
-    let turn = if zqsd { "A / E" } else { "Q / E" };
-    let keyboard: [(&str, &str); 19] = [
+    let tools_keys = if zqsd { "A Z E" } else { "Q W E" };
+    let down_up = if zqsd { "A / E" } else { "Q / E" };
+    let keyboard: [(&str, &str); 24] = [
+        ("Right mouse", "Hold: look around and fly"),
         (fly, "Fly (Shift: faster)"),
-        ("Space / Ctrl", "Up / down"),
+        (down_up, "Down / up while flying"),
+        ("+ / - numpad", "Fly speed"),
+        ("Wheel", "Dolly (turns the object being placed)"),
+        ("Click", "Select, place, drag the handles"),
+        ("Shift + click", "Place several"),
+        ("Right click", "Cancel the object being placed"),
+        (tools_keys, "Hand / move / rotate"),
+        ("V", "Handles: world / object"),
+        ("Ctrl (dragging)", "Snap to the step size"),
+        ("P", "Step size"),
+        ("F", "Focus the selection"),
+        ("Up / Down", "Browse objects (PgUp / PgDn: ten)"),
         ("Left / Right", "Category"),
-        ("Up / Down", "Object (PgUp / PgDn: ten)"),
+        ("Enter", "Pick the object / place it"),
         ("Home / B", "Favourites / star an object"),
-        ("Enter", "Place, or put down"),
-        ("T / Tab", "Select aimed / next"),
         ("G", "Grab / put down"),
-        ("I J K L", "Move the selection"),
-        ("R / F", "Raise / lower"),
-        (turn, "Turn"),
-        ("V / P", "Turn axis / step size"),
-        ("N", "Snap to ground"),
-        ("X / O", "Freeze / collision"),
+        ("I J K L / R", "Nudge (Shift + R: lower)"),
         ("C / Del", "Duplicate / delete"),
-        ("Shift + Del", "Delete everything (twice)"),
+        ("N / X / O", "Ground / freeze / collision"),
         ("U", "Undo"),
         ("F5 / F6 / F7", "Scene slot / save / load"),
-        ("M / Backspace", "Free mouse / quit"),
+        ("H / Backspace", "This help / cancel or quit"),
     ];
     let pad: [(&str, &str); 19] = [
         ("Sticks", "Fly and look"),
         ("RT / LT", "Up / down"),
         ("D-pad left/right", "Category"),
         ("D-pad up/down", "Object (height when held)"),
-        ("A / B", "Place or put down / delete"),
+        ("A / B", "Pick or place / delete or cancel"),
         ("X / Y", "Select aimed / grab"),
         ("LB / RB", "Turn"),
         ("R3 / Start", "Freeze / duplicate"),
@@ -786,14 +1000,17 @@ fn help(d: &mut Draw, wide: f32, zqsd: bool) {
         ("Back + L3", "This help"),
         ("Back + B", "Quit"),
     ];
-    for (column, (title, rows)) in [("KEYBOARD", keyboard), ("GAMEPAD", pad)].into_iter().enumerate() {
-        let cx = x + 30.0 + column as f32 * 530.0;
+    let columns: [(&str, &[(&str, &str)], f32); 2] =
+        [("MOUSE AND KEYBOARD", &keyboard, 620.0), ("GAMEPAD", &pad, 440.0)];
+    let mut cx = x + 30.0;
+    for (title, rows, width) in columns {
         d.text(cx, y + 80.0, 17.0, ORANGE, tr(title));
-        for (i, (key, what)) in rows.into_iter().enumerate() {
-            let cy = y + 116.0 + i as f32 * 30.0;
+        for (i, &(key, what)) in rows.iter().enumerate() {
+            let cy = y + 114.0 + i as f32 * 29.0;
             d.text(cx, cy, 16.0, TEAL, tr(key));
             d.text(cx + 176.0, cy, 16.0, WHITE, tr(what));
         }
+        cx += width;
     }
 }
 
@@ -839,6 +1056,31 @@ mod tests {
         assert_eq!(click(960.0, 540.0, 1920.0), Click::World);
         assert_eq!(click(CAT_X + 10.0, TOP + 10.0, 1920.0), Click::Panel);
         assert_eq!(click(1900.0, TOP + 10.0, 1920.0), Click::Panel);
+    }
+
+    #[test]
+    fn a_click_on_a_row_picks_it_and_the_tool_bar_changes_the_tool() {
+        {
+            let mut e = editor();
+            e.page = FIXED_PAGES;
+            e.row = 0;
+        }
+        assert_eq!(click(LIST_X + 40.0, TOP + HEAD + 4.0, 1920.0), Click::Pick);
+        assert!(current_key().is_some());
+        // The tool bar: the third button is the rotation.
+        let rotate = TB_X + 12.0 + 2.0 * (TB_BTN_W + 6.0) + 10.0;
+        assert_eq!(click(rotate, TB_Y + 40.0, 1920.0), Click::Panel);
+        assert_eq!(tool(), 2);
+        set_tool(1);
+        assert!(over_list(LIST_X + 5.0, TOP + 5.0) && !over_list(960.0, 540.0));
+    }
+
+    #[test]
+    fn the_editor_reads_its_tool_keys() {
+        for vk in [b'Q', b'W', b'E', 0x6B, 0x6D] {
+            assert!(EDITOR_KEYS.contains(&vk), "{vk:#x}");
+        }
+        assert!(!EDITOR_KEYS.contains(&b'M'));
     }
 
     #[test]

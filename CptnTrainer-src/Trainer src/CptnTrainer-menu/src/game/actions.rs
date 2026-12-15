@@ -1087,8 +1087,8 @@ struct ObjSpawnJob {
     state: SpawnState,
     frame0: u64,
     spec: ObjSpec,
-    /// 0 the editor's, 1 the money gun's cash — the completion list
-    /// differs, the machine is the same.
+    /// 0 the editor's, 1 the money gun's cash, 2 the editor's placement
+    /// preview — the completion differs, the machine is the same.
     kind: u8,
 }
 
@@ -1197,6 +1197,74 @@ static EDITOR_HELD: Mutex<Vec<(u8, std::time::Instant)>> = Mutex::new(Vec::new()
 static FREECAM_BEFORE: AtomicUsize = AtomicUsize::new(0);
 /// Whether the editor's side effects are in place.
 static EDITOR_ENGAGED: AtomicBool = AtomicBool::new(false);
+
+/// The editor's placement preview: the model picked, the object that
+/// stands for it in the world, and whether its creation is on the way.
+/// Nothing is placed until the player clicks: the preview is only
+/// followed, replaced by another pick, or thrown away.
+struct Ghost {
+    want: Option<u64>,
+    obj: Option<[u64; 2]>,
+    /// The model `obj` was made from.
+    key: u64,
+    pending: bool,
+    since: u64,
+    /// Yaw in radians, and the one last applied to `obj`.
+    yaw: f32,
+    applied: f32,
+}
+static GHOST: Mutex<Ghost> = Mutex::new(Ghost {
+    want: None,
+    obj: None,
+    key: 0,
+    pending: false,
+    since: 0,
+    yaw: 0.0,
+    applied: f32::NAN,
+});
+
+/// What a drag of the left button does to the selection.
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    /// Along one of the three arrows.
+    Axis(usize),
+    /// Around one of the three rings.
+    Ring(usize),
+    /// Over the surfaces under the pointer (the centre handle).
+    Surface,
+}
+
+/// A drag of the left button on the handles.
+#[derive(Clone, Copy)]
+struct Drag {
+    obj: [u64; 2],
+    kind: DragKind,
+    pos0: [f32; 3],
+    rot0: [f32; 3],
+    axis: [f32; 3],
+    /// Where along the axis the pointer's line was when it began.
+    t0: f32,
+    /// The ring's centre on the picture (1080 lines tall).
+    centre: [f32; 2],
+    last_angle: f32,
+    turned: f32,
+    /// Which way a clockwise move turns the object.
+    sign: f32,
+}
+static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
+/// The right button is down: the pointer is the camera.
+static LOOKING: AtomicBool = AtomicBool::new(false);
+/// When the look began and where the pointer stood (to give it back).
+static LOOK_START: Mutex<Option<(std::time::Instant, (i32, i32))>> = Mutex::new(None);
+/// The pointer's last place and when it last moved or clicked, and
+/// when a pad was last touched: whichever came last aims.
+static MOUSE_LAST: Mutex<Option<((i32, i32), std::time::Instant)>> = Mutex::new(None);
+static PAD_LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Wheel notches waiting to dolly the camera, a place to frame, and
+/// the fly speed as a factor (f32 bits).
+static EDITOR_DOLLY: AtomicI32 = AtomicI32::new(0);
+static EDITOR_FOCUS: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static EDITOR_SPEED: AtomicU32 = AtomicU32::new(0.3f32.to_bits());
 
 /// The bodyguards in the world, for the dismissal and the count.
 static GUARDS_LIST: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
@@ -7705,6 +7773,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         return;
     }
     let menu_open = crate::is_open();
+    // In the editor the keys fly the camera only while the right button
+    // is held, as in Unity: with the pointer free they are shortcuts.
+    let editing = crate::spooner::editor_on();
+    let keys_fly = !editing || LOOKING.load(Ordering::Relaxed);
     let key = |vk: i32| -> f32 {
         if u8::try_from(vk).is_ok_and(key_is_down) {
             1.0
@@ -7712,23 +7784,45 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             0.0
         }
     };
+    let held = |vk: i32| if keys_fly { key(vk) } else { 0.0 };
     let [kf, kb, kl, kr] = crate::knobs::move_keys().map(i32::from);
     let (fwd, right, up, pad_fast) = if menu_open {
         (0.0, 0.0, 0.0, false)
     } else {
         let (pf, ps, pu, fast) = pad_flight();
+        // Down and up on Q and E (A and E on ZQSD), Unity's.
+        let (down_key, up_key) = if crate::knobs::zqsd() { (b'A', b'E') } else { (b'Q', b'E') };
+        let down_up = if editing { held(i32::from(up_key)) - held(i32::from(down_key)) } else { 0.0 };
         (
-            (key(kf) - key(kb) + pf).clamp(-1.0, 1.0),
-            (key(kr) - key(kl) + ps).clamp(-1.0, 1.0),
-            (key(0x20) - key(0x11) + pu).clamp(-1.0, 1.0),
+            (held(kf) - held(kb) + pf).clamp(-1.0, 1.0),
+            (held(kr) - held(kl) + ps).clamp(-1.0, 1.0),
+            (held(0x20) - held(0x11) + down_up + pu).clamp(-1.0, 1.0),
             fast,
         )
     };
+    let factor = if editing { f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed)) } else { 1.0 };
     let step = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
         * 4.0
+        * factor
         * dt
-        * if pad_fast || key(0x10) != 0.0 { 3.0 } else { 1.0 };
+        * if pad_fast || held(0x10) != 0.0 { 3.0 } else { 1.0 };
     let (f3, r3) = flight_axes(rotation);
+    if editing {
+        // The wheel dollies along the view, a frame request puts the
+        // camera in front of the selection.
+        let notches = EDITOR_DOLLY.swap(0, Ordering::Relaxed);
+        if notches != 0 {
+            let metres = 3.0 * (factor / 0.3).clamp(0.3, 8.0) * notches as f32;
+            for i in 0..3 {
+                at.0[i] += f3[i] * metres;
+            }
+        }
+        if let Some(target) = EDITOR_FOCUS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            for i in 0..3 {
+                at.0[i] = target[i] - f3[i] * 8.0;
+            }
+        }
+    }
     for i in 0..3 {
         at.0[i] += step * (f3[i] * fwd + r3[i] * right + if i == 2 { up } else { 0.0 });
     }
@@ -9623,14 +9717,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     continue;
                 }
                 let ok_type = if peds {
-                    self.native(IS_ENTITY_A_PED, &[e[0], e[1]]).is_ok_and(|r| r[0] != 0)
+                    unsafe { self.native(IS_ENTITY_A_PED, &[e[0], e[1]]) }.is_ok_and(|r| r[0] != 0)
                 } else {
-                    self.native(IS_ENTITY_A_VEHICLE, &[e[0], e[1]]).is_ok_and(|r| r[0] != 0)
+                    unsafe { self.native(IS_ENTITY_A_VEHICLE, &[e[0], e[1]]) }.is_ok_and(|r| r[0] != 0)
                 };
                 if !ok_type {
                     continue;
                 }
-                let Ok(here) = self.native(GET_ENTITY_COORDS, &[e[0], e[1], 0]) else {
+                let Ok(here) = (unsafe { self.native(GET_ENTITY_COORDS, &[e[0], e[1], 0]) }) else {
                     continue;
                 };
                 let pos = [
@@ -10323,6 +10417,17 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     0,
                     u64::from(token),
                 ];
+                // The streaming ask first (Kerosene's loaded pool):
+                // the create's task finishes in a few frames when the
+                // model is resident, and hangs the whole 300 when the
+                // streaming never heard of it.
+                let _ = ctx.native(REQUEST_MODEL, &[key]);
+                let resident = ctx
+                    .native(HAS_MODEL_LOADED, &[key])
+                    .is_some_and(|r| r[0] != 0);
+                if !resident {
+                    log(&format!("create: vehicle model {key:#x} still streaming at create"));
+                }
                 let ret = ctx
                     .native(CREATE_VEHICLE, &cells)
                     .ok_or("the vehicle create is not bound here".to_string())?;
@@ -10748,6 +10853,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                     // thread, the delete's own contract.
                                     unsafe { self.spooner_delete(old) };
                                 }
+                            } else if kind == 2 {
+                                // The placement preview: kept, or thrown
+                                // away if a newer pick came meanwhile.
+                                // SAFETY: as above.
+                                unsafe { self.ghost_landed(obj, spec) };
                             } else {
                                 // SAFETY: as above.
                                 unsafe { self.editor_landed(obj, spec) };
@@ -11016,8 +11126,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
-    /// The editor mode, game side: the freecam, the keys, the held
-    /// object and what the HUD shows.
+    /// The editor mode, game side: Unity's scene navigation. The pointer
+    /// is free; the right button holds the camera (look, fly); the left
+    /// selects, drags the handles and places the ghost of the model
+    /// picked in the library.
     ///
     /// # Safety
     /// From the spooner's job, inside a script thread.
@@ -11029,13 +11141,20 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if on {
                 let was = FREECAM_ON.swap(true, Ordering::Relaxed);
                 FREECAM_BEFORE.store(usize::from(was), Ordering::Relaxed);
+                centre_cursor();
                 sp::status("Editor on. H shows every control.");
             } else {
                 // SAFETY: forwarded from this method's contract.
-                unsafe { self.editor_drop() };
+                unsafe {
+                    self.editor_drop();
+                    self.ghost_cancel(false);
+                }
+                DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
+                end_look();
+                crate::knobs::set_editor_cursor(false);
                 FREECAM_ON.store(FREECAM_BEFORE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
                 EDITOR_HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                sp::publish_view(Self::placed_count(), None, false, None);
+                sp::publish_view(sp::View::default());
             }
         }
         if !on {
@@ -11047,15 +11166,85 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             return;
         }
 
+        // ---- the pointer and its buttons ----
+        let front = game_in_front() && !crate::is_open();
+        let buttons = mouse_buttons();
+        let pointer = pointer_now();
+        if let Some(p) = &pointer {
+            note_mouse(p.raw, buttons.left || buttons.right);
+        }
+        let cam = self.editor_cam();
+        // The right button turns the pointer into the camera, and gives
+        // the pointer back where it was; a short press is a tap.
+        let looking_was = LOOKING.load(Ordering::Relaxed);
+        if front
+            && !looking_was
+            && buttons.right_fresh
+            && DRAG.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
+            begin_look();
+        } else if looking_was && (!buttons.right || !front) {
+            let tapped = end_look();
+            // SAFETY: forwarded from this method's contract.
+            if tapped && Self::ghost_wanted().is_some() {
+                unsafe { self.ghost_cancel(true) };
+            }
+        }
+        let looking = LOOKING.load(Ordering::Relaxed);
+        pad_active();
+        let aims_by_pointer = cursor_mode();
+        let by_cursor = !looking && pointer.is_some() && cam.is_some() && aims_by_pointer;
+
+        // ---- keys ----
         let mut pressed = editor_keys();
         let holding = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         pressed.extend(editor_pad_keys(holding));
-        if pressed.contains(&b'M') {
-            let free = !crate::knobs::editor_cursor();
-            crate::knobs::set_editor_cursor(free);
+        // While the camera is held the keys are the flight's.
+        if looking {
+            pressed.clear();
         }
-        editor_mouse(&mut pressed);
         let down = |vk: u8| pressed.contains(&vk);
+        let shift = key_is_down(0x10);
+
+        // ---- the wheel ----
+        let notches = crate::knobs::take_wheel();
+        if notches != 0
+            && front
+            && !looking
+            && let Some(p) = &pointer
+        {
+            if sp::over_list(p.x, p.y) {
+                sp::step_object(-(notches as isize));
+            } else if Self::ghost_wanted().is_some() {
+                self.ghost_turn(notches as f32 * 15.0f32.to_radians());
+            } else if sp::in_world(p.x, p.y, p.wide) {
+                EDITOR_DOLLY.fetch_add(notches, Ordering::Relaxed);
+            }
+        }
+
+        // ---- the left button ----
+        if front && !looking {
+            if buttons.left_fresh
+                && let Some(p) = &pointer
+            {
+                // SAFETY: forwarded from this method's contract.
+                unsafe { self.editor_click(frame, p, cam.as_ref(), shift) };
+            }
+            let dragging = DRAG.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if dragging {
+                if buttons.left {
+                    // SAFETY: forwarded from this method's contract.
+                    unsafe { self.drag_update(cam.as_ref(), pointer.as_ref()) };
+                } else {
+                    // SAFETY: as above.
+                    unsafe { self.drag_end() };
+                }
+            }
+        } else if DRAG.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            // SAFETY: as above.
+            unsafe { self.drag_end() };
+        }
+
         // SAFETY: every native below runs inside the script thread the
         // editor's job was posted to.
         unsafe {
@@ -11070,37 +11259,35 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if down(0x24) { sp::show_favourites(); }
             if down(b'H') { sp::toggle_help(); }
             if down(b'P') { sp::cycle_step(); }
-            if down(b'V') { sp::cycle_axis(); }
+            if down(b'V') { sp::toggle_local(); }
+            if down(0xF3) { sp::cycle_axis(); }
+            if down(b'Q') { sp::set_tool(0); }
+            if down(b'W') { sp::set_tool(1); }
+            if down(b'E') { sp::set_tool(2); }
             if down(0x74) { sp::cycle_slot(); }
+            for (vk, by) in [(0x6B, 1.5f32), (0x6D, 1.0 / 1.5)] {
+                if down(vk) {
+                    let now = f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
+                    let next = (now * by).clamp(0.05, 4.0);
+                    EDITOR_SPEED.store(next.to_bits(), Ordering::Relaxed);
+                    let metres = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32) * 4.0 * next;
+                    sp::note(format!("{} {:.0} m/s", crate::lang::tr("Fly speed"), metres));
+                }
+            }
 
             let held = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
             let count = Self::placed_count();
+            let ghost = Self::ghost_wanted().is_some();
 
-            // ---- place / drop ----
+            // ---- pick / place / put down ----
             if down(0x0D) {
                 if held {
                     self.editor_drop();
                     sp::status("Object put down.");
-                } else if count + OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len()
-                    >= sp::MAX_OBJECTS
-                {
-                    sp::status("Too many objects: delete some first.");
-                } else if let (Some(key), Some(pos), Some((_, dir))) =
-                    (sp::current_key(), self.editor_aim(), self.sbx_cam())
-                {
-                    // Turned the way the camera looks: walls and
-                    // barriers land facing the builder.
-                    let yaw = (-dir[0]).atan2(dir[1]);
-                    let spec = ObjSpec {
-                        key,
-                        pos,
-                        rot: [0.0, 0.0, if yaw.is_finite() { yaw } else { 0.0 }],
-                        frozen: true,
-                        collision: true,
-                        record: true,
-                    };
-                    self.post_object_spawn_spec(spec, frame, 0);
-                    sp::status("Spawning...");
+                } else if ghost {
+                    self.ghost_place(shift);
+                } else {
+                    self.ghost_pick();
                 }
             }
             // ---- select ----
@@ -11114,31 +11301,22 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     list.get(next).map(|p| p.obj);
             }
             if down(b'T') && !held {
-                if let Some((cam, dir)) = self.sbx_cam() {
-                    let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let best = list
-                        .iter()
-                        .filter_map(|p| {
-                            let at = self.spooner_pos(p.obj)?;
-                            let v = [at[0] - cam[0], at[1] - cam[1], at[2] - cam[2]];
-                            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.001);
-                            let cos = (v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2]) / len;
-                            (cos > 0.95).then_some((cos, p.obj))
-                        })
-                        .max_by(|a, b| a.0.total_cmp(&b.0));
-                    match best {
-                        Some((_, obj)) => {
-                            *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
-                        }
-                        None => sp::status("Nothing of yours under the crosshair."),
+                let (fx, fy) = match (&pointer, by_cursor) {
+                    (Some(p), true) => (p.fx, p.fy),
+                    _ => (0.5, 0.5),
+                };
+                match cam.as_ref().and_then(|c| self.editor_pick(c, fx, fy)) {
+                    Some(obj) => {
+                        *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
                     }
+                    None => sp::status("Nothing of yours under the pointer."),
                 }
             }
             // ---- edit the selection ----
             if let Some(p) = Self::selected_record() {
                 let obj = p.obj;
                 let (metres, degrees) = sp::step();
-                if down(b'G') {
+                if down(b'G') && !ghost {
                     if held {
                         self.editor_drop();
                     } else {
@@ -11146,10 +11324,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
                         let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
                         *GRABBED.lock().unwrap_or_else(|e| e.into_inner()) = Some((obj, 0.0));
-                        sp::status("Holding: aim, then Enter to put down.");
+                        sp::status("Holding: aim, then click or Enter to put down.");
                     }
                 }
-                let turn = f32::from(i8::from(down(b'Q')) - i8::from(down(b'E')));
+                // The pad's bumpers turn the object around the chosen axis.
+                let turn = f32::from(i8::from(down(0xF1)) - i8::from(down(0xF2)));
                 if turn != 0.0 {
                     if let Some(mut rot) = self.spooner_rot(obj) {
                         self.undo_moved(obj);
@@ -11159,7 +11338,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                 }
                 let held_now = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-                let lift = f32::from(i8::from(down(b'R')) - i8::from(down(b'F'))) * metres;
+                // R raises, Shift + R lowers; F lowers what is held (the
+                // pad's D-pad), else it frames the selection.
+                let raise = down(b'R') && !shift && !ghost;
+                let lower = (down(b'R') && shift && !ghost) || (down(b'F') && held_now);
+                let lift = (f32::from(i8::from(raise)) - f32::from(i8::from(lower))) * metres;
                 let ahead = f32::from(i8::from(down(b'I')) - i8::from(down(b'K'))) * metres;
                 let side = f32::from(i8::from(down(b'L')) - i8::from(down(b'J'))) * metres;
                 if held_now {
@@ -11177,6 +11360,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         at[1] += fy * ahead - fx * side;
                         at[2] += lift;
                         self.spooner_move_to(obj, at);
+                    }
+                }
+                if down(b'F') && !held_now {
+                    match self.spooner_pos(obj) {
+                        Some(at) => {
+                            *EDITOR_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                            sp::status("Framed.");
+                        }
+                        None => sp::status("Nothing to frame."),
                     }
                 }
                 if down(b'N') && !held_now {
@@ -11220,13 +11412,24 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         sp::status("Duplicating...");
                     }
                 }
-                if down(0x2E) && !key_is_down(0x10) {
+                if down(0x2E) && !key_is_down(0x10) && !ghost {
                     if let Some(spec) = self.spec_of(p) {
                         push_undo(Undo::Deleted(spec));
                     }
                     GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
                     self.editor_remove(obj);
                     sp::status("Deleted. U brings it back.");
+                }
+            }
+            // ---- the object being placed ----
+            if ghost {
+                if down(b'R') {
+                    let by = if shift { -1.0 } else { 1.0 };
+                    self.ghost_turn(by * sp::step().1.to_radians());
+                }
+                if down(0x2E) && !shift {
+                    self.ghost_cancel(true);
                 }
             }
             // ---- everything at once ----
@@ -11236,6 +11439,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 if armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
                     *armed = None;
                     GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let all = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let specs: Vec<ObjSpec> = all.iter().filter_map(|p| self.spec_of(*p)).collect();
                     LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11275,7 +11479,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     Err(_) => sp::status("Nothing saved in this slot."),
                 }
             }
-            // ---- the held object follows the crosshair ----
+            // ---- the held object follows the pointer ----
             let mut grabbed = *GRABBED.lock().unwrap_or_else(|e| e.into_inner());
             // Deleted or cleared by the world while held: let go without
             // touching the dead handle.
@@ -11291,17 +11495,24 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         .is_ok_and(|r| r[0] != 0);
                 if !there {
                     GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
                     grabbed = None;
                 }
             }
             if let Some((obj, height)) = grabbed {
-                if let Some(mut at) = self.editor_aim() {
+                if let Some(mut at) = self.aim_point(cam.as_ref(), pointer.as_ref(), by_cursor) {
                     at[2] += height;
                     self.spooner_move_to(obj, at);
                 }
             }
+            // ---- the preview of what is being placed ----
+            self.ghost_tick(frame, cam.as_ref(), pointer.as_ref(), by_cursor);
             if down(0x08) {
-                sp::set_editor(false);
+                if Self::ghost_wanted().is_some() {
+                    self.ghost_cancel(true);
+                } else {
+                    sp::set_editor(false);
+                }
             }
             // ---- what the HUD shows ----
             let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -11313,7 +11524,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     let p = list[i];
                     let pos = self.spooner_pos(p.obj)?;
                     let rot = self.spooner_rot(p.obj).unwrap_or(p.rot);
-                    gizmo = self.gizmo_of(pos, rot);
+                    if !Self::ghost_wanted().is_some()
+                        && let Some(cam) = cam.as_ref()
+                    {
+                        gizmo = self.gizmo_view(cam, pos, rot, pointer.as_ref(), front && !looking);
+                    }
                     Some(sp::Selected {
                         number: i + 1,
                         key: p.key,
@@ -11324,7 +11539,529 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     })
                 });
             let held = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-            sp::publish_view(list.len(), shown, held, gizmo);
+            let (want, ready) = {
+                let g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+                (g.want, g.obj.is_some())
+            };
+            let speed = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
+                * 4.0
+                * f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
+            sp::publish_view(sp::View {
+                count: list.len(),
+                selected: shown,
+                held,
+                gizmo,
+                ghost: want,
+                ghost_ready: ready,
+                looking,
+                mouse_active: !looking && pointer.is_some() && aims_by_pointer,
+                speed,
+            });
+        }
+    }
+
+    /// The picture's camera as the title renders it: where it stands,
+    /// its three axes and its field of view. The projection and its
+    /// inverse (the pointer's ray) both come from here.
+    fn editor_cam(&self) -> Option<Cam> {
+        let cb = mem::read_vec(self.base + ESP_CAMERA_RVA, 0x54)?;
+        let fov = f32::from_le_bytes(cb[0x50..0x54].try_into().ok()?);
+        if !(1.0..170.0).contains(&fov) {
+            return None;
+        }
+        let size = mem::read_vec(self.base + ESP_RENDER_SIZE_RVA, 8)?;
+        let w = i32::from_le_bytes(size[0..4].try_into().ok()?);
+        let h = i32::from_le_bytes(size[4..8].try_into().ok()?);
+        let aspect = if w > 0 && h > 0 { w as f32 / h as f32 } else { 16.0 / 9.0 };
+        let cam = Cam {
+            eye: unpack_pos(&cb, 0x30),
+            right: f3(&cb, 0),
+            fwd: f3(&cb, 0x10),
+            up: f3(&cb, 0x20),
+            t: (fov.to_radians() / 2.0).tan(),
+            aspect,
+        };
+        let sane = |v: [f32; 3]| v.iter().all(|c| c.is_finite());
+        (sane(cam.eye) && sane(cam.right) && sane(cam.fwd) && sane(cam.up)).then_some(cam)
+    }
+
+    /// The selection, its place and its turn.
+    unsafe fn selection_state(&self) -> Option<(Placed, [f32; 3], [f32; 3])> {
+        let p = Self::selected_record()?;
+        // SAFETY: forwarded from the tick's contract.
+        let pos = unsafe { self.spooner_pos(p.obj) }?;
+        // SAFETY: as above.
+        let rot = unsafe { self.spooner_rot(p.obj) }.unwrap_or(p.rot);
+        Some((p, pos, rot))
+    }
+
+    /// The handles of the selection for the HUD, the one under the
+    /// pointer (or being dragged) lit.
+    fn gizmo_view(
+        &self,
+        cam: &Cam,
+        at: [f32; 3],
+        rot: [f32; 3],
+        pointer: Option<&Pointer>,
+        live: bool,
+    ) -> Option<crate::spooner::Gizmo> {
+        let tool = crate::spooner::tool();
+        let h = handles_of(cam, at, rot, tool, crate::spooner::local_axes())?;
+        let drag = *DRAG.lock().unwrap_or_else(|e| e.into_inner());
+        let hot = match drag {
+            Some(d) => Some(match d.kind {
+                DragKind::Axis(i) | DragKind::Ring(i) => i,
+                DragKind::Surface => 3,
+            }),
+            None => pointer.filter(|_| live).and_then(|p| hit_handle(&h, tool, p)),
+        };
+        Some(crate::spooner::Gizmo {
+            origin: h.origin,
+            arrows: if tool == 1 { h.arrows.to_vec() } else { Vec::new() },
+            rings: if tool == 2 { h.rings } else { Vec::new() },
+            hot,
+            dragging: drag.is_some(),
+        })
+    }
+
+    /// Where the pointer (or, without one, the crosshair) points: the
+    /// first surface its line meets, else a few metres out.
+    unsafe fn aim_point(
+        &self,
+        cam: Option<&Cam>,
+        pointer: Option<&Pointer>,
+        by_cursor: bool,
+    ) -> Option<[f32; 3]> {
+        if by_cursor && let (Some(cam), Some(p)) = (cam, pointer) {
+            let dir = cam.ray(p.fx, p.fy);
+            let to = [
+                cam.eye[0] + dir[0] * 80.0,
+                cam.eye[1] + dir[1] * 80.0,
+                cam.eye[2] + dir[2] * 80.0,
+            ];
+            // SAFETY: forwarded from the tick's contract.
+            if let Some((hit, _)) = unsafe { self.sbx_probe(cam.eye, to) } {
+                return Some(hit);
+            }
+            return Some([
+                cam.eye[0] + dir[0] * 12.0,
+                cam.eye[1] + dir[1] * 12.0,
+                cam.eye[2] + dir[2] * 12.0,
+            ]);
+        }
+        // SAFETY: as above.
+        unsafe { self.editor_aim() }
+    }
+
+    /// The object of the editor's under the point (`fx`, `fy`) of the
+    /// picture: what the line from the camera hits, else the nearest
+    /// one by its centre.
+    unsafe fn editor_pick(&self, cam: &Cam, fx: f32, fy: f32) -> Option<[u64; 2]> {
+        let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if list.is_empty() {
+            return None;
+        }
+        let dir = cam.ray(fx, fy);
+        let to = [
+            cam.eye[0] + dir[0] * 150.0,
+            cam.eye[1] + dir[1] * 150.0,
+            cam.eye[2] + dir[2] * 150.0,
+        ];
+        // SAFETY: forwarded from the tick's contract.
+        if let Some((_, entity)) = unsafe { self.sbx_probe(cam.eye, to) }
+            && list.iter().any(|p| p.obj == entity)
+        {
+            return Some(entity);
+        }
+        let wide = 1080.0 * cam.aspect;
+        let mut best: Option<(f32, [u64; 2])> = None;
+        for p in &list {
+            // SAFETY: as above.
+            let Some(at) = (unsafe { self.spooner_pos(p.obj) }) else { continue };
+            let Some(f) = cam.project(at) else { continue };
+            let d = ((f[0] - fx) * wide).hypot((f[1] - fy) * 1080.0);
+            if d < 48.0 && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, p.obj));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// A left click on the picture: the library's rows pick a model, the
+    /// world places the ghost, drags the handles or selects.
+    unsafe fn editor_click(&self, _frame: u64, p: &Pointer, cam: Option<&Cam>, shift: bool) {
+        use crate::spooner as sp;
+        match sp::click(p.x, p.y, p.wide) {
+            sp::Click::Panel => {}
+            // SAFETY: forwarded from this method's contract.
+            sp::Click::Pick => unsafe { self.ghost_pick() },
+            sp::Click::World => {
+                if GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    // SAFETY: as above.
+                    unsafe { self.editor_drop() };
+                    sp::status("Object put down.");
+                    return;
+                }
+                if Self::ghost_wanted().is_some() {
+                    // SAFETY: as above.
+                    unsafe { self.ghost_place(shift) };
+                    return;
+                }
+                let Some(cam) = cam else {
+                    sp::status("The camera is not readable yet.");
+                    return;
+                };
+                let tool = sp::tool();
+                // SAFETY: as above.
+                if tool != 0
+                    && let Some((rec, pos, rot)) = unsafe { self.selection_state() }
+                    && let Some(h) = handles_of(cam, pos, rot, tool, sp::local_axes())
+                    && let Some(which) = hit_handle(&h, tool, p)
+                {
+                    // SAFETY: as above.
+                    unsafe { self.drag_begin(cam, &h, tool, which, p, rec, pos, rot) };
+                    return;
+                }
+                // SAFETY: as above.
+                match unsafe { self.editor_pick(cam, p.fx, p.fy) } {
+                    Some(obj) => *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj),
+                    None => *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = None,
+                }
+            }
+        }
+    }
+
+    /// A drag of a handle begins.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn drag_begin(
+        &self,
+        cam: &Cam,
+        h: &Handles,
+        tool: usize,
+        which: usize,
+        p: &Pointer,
+        rec: Placed,
+        pos: [f32; 3],
+        rot: [f32; 3],
+    ) {
+        let obj = rec.obj;
+        let mut d = Drag {
+            obj,
+            kind: DragKind::Surface,
+            pos0: pos,
+            rot0: rot,
+            axis: [0.0, 0.0, 1.0],
+            t0: 0.0,
+            centre: [h.origin[0] * p.wide, h.origin[1] * 1080.0],
+            last_angle: 0.0,
+            turned: 0.0,
+            sign: 1.0,
+        };
+        if tool == 1 && which == 3 {
+            // The centre: the object follows the surfaces under the
+            // pointer, as a held one does — solid ground is not in its way.
+            // SAFETY: forwarded from the tick's contract.
+            unsafe {
+                self.undo_moved(obj);
+                let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
+                let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+            }
+            *GRABBED.lock().unwrap_or_else(|e| e.into_inner()) = Some((obj, 0.0));
+        } else if tool == 1 && which < 3 {
+            d.kind = DragKind::Axis(which);
+            d.axis = h.axes[which];
+            let dir = cam.ray(p.fx, p.fy);
+            let Some(t0) = axis_param(cam.eye, dir, pos, d.axis) else { return };
+            d.t0 = t0;
+            // SAFETY: as above.
+            unsafe { self.undo_moved(obj) };
+        } else if tool == 2 && which < 3 {
+            d.kind = DragKind::Ring(which);
+            d.axis = h.ring_axes[which];
+            d.last_angle = (p.y - d.centre[1]).atan2(p.x - d.centre[0]);
+            // Seen from the side the axis points to, a positive turn
+            // goes anticlockwise: the picture's clockwise is negative.
+            d.sign = if dot3(d.axis, cam.fwd) < 0.0 { -1.0 } else { 1.0 };
+            // SAFETY: as above.
+            unsafe { self.undo_moved(obj) };
+        } else {
+            return;
+        }
+        *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+    }
+
+    /// The pointer moved with the button down: the object follows.
+    unsafe fn drag_update(&self, cam: Option<&Cam>, pointer: Option<&Pointer>) {
+        let (Some(cam), Some(p)) = (cam, pointer) else { return };
+        let Some(mut d) = *DRAG.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+        let ctrl = key_is_down(0x11);
+        let (metres, degrees) = crate::spooner::step();
+        // SAFETY: forwarded from the tick's contract; a handle that died
+        // ends the drag instead of being touched.
+        let there = unsafe { self.native(DOES_ENTITY_EXIST, &[d.obj[0], d.obj[1]]) }
+            .is_ok_and(|r| r[0] != 0);
+        if !there {
+            *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        match d.kind {
+            DragKind::Axis(_) => {
+                let dir = cam.ray(p.fx, p.fy);
+                let Some(t) = axis_param(cam.eye, dir, d.pos0, d.axis) else { return };
+                let mut delta = t - d.t0;
+                if ctrl && metres > 0.0 {
+                    delta = (delta / metres).round() * metres;
+                }
+                let at = [
+                    d.pos0[0] + d.axis[0] * delta,
+                    d.pos0[1] + d.axis[1] * delta,
+                    d.pos0[2] + d.axis[2] * delta,
+                ];
+                // SAFETY: as above.
+                unsafe { self.spooner_move_to(d.obj, at) };
+            }
+            DragKind::Ring(i) => {
+                let angle = (p.y - d.centre[1]).atan2(p.x - d.centre[0]);
+                let mut change = angle - d.last_angle;
+                while change > std::f32::consts::PI {
+                    change -= std::f32::consts::TAU;
+                }
+                while change <= -std::f32::consts::PI {
+                    change += std::f32::consts::TAU;
+                }
+                d.last_angle = angle;
+                d.turned += change;
+                let mut turn = d.sign * d.turned;
+                if ctrl && degrees > 0.0 {
+                    let unit = degrees.to_radians();
+                    turn = (turn / unit).round() * unit;
+                }
+                let mut rot = d.rot0;
+                rot[i] += turn;
+                // SAFETY: as above.
+                unsafe { self.spooner_set_rot(d.obj, rot) };
+                Self::editor_edit(d.obj, |p| p.rot = rot);
+                *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+            }
+            // The held object follows the aim in the tick.
+            DragKind::Surface => {}
+        }
+    }
+
+    /// The button came up: the drag is over.
+    unsafe fn drag_end(&self) {
+        let Some(d) = DRAG.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            // The centre handle only holds the object.
+            return;
+        };
+        if d.kind == DragKind::Surface {
+            // SAFETY: forwarded from the tick's contract.
+            unsafe { self.editor_drop() };
+        }
+    }
+
+    // ---- the placement preview ----
+
+    fn ghost_wanted() -> Option<u64> {
+        GHOST.lock().unwrap_or_else(|e| e.into_inner()).want
+    }
+
+    /// The row the list is on becomes the model to place: a preview
+    /// follows the pointer, a newer pick replaces it.
+    unsafe fn ghost_pick(&self) {
+        use crate::spooner as sp;
+        let Some(key) = sp::current_key() else {
+            sp::status("Nothing to pick here.");
+            return;
+        };
+        if Self::placed_count() >= sp::MAX_OBJECTS {
+            sp::status("Too many objects: delete some first.");
+            return;
+        }
+        // An object held is put down first: one thing follows the pointer.
+        // SAFETY: forwarded from the tick's contract.
+        unsafe { self.editor_drop() };
+        // SAFETY: as above.
+        let yaw = unsafe { self.sbx_cam() }
+            .map(|(_, dir)| (-dir[0]).atan2(dir[1]))
+            .filter(|y| y.is_finite())
+            .unwrap_or(0.0);
+        let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+        if g.want.is_none() {
+            // Turned the way the camera looks: walls and barriers land
+            // facing the builder.
+            g.yaw = yaw;
+        }
+        g.want = Some(key);
+    }
+
+    /// Turns the preview.
+    fn ghost_turn(&self, by: f32) {
+        let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+        let next = g.yaw + by;
+        if next.is_finite() {
+            g.yaw = next.rem_euclid(std::f32::consts::TAU);
+        }
+    }
+
+    /// Throws the preview away.
+    unsafe fn ghost_cancel(&self, say: bool) {
+        let obj = {
+            let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+            g.want = None;
+            g.obj.take()
+        };
+        if let Some(obj) = obj {
+            // SAFETY: forwarded from the tick's contract; the delete
+            // asks whether the entity exists first.
+            unsafe { self.spooner_delete(obj) };
+        }
+        if say {
+            crate::spooner::status("Cancelled.");
+        }
+    }
+
+    /// The preview becomes a real object: solid, frozen, listed,
+    /// selected, one step to undo. With `keep` the same model goes on.
+    unsafe fn ghost_place(&self, keep: bool) {
+        use crate::spooner as sp;
+        let (obj, key) = {
+            let g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+            (g.obj, g.key)
+        };
+        let Some(obj) = obj else {
+            sp::status("The preview is still loading.");
+            return;
+        };
+        if Self::placed_count() >= sp::MAX_OBJECTS {
+            sp::status("Too many objects: delete some first.");
+            return;
+        }
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            let rot = self.spooner_rot(obj).unwrap_or([0.0; 3]);
+            let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 1, 1, 0]);
+            let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+            SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).push(Placed {
+                obj,
+                frozen: true,
+                collision: true,
+                key,
+                rot,
+            });
+        }
+        *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
+        push_undo(Undo::Placed(obj));
+        sp::remember(key);
+        {
+            let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+            g.obj = None;
+            if !keep {
+                g.want = None;
+            }
+        }
+        sp::status(if keep { "Object placed. Click for the next one." } else { "Object placed." });
+    }
+
+    /// Each tick: the preview is made, followed, replaced or dropped.
+    unsafe fn ghost_tick(
+        &self,
+        frame: u64,
+        cam: Option<&Cam>,
+        pointer: Option<&Pointer>,
+        by_cursor: bool,
+    ) {
+        let (want, obj, key, pending, since, yaw, applied) = {
+            let g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+            (g.want, g.obj, g.key, g.pending, g.since, g.yaw, g.applied)
+        };
+        if want.is_none() && obj.is_none() {
+            return;
+        }
+        let mut obj = obj;
+        // SAFETY: forwarded from the tick's contract throughout.
+        unsafe {
+            if let Some(o) = obj {
+                let there = self.native(DOES_ENTITY_EXIST, &[o[0], o[1]]).is_ok_and(|r| r[0] != 0);
+                if !there || Some(key) != want {
+                    if there {
+                        self.spooner_delete(o);
+                    }
+                    GHOST.lock().unwrap_or_else(|e| e.into_inner()).obj = None;
+                    obj = None;
+                }
+            }
+            // A creation that is no more in the machine, or too old, is lost.
+            let mut pending = pending;
+            if pending
+                && (frame.wrapping_sub(since) > 450
+                    || !OBJ_SPAWN_JOBS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|j| j.kind == 2))
+            {
+                GHOST.lock().unwrap_or_else(|e| e.into_inner()).pending = false;
+                pending = false;
+            }
+            let aim = self.aim_point(cam, pointer, by_cursor);
+            match (want, obj) {
+                (Some(model), None) if !pending => {
+                    if let Some(at) = aim.filter(|a| valid_pos(*a)) {
+                        let spec = ObjSpec {
+                            key: model,
+                            pos: at,
+                            rot: [0.0, 0.0, yaw],
+                            frozen: true,
+                            collision: false,
+                            record: false,
+                        };
+                        {
+                            let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+                            g.pending = true;
+                            g.since = frame;
+                        }
+                        self.post_object_spawn_spec(spec, frame, 2);
+                    }
+                }
+                (_, Some(o)) => {
+                    if let Some(at) = aim {
+                        self.spooner_move_to(o, at);
+                    }
+                    if applied.is_nan() || (applied - yaw).abs() > 1.0e-4 {
+                        self.spooner_set_rot(o, [0.0, 0.0, yaw]);
+                        GHOST.lock().unwrap_or_else(|e| e.into_inner()).applied = yaw;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The preview's object is in the world: kept if it is still the
+    /// model wanted, deleted if it came too late.
+    unsafe fn ghost_landed(&self, obj: [u64; 2], spec: ObjSpec) {
+        let keep = {
+            let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending = false;
+            let keep = g.want == Some(spec.key) && g.obj.is_none();
+            if keep {
+                g.obj = Some(obj);
+                g.key = spec.key;
+                g.applied = f32::NAN;
+            }
+            keep
+        };
+        // SAFETY: forwarded from the poll's contract.
+        unsafe {
+            if keep {
+                // Only a picture of the object: nothing solid, nothing
+                // that falls.
+                let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
+                let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+            } else {
+                self.spooner_delete(obj);
+            }
         }
     }
 
@@ -11385,46 +12122,6 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         .ok()?;
         let z = f32::from_bits(std::hint::black_box(&ground)[0] as u32);
         (z.is_finite() && z != 0.0 && (z - at[2]).abs() < 100.0).then_some(z)
-    }
-
-    /// The selection's axes as the picture shows them.
-    fn gizmo_of(&self, at: [f32; 3], rot: [f32; 3]) -> Option<crate::spooner::Gizmo> {
-        let cb = mem::read_vec(self.base + ESP_CAMERA_RVA, 0x54)?;
-        let fov = f32::from_le_bytes(cb[0x50..0x54].try_into().ok()?);
-        if !(1.0..170.0).contains(&fov) {
-            return None;
-        }
-        let size = mem::read_vec(self.base + ESP_RENDER_SIZE_RVA, 8)?;
-        let w = i32::from_le_bytes(size[0..4].try_into().ok()?);
-        let h = i32::from_le_bytes(size[4..8].try_into().ok()?);
-        let aspect = if w > 0 && h > 0 { w as f32 / h as f32 } else { 16.0 / 9.0 };
-        let (right, fwd, up) = (f3(&cb, 0), f3(&cb, 0x10), f3(&cb, 0x20));
-        let eye = unpack_pos(&cb, 0x30);
-        let t = (fov.to_radians() / 2.0).tan();
-        let project = |p: [f32; 3]| -> Option<[f32; 2]> {
-            let d = sub3(p, eye);
-            let depth = dot3(d, fwd);
-            (depth > 0.1).then(|| {
-                [
-                    0.5 + 0.5 * dot3(d, right) / (depth * t * aspect),
-                    0.5 - 0.5 * dot3(d, up) / (depth * t),
-                ]
-            })
-        };
-        // As long on screen near or far.
-        let d = sub3(at, eye);
-        let reach = (dot3(d, d).sqrt() * 0.1).clamp(0.25, 4.0);
-        // The title's order: yaw, then pitch, then roll.
-        let (sp, cp) = rot[0].sin_cos();
-        let (sr, cr) = rot[1].sin_cos();
-        let (sy, cy) = rot[2].sin_cos();
-        let x = [cy * cr - sy * sp * sr, sy * cr + cy * sp * sr, -cp * sr];
-        let y = [-sy * cp, cy * cp, sp];
-        let z = [cy * sr + sy * sp * cr, sy * sr - cy * sp * cr, cp * cr];
-        let end = |a: [f32; 3]| {
-            project([at[0] + a[0] * reach, at[1] + a[1] * reach, at[2] + a[2] * reach])
-        };
-        Some([project(at)?, end(x)?, end(y)?, end(z)?])
     }
 
     /// Everything needed to make `p` again where it stands.
@@ -22137,7 +22834,7 @@ fn pad_editor_map(fresh: u16, repeating: u16, down: u16, held_object: bool) -> V
             (RIGHT, b'P'),
             (LB, b'N'),
             (RB, 0x09),
-            (R3, b'V'),
+            (R3, 0xF3),
             (L3, b'H'),
         ]
     } else {
@@ -22150,8 +22847,8 @@ fn pad_editor_map(fresh: u16, repeating: u16, down: u16, held_object: bool) -> V
             (B, 0x2E),
             (X, b'T'),
             (Y, b'G'),
-            (LB, b'Q'),
-            (RB, b'E'),
+            (LB, 0xF1),
+            (RB, 0xF2),
             (R3, b'X'),
             (START, b'C'),
         ]
@@ -22178,46 +22875,238 @@ fn key_is_down(vk: u8) -> bool {
     state as u16 & 0x8000 != 0 || crate::knobs::ll_key(vk)
 }
 
-/// The free pointer: its clicks and wheel, added to the keys.
-fn editor_mouse(pressed: &mut Vec<u8>) {
+/// The picture's camera: where it stands, its axes, its field of view.
+#[derive(Clone, Copy)]
+struct Cam {
+    eye: [f32; 3],
+    right: [f32; 3],
+    fwd: [f32; 3],
+    up: [f32; 3],
+    /// Tangent of half the vertical field of view.
+    t: f32,
+    aspect: f32,
+}
+
+impl Cam {
+    fn depth(&self, p: [f32; 3]) -> f32 {
+        dot3(sub3(p, self.eye), self.fwd)
+    }
+
+    /// A place on the picture (0..1 across and down), none behind the camera.
+    fn project(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let d = sub3(p, self.eye);
+        let depth = dot3(d, self.fwd);
+        (depth > 0.1).then(|| {
+            [
+                0.5 + 0.5 * dot3(d, self.right) / (depth * self.t * self.aspect),
+                0.5 - 0.5 * dot3(d, self.up) / (depth * self.t),
+            ]
+        })
+    }
+
+    /// The direction of the line through a point of the picture.
+    fn ray(&self, fx: f32, fy: f32) -> [f32; 3] {
+        let a = (fx - 0.5) * 2.0 * self.t * self.aspect;
+        let b = (0.5 - fy) * 2.0 * self.t;
+        unit3([
+            self.fwd[0] + self.right[0] * a + self.up[0] * b,
+            self.fwd[1] + self.right[1] * a + self.up[1] * b,
+            self.fwd[2] + self.right[2] * a + self.up[2] * b,
+        ])
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit3(v: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt();
+    if len > 1.0e-6 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 0.0, 1.0] }
+}
+
+/// The handles of the selection: the move arrows (their world axes and
+/// ends on the picture) or the turn rings, all in picture fractions.
+struct Handles {
+    origin: [f32; 2],
+    arrows: [[f32; 2]; 3],
+    axes: [[f32; 3]; 3],
+    rings: Vec<Vec<[f32; 2]>>,
+    ring_axes: [[f32; 3]; 3],
+}
+
+/// The handles of the tool at `at`, `rot` being pitch, roll and yaw.
+fn handles_of(cam: &Cam, at: [f32; 3], rot: [f32; 3], tool: usize, local: bool) -> Option<Handles> {
+    let origin = cam.project(at)?;
+    // As long on the picture near or far.
+    let reach = (cam.depth(at) * 0.15).clamp(0.2, 60.0);
+    // The title's order: yaw, then pitch, then roll.
+    let (sp, cp) = rot[0].sin_cos();
+    let (sr, cr) = rot[1].sin_cos();
+    let (sy, cy) = rot[2].sin_cos();
+    let own = [
+        [cy * cr - sy * sp * sr, sy * cr + cy * sp * sr, -cp * sr],
+        [-sy * cp, cy * cp, sp],
+        [cy * sr + sy * sp * cr, sy * sr - cy * sp * cr, cp * cr],
+    ];
+    let world = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let axes = if local { own } else { world };
+    let mut arrows = [origin; 3];
+    let mut rings = Vec::new();
+    // The axes the three angles turn around: the pitch's after the yaw,
+    // the roll's own forward, the yaw's the vertical.
+    let ring_axes = [[cy, sy, 0.0], own[1], [0.0, 0.0, 1.0]];
+    if tool == 1 {
+        for (i, a) in axes.iter().enumerate() {
+            let end = [at[0] + a[0] * reach, at[1] + a[1] * reach, at[2] + a[2] * reach];
+            // An arrow whose end is behind the camera is not drawn or grabbed.
+            arrows[i] = cam.project(end).unwrap_or(origin);
+        }
+    } else if tool == 2 {
+        const SEGMENTS: usize = 40;
+        let radius = reach * 0.9;
+        for axis in ring_axes {
+            let helper = if axis[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            let u = unit3(cross3(axis, helper));
+            let v = cross3(axis, u);
+            let ring: Vec<[f32; 2]> = (0..=SEGMENTS)
+                .map(|n| {
+                    let angle = n as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+                    let (s, c) = angle.sin_cos();
+                    let p = [
+                        at[0] + (u[0] * c + v[0] * s) * radius,
+                        at[1] + (u[1] * c + v[1] * s) * radius,
+                        at[2] + (u[2] * c + v[2] * s) * radius,
+                    ];
+                    cam.project(p).unwrap_or([f32::NAN; 2])
+                })
+                .collect();
+            rings.push(ring);
+        }
+    }
+    Some(Handles { origin, arrows, axes, rings, ring_axes })
+}
+
+/// The distance from `p` to the segment `a`-`b`.
+fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (abx, aby) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 1.0e-6 {
+        (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - (a[0] + abx * t)).hypot(p[1] - (a[1] + aby * t))
+}
+
+/// The handle under the pointer: 0-2 an arrow or a ring, 3 the centre.
+fn hit_handle(h: &Handles, tool: usize, p: &Pointer) -> Option<usize> {
+    let px = |f: [f32; 2]| [f[0] * p.wide, f[1] * 1080.0];
+    let c = [p.x, p.y];
+    let o = px(h.origin);
+    let mut best: Option<(f32, usize)> = None;
+    let mut offer = |d: f32, i: usize, reach: f32| {
+        if d < reach && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, i));
+        }
+    };
+    match tool {
+        1 => {
+            if segment_distance(c, o, o) < 18.0 {
+                return Some(3);
+            }
+            for (i, end) in h.arrows.iter().enumerate() {
+                offer(segment_distance(c, o, px(*end)), i, 14.0);
+            }
+        }
+        2 => {
+            for (i, ring) in h.rings.iter().enumerate() {
+                for pair in ring.windows(2) {
+                    if pair[0][0].is_nan() || pair[1][0].is_nan() {
+                        continue;
+                    }
+                    offer(segment_distance(c, px(pair[0]), px(pair[1])), i, 14.0);
+                }
+            }
+        }
+        _ => {}
+    }
+    best.map(|b| b.1)
+}
+
+/// Where along the line `pos` + t `axis` the line of sight `eye` + s
+/// `dir` passes closest: the point under the pointer for an arrow drag.
+/// None when the two lines are nearly parallel.
+fn axis_param(eye: [f32; 3], dir: [f32; 3], pos: [f32; 3], axis: [f32; 3]) -> Option<f32> {
+    let w0 = sub3(pos, eye);
+    let b = dot3(axis, dir);
+    let (d, e) = (dot3(axis, w0), dot3(dir, w0));
+    let denom = 1.0 - b * b;
+    if denom < 0.02 {
+        return None;
+    }
+    let t = (b * e - d) / denom;
+    t.is_finite().then_some(t)
+}
+
+/// The pointer on the game's window, in the HUD's picture (1080 lines
+/// tall) and as fractions of it.
+struct Pointer {
+    x: f32,
+    y: f32,
+    wide: f32,
+    fx: f32,
+    fy: f32,
+    /// The pointer in screen pixels.
+    raw: (i32, i32),
+}
+
+fn pointer_now() -> Option<Pointer> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let (x0, y0, x1, y1) = crate::knobs::game_rect()?;
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: a plain query into the local point.
+    if unsafe { GetCursorPos(&mut p) } == 0 || p.x < x0 || p.x >= x1 || p.y < y0 || p.y >= y1 {
+        return None;
+    }
+    let (w, h) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+    let scale = 1080.0 / h;
+    Some(Pointer {
+        x: (p.x - x0) as f32 * scale,
+        y: (p.y - y0) as f32 * scale,
+        wide: w * scale,
+        fx: (p.x - x0) as f32 / w,
+        fy: (p.y - y0) as f32 / h,
+        raw: (p.x, p.y),
+    })
+}
+
+/// The mouse buttons this tick: down, and the change since the last.
+#[derive(Default)]
+struct Buttons {
+    left: bool,
+    left_fresh: bool,
+    right: bool,
+    right_fresh: bool,
+}
+
+fn mouse_buttons() -> Buttons {
     static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let button = |bit: u8, vk: u8| crate::knobs::ll_button(bit).unwrap_or_else(|| key_is_down(vk));
     let now = u8::from(button(0, 0x01)) | u8::from(button(1, 0x02)) << 1;
     let fresh = now & !HELD.swap(now, Ordering::Relaxed);
-    if !crate::knobs::editor_cursor() {
-        return;
-    }
-    let notches = crate::knobs::take_wheel();
-    if notches != 0 {
-        crate::spooner::step_object(-(notches as isize));
-    }
-    if fresh & 2 != 0 {
-        crate::knobs::set_editor_cursor(false);
-        return;
-    }
-    if fresh & 1 == 0 {
-        return;
-    }
-    let mut p = POINT { x: 0, y: 0 };
-    let Some((x0, y0, x1, y1)) = crate::knobs::game_rect() else {
-        return;
-    };
-    // SAFETY: a plain query into the local point.
-    if unsafe { GetCursorPos(&mut p) } == 0 || p.x < x0 || p.x >= x1 || p.y < y0 || p.y >= y1 {
-        return;
-    }
-    let scale = 1080.0 / (y1 - y0).max(1) as f32;
-    let (x, y) = ((p.x - x0) as f32 * scale, (p.y - y0) as f32 * scale);
-    if crate::spooner::click(x, y, (x1 - x0) as f32 * scale) == crate::spooner::Click::World {
-        pressed.push(0x0D);
+    Buttons {
+        left: now & 1 != 0,
+        left_fresh: fresh & 1 != 0,
+        right: now & 2 != 0,
+        right_fresh: fresh & 2 != 0,
     }
 }
 
-/// The editor keys that act this tick: a fresh press, then a repeat
-/// while held. Nothing while the menu is open or the game is behind.
-fn editor_keys() -> Vec<u8> {
+/// Whether the game's window is the one in front (the editor's keys
+/// and buttons are nobody else's business) and no Alt chord is down.
+fn game_in_front() -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut front = 0u32;
@@ -22226,9 +23115,152 @@ fn editor_keys() -> Vec<u8> {
         GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
         front == GetCurrentProcessId()
     };
+    ours && !(key_is_down(0x12) || key_is_down(0xA4) || key_is_down(0xA5))
+}
+
+/// Notes that the pointer moved or clicked.
+fn note_mouse(at: (i32, i32), pressed: bool) {
+    let mut last = MOUSE_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if pressed || last.is_none_or(|(old, _)| old != at) {
+        *last = Some((at, std::time::Instant::now()));
+    }
+}
+
+/// Notes a pad being used; whether it is, right now.
+fn pad_active() -> bool {
+    let mut pads = pads();
+    let busy = pads.buttons() != 0
+        || pads
+            .sticks()
+            .is_some_and(|(a, b, c, d, e, f)| [a, b, c, d, e, f].iter().any(|v| v.abs() > 0.3));
+    if busy {
+        *PAD_LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
+    busy
+}
+
+/// Whether the pointer aims (else the crosshair): the pointer, until a
+/// pad was touched more recently than it.
+fn cursor_mode() -> bool {
+    let mouse = MOUSE_LAST.lock().unwrap_or_else(|e| e.into_inner()).map(|m| m.1);
+    let pad = *PAD_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match (mouse, pad) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(m), Some(p)) => m >= p,
+    }
+}
+
+/// Puts the pointer in the middle of the game's window. The pointer
+/// belongs to the trainer while free, which keeps it from being moved,
+/// so it is let go for the call.
+fn centre_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    let Some((x0, y0, x1, y1)) = crate::knobs::game_rect() else { return };
+    crate::knobs::set_editor_cursor(false);
+    // SAFETY: a plain call.
+    unsafe { SetCursorPos((x0 + x1) / 2, (y0 + y1) / 2) };
+    crate::knobs::set_editor_cursor(crate::spooner::editor_on());
+}
+
+/// The right button went down: the pointer is the camera, and is
+/// remembered to be given back.
+fn begin_look() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: a plain query into the local point.
+    let here = (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y));
+    *LOOK_START.lock().unwrap_or_else(|e| e.into_inner()) =
+        here.map(|h| (std::time::Instant::now(), h));
+    LOOKING.store(true, Ordering::Relaxed);
+    crate::knobs::set_editor_cursor(false);
+}
+
+/// The look is over: the pointer is back where it was and free again.
+/// Whether it was only a tap.
+fn end_look() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    if !LOOKING.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    let start = LOOK_START.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((_, (x, y))) = start {
+        // The pointer is not the trainer's yet: the call moves it.
+        // SAFETY: a plain call.
+        unsafe { SetCursorPos(x, y) };
+    }
+    crate::knobs::set_editor_cursor(crate::spooner::editor_on());
+    start.is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_millis(250))
+}
+
+#[cfg(test)]
+mod editor_math {
+    use super::*;
+
+    fn camera() -> Cam {
+        // Looking along +y from ten metres back, two metres up.
+        Cam {
+            eye: [0.0, -10.0, 2.0],
+            right: [1.0, 0.0, 0.0],
+            fwd: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            t: 30.0f32.to_radians().tan(),
+            aspect: 16.0 / 9.0,
+        }
+    }
+
+    fn pointer_at(f: [f32; 2], wide: f32) -> Pointer {
+        Pointer { x: f[0] * wide, y: f[1] * 1080.0, wide, fx: f[0], fy: f[1], raw: (0, 0) }
+    }
+
+    #[test]
+    fn the_pointer_ray_goes_through_what_it_points_at() {
+        let c = camera();
+        for p in [[3.0f32, 5.0, 4.0], [-2.0, 12.0, 0.5], [0.0, 0.0, 2.0]] {
+            let f = c.project(p).unwrap();
+            let d = c.ray(f[0], f[1]);
+            let v = unit3(sub3(p, c.eye));
+            assert!((0..3).all(|i| (d[i] - v[i]).abs() < 1.0e-4), "{p:?}");
+        }
+        assert!(c.project([0.0, -20.0, 2.0]).is_none(), "behind the camera");
+    }
+
+    #[test]
+    fn an_arrow_drag_follows_the_point_under_the_pointer() {
+        let c = camera();
+        let f = c.project([4.0, 0.0, 0.0]).unwrap();
+        let t = axis_param(c.eye, c.ray(f[0], f[1]), [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert!((t - 4.0).abs() < 1.0e-3);
+        // An axis along the line of sight cannot be dragged.
+        assert!(axis_param(c.eye, [0.0, 1.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn the_handles_are_grabbed_where_they_are_drawn() {
+        let c = camera();
+        let wide = 1080.0 * c.aspect;
+        let h = handles_of(&c, [0.0, 0.0, 2.0], [0.0; 3], 1, false).unwrap();
+        let o = h.origin;
+        for i in [0usize, 2] {
+            let e = h.arrows[i];
+            let half = [(o[0] + e[0]) / 2.0, (o[1] + e[1]) / 2.0];
+            assert_eq!(hit_handle(&h, 1, &pointer_at(half, wide)), Some(i));
+        }
+        assert_eq!(hit_handle(&h, 1, &pointer_at(o, wide)), Some(3));
+        assert_eq!(hit_handle(&h, 1, &pointer_at([0.05, 0.9], wide)), None);
+        let rings = handles_of(&c, [0.0, 0.0, 2.0], [0.0; 3], 2, false).unwrap();
+        assert_eq!(rings.rings.len(), 3);
+        // The yaw ring, seen from level, is a flat line through the object.
+        assert!(rings.rings[2].iter().filter(|p| !p[0].is_nan()).count() > 30);
+    }
+}
+
+/// The editor keys that act this tick: a fresh press, then a repeat
+/// while held. Nothing while the menu is open or the game is behind.
+fn editor_keys() -> Vec<u8> {
     let mut held = EDITOR_HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let alt = key_is_down(0x12) || key_is_down(0xA4) || key_is_down(0xA5);
-    if !ours || alt || crate::is_open() {
+    if !game_in_front() || crate::is_open() {
         held.clear();
         return Vec::new();
     }
@@ -22236,8 +23268,13 @@ fn editor_keys() -> Vec<u8> {
     let mut out = Vec::new();
     for &vk in crate::spooner::EDITOR_KEYS {
         let at = held.iter().position(|h| h.0 == vk);
-        // On ZQSD, Q flies left: A takes its place to turn.
-        let physical = if vk == b'Q' && crate::knobs::zqsd() { b'A' } else { vk };
+        // On ZQSD the tools sit where they do on a QWERTY board: the hand
+        // is under A, the move tool under Z.
+        let physical = match vk {
+            b'Q' if crate::knobs::zqsd() => b'A',
+            b'W' if crate::knobs::zqsd() => b'Z',
+            _ => vk,
+        };
         match (key_is_down(physical), at) {
             (true, None) => {
                 out.push(vk);

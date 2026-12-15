@@ -3117,7 +3117,7 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
         Item::new(
             "spooner.editor",
             label,
-            "Build your own scene: fly freely, pick from 4760 objects, place, move, turn, snap, copy, undo and save. Works with keyboard, mouse and gamepad.",
+            "Build your own scene the way Unity's scene view works: hold the right mouse button to look and fly, left click to select, drag the handles to move and turn, pick one of 4760 objects and click to place it. Gamepad works too.",
             Kind::Action,
         ),
     );
