@@ -312,16 +312,25 @@ pub unsafe fn guarded4(f: usize, a: u64, b: u64, c: u64, d: u64) -> u64 {
             "movups [r10+128], xmm14",
             "movups [r10+144], xmm15",
             // The frame: force the alignment, leave the shadow space,
-            // remember the call-time rsp for the handler.
+            // remember the call-time rsp for the handler. The original
+            // rsp is ALSO backed up inside this frame itself — the
+            // restore must not read it through r10: r10 is volatile,
+            // the called game code clobbers it at will, and reading
+            // [r10+160] then is exactly the wild-pointer crash the
+            // crash trap caught. The backup sits past the shadow
+            // space, which the callee may not touch.
             "and rsp, -16",
-            "sub rsp, 0x20",
+            "sub rsp, 0x30",
             "mov [r10+232], rsp",
+            "mov rax, [r10+160]",
+            "mov [rsp+0x20], rax",
             "call r11",
             // The normal path: the original rsp back, whatever the
-            // alignment dance did. On the fault path the handler puts
-            // the guard slot back in r10 (volatile, fair game) so this
-            // same instruction completes the resume.
-            "mov rsp, [r10+160]",
+            // alignment dance did — from our own frame, since rsp is
+            // the one register the ABI guarantees across the call.
+            // On the fault path the handler rebuilds rsp to the same
+            // call-time value, so this instruction serves both.
+            "mov rsp, [rsp+0x20]",
             in("r10") guard_ptr,
             in("r11") f,
             in("rcx") a,
@@ -390,8 +399,10 @@ pub unsafe fn guarded10(f: usize, a: u64, b: u64, c: u64, d: u64, rest: [u64; 6]
             "movups [r10+128], xmm14",
             "movups [r10+144], xmm15",
             "and rsp, -16",
-            "sub rsp, 0x50",
+            "sub rsp, 0x60",
             "mov [r10+232], rsp",
+            "mov rax, [r10+160]",
+            "mov [rsp+0x50], rax",
             "mov rax, [r10+240]",
             "mov [rsp+0x20], rax",
             "mov rax, [r10+248]",
@@ -405,7 +416,7 @@ pub unsafe fn guarded10(f: usize, a: u64, b: u64, c: u64, d: u64, rest: [u64; 6]
             "mov rax, [r10+280]",
             "mov [rsp+0x48], rax",
             "call r11",
-            "mov rsp, [r10+160]",
+            "mov rsp, [rsp+0x50]",
             in("r10") guard_ptr,
             in("r11") f,
             in("rcx") a,
@@ -461,11 +472,13 @@ pub unsafe fn guarded4f3(f: usize, a: u64, b: u64, float_c: u32, d: u64) -> u64 
             "movups [r10+128], xmm14",
             "movups [r10+144], xmm15",
             "and rsp, -16",
-            "sub rsp, 0x20",
+            "sub rsp, 0x30",
             "mov [r10+232], rsp",
+            "mov rax, [r10+160]",
+            "mov [rsp+0x20], rax",
             "movss xmm2, dword ptr [r10+240]",
             "call r11",
-            "mov rsp, [r10+160]",
+            "mov rsp, [rsp+0x20]",
             in("r10") guard_ptr,
             in("r11") f,
             in("rcx") a,
@@ -560,8 +573,7 @@ mod tests {
     /// handler restores them, so the caller's frames keep their values.
     /// Debug only: in release the optimizer proves to itself nothing
     /// can change rbx here and the test measures its own elision, not
-    /// the guard. The release proof is the fault test itself: its
-    /// resume runs `mov rsp, [r10+160]` — if the handler's restores
+    /// the guard. The release proof is the fault test itself: PLACEHOLDER — if the handler's restores
     /// were wrong the process would die, not print a failure.
     #[cfg(debug_assertions)]
     #[test]
