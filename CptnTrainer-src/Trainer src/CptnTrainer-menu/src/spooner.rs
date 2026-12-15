@@ -40,6 +40,10 @@ pub const EDITOR_KEYS: &[u8] = &[
     0x08, 0x09, 0x0D, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, b'B', b'C', b'E', b'F',
     b'G', b'H', b'I', b'J', b'K', b'L', b'N', b'O', b'P', b'Q', b'R', b'T', b'U', b'V', b'W',
     b'X', 0x6B, 0x6D, 0x74, 0x75, 0x76,
+    // With Ctrl: duplicate, redo, undo, save.
+    b'D', b'Y', b'Z', b'S',
+    // F8: the scenes panel.
+    0x77,
 ];
 /// The freecam's own keys, and the shifts and controls by side.
 const FLIGHT_KEYS: &[u8] = &[
@@ -51,7 +55,7 @@ pub const MAX_OBJECTS: usize = 300;
 
 /// Whether a held key acts again and again.
 pub fn repeats(vk: u8) -> bool {
-    matches!(vk, 0x21 | 0x22 | 0x25..=0x28 | b'E' | b'F' | b'I' | b'J' | b'K' | b'L' | b'Q' | b'R')
+    matches!(vk, 0x21 | 0x22 | 0x25..=0x28 | b'E' | b'F' | b'I' | b'J' | b'K' | b'L' | b'Q' | b'R' | b'Y' | b'Z')
 }
 
 static EDITOR_ON: AtomicBool = AtomicBool::new(false);
@@ -91,7 +95,17 @@ pub fn toggle_from_menu() -> String {
 /// Whether the game must not see `vk`: the editor owns it.
 pub fn editor_blocks(vk: i32) -> bool {
     editor_on()
-        && u8::try_from(vk).is_ok_and(|v| EDITOR_KEYS.contains(&v) || FLIGHT_KEYS.contains(&v))
+        && u8::try_from(vk).is_ok_and(|v| {
+            EDITOR_KEYS.contains(&v)
+                || FLIGHT_KEYS.contains(&v)
+                // A name being typed is nobody else's.
+                || (NAMING.load(Ordering::Relaxed) && is_text_key(v))
+        })
+}
+
+/// The keys a scene name is typed with, and Enter, Escape, Backspace.
+fn is_text_key(vk: u8) -> bool {
+    matches!(vk, 0x08 | 0x0D | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69 | 0x6D | 0xBD)
 }
 
 /// The move and turn steps: name, metres, degrees.
@@ -99,13 +113,12 @@ pub const STEPS: [(&str, f32, f32); 4] =
     [("Fine", 0.02, 1.0), ("Normal", 0.1, 5.0), ("Coarse", 0.5, 15.0), ("Huge", 2.0, 45.0)];
 /// The turn axes, in the order of a rotation's three values.
 pub const AXES: [&str; 3] = ["Pitch", "Roll", "Yaw"];
-/// Scene files.
-pub const SLOTS: usize = 5;
 
 static STEP: AtomicUsize = AtomicUsize::new(1);
 static AXIS: AtomicUsize = AtomicUsize::new(2);
-static SLOT: AtomicUsize = AtomicUsize::new(0);
 static HELP: AtomicBool = AtomicBool::new(false);
+/// A scene name is being typed.
+static NAMING: AtomicBool = AtomicBool::new(false);
 
 pub fn step() -> (f32, f32) {
     let s = STEPS[STEP.load(Ordering::Relaxed) % STEPS.len()];
@@ -127,17 +140,6 @@ pub fn cycle_axis() {
     let next = (axis() + 1) % 3;
     AXIS.store(next, Ordering::Relaxed);
     note(format!("{}: {}", tr("Turn axis"), tr(AXES[next])));
-}
-
-pub fn slot() -> usize {
-    SLOT.load(Ordering::Relaxed) % SLOTS
-}
-
-pub fn cycle_slot() {
-    let next = (slot() + 1) % SLOTS;
-    SLOT.store(next, Ordering::Relaxed);
-    let used = read_scene(next).map(|r| r.len()).unwrap_or(0);
-    note(format!("{} {} — {used} {}", tr("Scene slot"), next + 1, tr("objects saved")));
 }
 
 pub fn toggle_help() {
@@ -213,6 +215,37 @@ pub struct View {
     pub mouse_active: bool,
     /// The fly speed, as a factor.
     pub speed: f32,
+    /// Every object of the scene, in the order they were placed.
+    pub objects: Vec<HierRow>,
+    /// The pointer on the picture, when it is free.
+    pub pointer: Option<[f32; 2]>,
+    /// Whether the history has something to take back / bring again.
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+/// One line of the hierarchy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HierRow {
+    /// The object's identity, kept when an undo brings it back.
+    pub uid: u32,
+    pub key: u64,
+    pub selected: bool,
+    pub hidden: bool,
+}
+
+/// What a click in the hierarchy asks of the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierAct {
+    Select(u32),
+    Focus(u32),
+    Delete(u32),
+    Hide(u32),
+    /// The buttons under the list, on the selection.
+    Duplicate,
+    DeleteSelected,
+    Undo,
+    Redo,
 }
 
 /// The pages before the game's categories.
@@ -229,6 +262,11 @@ struct Editor {
     recent: Vec<u64>,
     view: View,
     status: Option<(Instant, String)>,
+    /// The first line of the hierarchy shown, the object that was
+    /// selected when it last followed the selection, and the last click.
+    hier_first: usize,
+    hier_seen: Option<u32>,
+    hier_click: Option<(Instant, u32)>,
 }
 
 static EDITOR: Mutex<Editor> = Mutex::new(Editor {
@@ -246,8 +284,15 @@ static EDITOR: Mutex<Editor> = Mutex::new(Editor {
         looking: false,
         mouse_active: false,
         speed: 1.0,
+        objects: Vec::new(),
+        pointer: None,
+        can_undo: false,
+        can_redo: false,
     },
     status: None,
+    hier_first: 0,
+    hier_seen: None,
+    hier_click: None,
 });
 
 fn editor() -> std::sync::MutexGuard<'static, Editor> {
@@ -333,6 +378,10 @@ pub fn remember(key: u64) {
 }
 
 pub fn step_object(by: isize) {
+    if panel_open() {
+        step_scene(by);
+        return;
+    }
     let mut e = editor();
     let len = page_len(&mut e);
     if len > 0 {
@@ -341,12 +390,16 @@ pub fn step_object(by: isize) {
 }
 
 pub fn step_category(by: isize) {
+    if panel_open() {
+        return;
+    }
     let mut e = editor();
     e.page = (e.page as isize + by).rem_euclid(page_count() as isize) as usize;
     e.row = 0;
 }
 
 pub fn show_favourites() {
+    set_panel(false);
     let mut e = editor();
     e.page = FAVOURITES;
     e.row = 0;
@@ -388,7 +441,30 @@ pub fn note(text: String) {
 }
 
 pub fn publish_view(view: View) {
-    editor().view = view;
+    let mut e = editor();
+    let selected = view.objects.iter().position(|r| r.selected);
+    let uid = selected.map(|i| view.objects[i].uid);
+    // The list follows a new selection, and is left alone otherwise so
+    // the wheel can scroll it.
+    if uid != e.hier_seen {
+        if let Some(i) = selected {
+            if i < e.hier_first {
+                e.hier_first = i;
+            } else if i >= e.hier_first + HIER_ROWS {
+                e.hier_first = i + 1 - HIER_ROWS;
+            }
+        }
+        e.hier_seen = uid;
+    }
+    e.hier_first = e.hier_first.min(view.objects.len().saturating_sub(HIER_ROWS));
+    e.view = view;
+}
+
+/// The wheel over the hierarchy: `by` lines down.
+pub fn scroll_hierarchy(by: isize) {
+    let mut e = editor();
+    let last = e.view.objects.len().saturating_sub(HIER_ROWS);
+    e.hier_first = e.hier_first.saturating_add_signed(by).min(last);
 }
 
 /// The model being placed, if any.
@@ -396,85 +472,404 @@ pub fn ghost_key() -> Option<u64> {
     editor().view.ghost
 }
 
-/// One object of a scene: model, place, pitch/roll/yaw in radians,
-/// frozen, solid.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SceneRow {
-    pub key: u64,
-    pub pos: [f32; 3],
-    pub rot: [f32; 3],
-    pub frozen: bool,
-    pub collision: bool,
+pub use crate::scenes::SceneRow;
+
+// ---- the scenes: any number, named, saved, exported, imported ----
+
+/// What a click or a typed name asks of the game: what touches the
+/// world. The files' own work is done here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneAct {
+    /// Save the scene being edited.
+    Save,
+    /// Save it under another name, and edit that one from now on.
+    SaveAs(String),
+    /// A new, empty scene (the one being edited is saved first).
+    New,
+    /// Replace the world by this scene (the one being edited is saved first).
+    Load(String),
+    /// Put this scene's objects in the world as well.
+    Add(String),
 }
 
-/// `key x y z yaw frozen pitch roll collision` — the first six as the
-/// earlier builds wrote them, so their scenes still load.
-fn scene_text(rows: &[SceneRow]) -> String {
-    rows.iter()
-        .map(|r| {
-            format!(
-                "{:x} {} {} {} {} {} {} {} {}\n",
-                r.key,
-                r.pos[0],
-                r.pos[1],
-                r.pos[2],
-                r.rot[2],
-                u8::from(r.frozen),
-                r.rot[0],
-                r.rot[1],
-                u8::from(r.collision)
-            )
-        })
-        .collect()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameFor {
+    Rename,
+    SaveAs,
 }
 
-/// The rows of a scene file; a damaged line is skipped.
-fn parse_scene(text: &str) -> Vec<SceneRow> {
-    text.lines()
-        .filter_map(|line| {
-            let mut w = line.split_whitespace();
-            let key = u64::from_str_radix(w.next()?, 16).ok()?;
-            let numbers: Vec<f32> = w
-                .map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite()))
-                .collect::<Option<_>>()?;
-            let [x, y, z, yaw, frozen, rest @ ..] = numbers.as_slice() else {
-                return None;
-            };
-            let (pitch, roll, collision) = match rest {
-                [p, r, c, ..] => (*p, *r, *c != 0.0),
-                _ => (0.0, 0.0, true),
-            };
-            Some(SceneRow {
-                key,
-                pos: [*x, *y, *z],
-                rot: [pitch, roll, *yaw],
-                frozen: *frozen != 0.0,
-                collision,
-            })
-        })
-        .collect()
+struct Naming {
+    purpose: NameFor,
+    text: String,
+    /// The scene being renamed.
+    target: String,
 }
 
-/// The first slot keeps the earlier builds' file name.
-fn scene_file(slot: usize) -> Option<PathBuf> {
-    let name = match slot {
-        0 => "CptnTrainer-SpoonerScene.txt".to_owned(),
-        n => format!("CptnTrainer-SpoonerScene{}.txt", n + 1),
-    };
-    Some(folder()?.join(name))
+/// The unsaved scene's object count in the list.
+const UNSAVED: usize = usize::MAX;
+
+struct Scenes {
+    open: bool,
+    /// The scene being edited; none until the first look.
+    current: Option<String>,
+    list: Vec<crate::scenes::SceneInfo>,
+    selected: usize,
+    first: usize,
+    naming: Option<Naming>,
+    /// A delete waiting for its second click.
+    armed: Option<(Instant, String)>,
+    /// The last click on a line, for the double-click.
+    clicked: Option<(Instant, usize)>,
 }
 
-pub fn write_scene(slot: usize, rows: &[SceneRow]) -> std::io::Result<()> {
-    let file = scene_file(slot).ok_or(std::io::ErrorKind::NotFound)?;
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
+static SCENES: Mutex<Scenes> = Mutex::new(Scenes {
+    open: false,
+    current: None,
+    list: Vec::new(),
+    selected: 0,
+    first: 0,
+    naming: None,
+    armed: None,
+    clicked: None,
+});
+
+fn scenes() -> std::sync::MutexGuard<'static, Scenes> {
+    SCENES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Scenes {
+    /// The name of the scene being edited, chosen on the first ask: one
+    /// no file has, so a save never lands on someone's work by surprise.
+    fn current(&mut self) -> String {
+        if self.current.is_none() {
+            crate::scenes::migrate_legacy();
+            self.current = Some(crate::scenes::next_default_name());
+        }
+        self.current.clone().unwrap_or_default()
     }
-    std::fs::write(file, scene_text(rows))
+
+    /// The folder's scenes, and the one being edited on top when it has
+    /// no file yet; the selection stays on its scene.
+    fn refresh(&mut self) {
+        let keep = self.list.get(self.selected).map(|s| s.name.clone());
+        let current = self.current();
+        let mut list = crate::scenes::list();
+        if !list.iter().any(|s| s.name.eq_ignore_ascii_case(&current)) {
+            list.insert(0, crate::scenes::SceneInfo { name: current, objects: UNSAVED });
+        }
+        self.list = list;
+        let at = keep.and_then(|k| self.list.iter().position(|s| s.name.eq_ignore_ascii_case(&k)));
+        self.selected = at.unwrap_or(0).min(self.list.len().saturating_sub(1));
+        self.scroll_to_selection();
+    }
+
+    fn scroll_to_selection(&mut self) {
+        if self.selected < self.first {
+            self.first = self.selected;
+        } else if self.selected >= self.first + SC_ROWS {
+            self.first = self.selected + 1 - SC_ROWS;
+        }
+        self.first = self.first.min(self.list.len().saturating_sub(SC_ROWS));
+    }
+
+    fn select_name(&mut self, name: &str) {
+        if let Some(i) = self.list.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
+            self.selected = i;
+            self.scroll_to_selection();
+        }
+    }
+
+    /// The selected scene, when it has a file.
+    fn saved_selection(&self) -> Option<String> {
+        self.list.get(self.selected).filter(|s| s.objects != UNSAVED).map(|s| s.name.clone())
+    }
 }
 
-pub fn read_scene(slot: usize) -> std::io::Result<Vec<SceneRow>> {
-    let file = scene_file(slot).ok_or(std::io::ErrorKind::NotFound)?;
-    Ok(parse_scene(&std::fs::read_to_string(file)?))
+pub fn panel_open() -> bool {
+    scenes().open
+}
+
+pub fn set_panel(open: bool) {
+    let mut sc = scenes();
+    if open && !sc.open {
+        sc.refresh();
+    }
+    sc.open = open;
+    if !open {
+        sc.naming = None;
+        NAMING.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn toggle_panel() {
+    set_panel(!panel_open());
+}
+
+/// The scene being edited.
+pub fn current_scene() -> String {
+    scenes().current()
+}
+
+/// A scene is being edited from now on.
+pub fn set_current(name: &str) {
+    let mut sc = scenes();
+    sc.current = Some(name.to_owned());
+    sc.refresh();
+    sc.select_name(name);
+}
+
+/// A fresh name for a new scene.
+pub fn new_scene_name() -> String {
+    crate::scenes::next_default_name()
+}
+
+/// The folder's list again, after a file changed.
+pub fn refresh_scenes() {
+    scenes().refresh();
+}
+
+/// The selected scene, if it has a file.
+pub fn selected_scene() -> Option<String> {
+    scenes().saved_selection()
+}
+
+pub fn step_scene(by: isize) {
+    let mut sc = scenes();
+    if sc.list.is_empty() {
+        sc.refresh();
+    }
+    let len = sc.list.len();
+    if len > 0 {
+        sc.selected = (sc.selected as isize + by).rem_euclid(len as isize) as usize;
+        sc.scroll_to_selection();
+    }
+}
+
+pub fn scroll_scenes(by: isize) {
+    let mut sc = scenes();
+    let last = sc.list.len().saturating_sub(SC_ROWS);
+    sc.first = sc.first.saturating_add_signed(by).min(last);
+}
+
+/// F5: the next scene of the list, said aloud.
+pub fn cycle_scene() {
+    step_scene(1);
+    let (name, count) = {
+        let sc = scenes();
+        match sc.list.get(sc.selected) {
+            Some(s) => (s.name.clone(), s.objects),
+            None => return,
+        }
+    };
+    if count == UNSAVED {
+        note(format!("{name} — {}", tr("not saved yet")));
+    } else {
+        note(format!("{name} — {count} {}", tr("objects saved")));
+    }
+}
+
+// The typed name.
+
+pub fn naming_active() -> bool {
+    NAMING.load(Ordering::Relaxed)
+}
+
+fn start_naming(sc: &mut Scenes, purpose: NameFor, text: String, target: String) {
+    sc.naming = Some(Naming { purpose, text, target });
+    NAMING.store(true, Ordering::Relaxed);
+}
+
+/// A character typed into the name.
+pub fn naming_type(c: char) {
+    let mut sc = scenes();
+    if let Some(n) = sc.naming.as_mut()
+        && n.text.chars().count() < crate::scenes::NAME_MAX
+        && (c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        n.text.push(c);
+    }
+}
+
+pub fn naming_back() {
+    if let Some(n) = scenes().naming.as_mut() {
+        n.text.pop();
+    }
+}
+
+pub fn naming_cancel() {
+    scenes().naming = None;
+    NAMING.store(false, Ordering::Relaxed);
+}
+
+/// Enter: the name is taken. A rename is done here; a save under a new
+/// name is the game's.
+pub fn naming_enter() -> Option<SceneAct> {
+    let (purpose, text, target) = {
+        let mut sc = scenes();
+        let n = sc.naming.take()?;
+        NAMING.store(false, Ordering::Relaxed);
+        (n.purpose, crate::scenes::clean_name(&n.text), n.target)
+    };
+    if text.is_empty() {
+        status("A name needs letters or digits.");
+        return None;
+    }
+    match purpose {
+        NameFor::SaveAs => Some(SceneAct::SaveAs(text)),
+        NameFor::Rename => {
+            match crate::scenes::rename(&target, &text) {
+                Ok(name) => {
+                    {
+                        let mut sc = scenes();
+                        if sc.current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&target)) {
+                            sc.current = Some(name.clone());
+                        }
+                        sc.refresh();
+                        sc.select_name(&name);
+                    }
+                    note(format!("{}: {name}", tr("Renamed")));
+                }
+                Err(_) => status("The scene could not be renamed."),
+            }
+            None
+        }
+    }
+}
+
+/// What a button of the panel does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SceneButton {
+    Load,
+    Add,
+    Save,
+    SaveAs,
+    New,
+    Rename,
+    Delete,
+    Folder,
+    Export,
+    Import,
+    Copy,
+    Paste,
+}
+
+const SC_BUTTONS: [(SceneButton, &str); 12] = [
+    (SceneButton::Load, "Load"),
+    (SceneButton::Add, "Add"),
+    (SceneButton::Save, "Save"),
+    (SceneButton::SaveAs, "Save as"),
+    (SceneButton::New, "New"),
+    (SceneButton::Rename, "Rename"),
+    (SceneButton::Delete, "Delete"),
+    (SceneButton::Folder, "Folder"),
+    (SceneButton::Export, "Export"),
+    (SceneButton::Import, "Import"),
+    (SceneButton::Copy, "Copy"),
+    (SceneButton::Paste, "Paste"),
+];
+
+/// A click on a button, `selected` the scene of the list: what the
+/// game is to do, if anything.
+fn scene_button(button: SceneButton, selected: Option<String>) -> Option<SceneAct> {
+    use crate::scenes as files;
+    let selected_name = selected.clone();
+    // The buttons that need a saved scene, when the selection has none.
+    if selected.is_none()
+        && matches!(
+            button,
+            SceneButton::Load
+                | SceneButton::Add
+                | SceneButton::Rename
+                | SceneButton::Delete
+                | SceneButton::Export
+                | SceneButton::Copy
+        )
+    {
+        status("Select a saved scene first.");
+        return None;
+    }
+    let name = selected.unwrap_or_default();
+    match button {
+        SceneButton::Load => return Some(SceneAct::Load(name)),
+        SceneButton::Add => return Some(SceneAct::Add(name)),
+        SceneButton::Save => return Some(SceneAct::Save),
+        SceneButton::New => return Some(SceneAct::New),
+        SceneButton::SaveAs => {
+            let mut sc = scenes();
+            let now = sc.current();
+            start_naming(&mut sc, NameFor::SaveAs, now, String::new());
+        }
+        SceneButton::Rename => {
+            let mut sc = scenes();
+            start_naming(&mut sc, NameFor::Rename, name.clone(), name);
+        }
+        SceneButton::Delete => {
+            let confirmed = {
+                let mut sc = scenes();
+                let sure = sc
+                    .armed
+                    .as_ref()
+                    .is_some_and(|(at, n)| n == &name && at.elapsed() < Duration::from_secs(3));
+                sc.armed = if sure { None } else { Some((Instant::now(), name.clone())) };
+                sure
+            };
+            if confirmed {
+                match files::delete(&name) {
+                    Ok(()) => {
+                        refresh_scenes();
+                        note(format!("{}: {name}", tr("Deleted")));
+                    }
+                    Err(_) => status("The scene could not be deleted."),
+                }
+            } else {
+                status("Click Delete again to delete the scene.");
+            }
+        }
+        SceneButton::Folder => {
+            if !files::open_folder() {
+                status("The folder could not be opened.");
+            }
+        }
+        SceneButton::Export => match files::export(&name) {
+            Ok(path) => {
+                note(format!("{}: {}", tr("Exported to"), path.display()));
+            }
+            Err(_) => status("The scene could not be exported."),
+        },
+        SceneButton::Import => {
+            let (names, folder) = files::import_folder();
+            refresh_scenes();
+            match (names.len(), folder) {
+                (0, Some(dir)) => note(format!("{}: {}", tr("Nothing to import. Drop .cptnscene files in"), dir.display())),
+                (0, None) => status("The folder could not be opened."),
+                (n, _) => {
+                    set_selected_name(&names[0]);
+                    note(format!("{} ({n}): {}", tr("Imported"), names.join(", ")));
+                }
+            }
+        }
+        SceneButton::Copy => match files::text_of(&name) {
+            Some(text) if files::clipboard_set(&text) => note(format!("{}: {name}", tr("Copied to the clipboard"))),
+            _ => status("The clipboard could not be written."),
+        },
+        SceneButton::Paste => match files::clipboard_get() {
+            Some(text) => match files::import_text(&text, "Pasted") {
+                Some(new) => {
+                    refresh_scenes();
+                    set_selected_name(&new);
+                    note(format!("{}: {new}", tr("Pasted")));
+                }
+                None => status("The clipboard holds no scene."),
+            },
+            None => status("The clipboard holds no scene."),
+        },
+    }
+    let _ = selected_name;
+    None
+}
+
+fn set_selected_name(name: &str) {
+    scenes().select_name(name);
 }
 
 // ---- the HUD's layout, on a picture 1080 lines tall ----
@@ -490,30 +885,172 @@ const ROWS: usize = 19;
 /// The panels' heading, above the first row.
 const HEAD: f32 = 46.0;
 const PANEL_H: f32 = HEAD + ROWS as f32 * LIST_ROW + 8.0;
+/// The right column: the tools, the selection, the hierarchy.
 const INSPECT_W: f32 = 372.0;
-const INSPECT_H: f32 = 392.0;
+const INSPECT_H: f32 = 282.0;
+const HIER_Y: f32 = TOP + INSPECT_H + 10.0;
+const HIER_ROW: f32 = 28.0;
+const HIER_ROWS: usize = 15;
+const HIER_FOOT: f32 = 44.0;
+const HIER_H: f32 = HEAD + HIER_ROWS as f32 * HIER_ROW + 6.0 + HIER_FOOT;
 const BAR_Y: f32 = 974.0;
+
+/// The scenes panel takes the place of the categories and the list.
+const SC_W: f32 = LIST_X + LIST_W - CAT_X;
+const SC_ROW: f32 = 31.0;
+const SC_ROWS: usize = 16;
+const SC_LIST_W: f32 = 340.0;
+const SC_BTN_X: f32 = CAT_X + SC_LIST_W + 20.0;
+const SC_BTN_W: f32 = 118.0;
+const SC_BTN_H: f32 = 40.0;
+const SC_BTN_GAP: f32 = 8.0;
+/// The two tabs of the title block: library, scenes.
+const TAB_X: f32 = CAT_X + 380.0;
+const TAB_Y: f32 = 34.0;
+const TAB_W: f32 = 120.0;
+const TAB_H: f32 = 32.0;
+
+fn tab_hit(x: f32, y: f32) -> Option<usize> {
+    if y < TAB_Y || y >= TAB_Y + TAB_H || x < TAB_X {
+        return None;
+    }
+    let i = ((x - TAB_X) / (TAB_W + 8.0)).floor();
+    let inside = (x - TAB_X) - i * (TAB_W + 8.0) < TAB_W;
+    (i >= 0.0 && i < 2.0 && inside).then_some(i as usize)
+}
+
+fn sc_button_rect(i: usize) -> (f32, f32, f32, f32) {
+    let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+    (
+        SC_BTN_X + col * (SC_BTN_W + SC_BTN_GAP),
+        TOP + HEAD + row * (SC_BTN_H + SC_BTN_GAP),
+        SC_BTN_W,
+        SC_BTN_H,
+    )
+}
+
+/// A click on the scenes panel (open): a line of the list, a button.
+fn scenes_click(x: f32, y: f32) -> Option<Click> {
+    if x < CAT_X || x >= CAT_X + SC_W || y < TOP || y >= TOP + PANEL_H {
+        return None;
+    }
+    // A name being typed ends with any click.
+    if naming_active() {
+        naming_cancel();
+        return Some(Click::Panel);
+    }
+    for (i, (button, _)) in SC_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = sc_button_rect(i);
+        if x >= bx && x < bx + bw && y >= by && y < by + bh {
+            let selected = scenes().saved_selection();
+            return Some(scene_button(button, selected).map_or(Click::Panel, Click::Scene));
+        }
+    }
+    let line = y - TOP - HEAD;
+    if x < CAT_X + SC_LIST_W && line >= 0.0 {
+        let shown = (line / SC_ROW) as usize;
+        let mut sc = scenes();
+        let i = sc.first + shown;
+        if shown < SC_ROWS && i < sc.list.len() {
+            sc.selected = i;
+            let twice = sc.clicked.is_some_and(|(at, last)| last == i && at.elapsed() < Duration::from_millis(450));
+            sc.clicked = if twice { None } else { Some((Instant::now(), i)) };
+            // Twice on a saved scene: it is loaded.
+            if twice && let Some(name) = sc.saved_selection() {
+                return Some(Click::Scene(SceneAct::Load(name)));
+            }
+        }
+    }
+    Some(Click::Panel)
+}
+
+/// The left edge of the right column on a picture `wide` across.
+fn right_x(wide: f32) -> f32 {
+    wide - INSPECT_W - 24.0
+}
 
 /// The first row drawn of a list `len` long showing `rows`.
 fn first_row(row: usize, len: usize, rows: usize) -> usize {
     row.saturating_sub(rows / 2).min(len.saturating_sub(rows))
 }
 
-/// The tool bar, top of the picture.
-const TB_X: f32 = 668.0;
+/// The tool bar, top of the right column.
 const TB_Y: f32 = 30.0;
-const TB_W: f32 = 404.0;
+const TB_W: f32 = INSPECT_W;
 const TB_H: f32 = 92.0;
-const TB_BTN_W: f32 = 88.0;
+const TB_BTN_W: f32 = 84.0;
+const TB_GAP: f32 = 4.0;
 
 /// The button of the tool bar at (`x`, `y`): 0-2 the tools, 3 the
 /// handles' space.
-fn toolbar_hit(x: f32, y: f32) -> Option<usize> {
-    if x < TB_X || x >= TB_X + TB_W || y < TB_Y || y >= TB_Y + TB_H {
+fn toolbar_hit(x: f32, y: f32, wide: f32) -> Option<usize> {
+    let tx = right_x(wide);
+    if x < tx || x >= tx + TB_W || y < TB_Y || y >= TB_Y + TB_H {
         return None;
     }
-    let i = ((x - TB_X - 12.0) / (TB_BTN_W + 6.0)).floor();
+    let i = ((x - tx - 12.0) / (TB_BTN_W + TB_GAP)).floor();
     (i >= 0.0 && i < 4.0).then_some(i as usize)
+}
+
+/// Whether (`x`, `y`) is on the right column: tools, selection, hierarchy.
+fn on_right_column(x: f32, y: f32, wide: f32) -> bool {
+    x >= right_x(wide) && y >= TB_Y && y < HIER_Y + HIER_H
+}
+
+/// Whether (`x`, `y`) is over the hierarchy's list.
+pub fn over_hierarchy(x: f32, y: f32, wide: f32) -> bool {
+    x >= right_x(wide) && y >= HIER_Y && y < HIER_Y + HIER_H
+}
+
+/// The four buttons under the hierarchy.
+const FOOT_BUTTONS: [HierAct; 4] =
+    [HierAct::Duplicate, HierAct::DeleteSelected, HierAct::Undo, HierAct::Redo];
+
+fn foot_rect(wide: f32, i: usize) -> (f32, f32, f32, f32) {
+    let gap = 6.0;
+    let w = (INSPECT_W - 24.0 - gap * 3.0) / 4.0;
+    let x = right_x(wide) + 12.0 + i as f32 * (w + gap);
+    (x, HIER_Y + HEAD + HIER_ROWS as f32 * HIER_ROW + 6.0, w, HIER_FOOT - 8.0)
+}
+
+/// A click in the hierarchy: the line's parts are the eye (hide), the
+/// name (select; twice, focus) and the cross (delete).
+fn hierarchy_click(x: f32, y: f32, wide: f32) -> Option<HierAct> {
+    if !over_hierarchy(x, y, wide) {
+        return None;
+    }
+    let mut e = editor();
+    let rx = right_x(wide);
+    for (i, act) in FOOT_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = foot_rect(wide, i);
+        if x >= bx && x < bx + bw && y >= by && y < by + bh {
+            let on = match act {
+                HierAct::Duplicate | HierAct::DeleteSelected => e.view.objects.iter().any(|r| r.selected),
+                HierAct::Undo => e.view.can_undo,
+                _ => e.view.can_redo,
+            };
+            return on.then_some(act);
+        }
+    }
+    let line = y - HIER_Y - HEAD;
+    if line < 0.0 {
+        return None;
+    }
+    let shown = (line / HIER_ROW) as usize;
+    let i = e.hier_first + shown;
+    if shown >= HIER_ROWS || i >= e.view.objects.len() {
+        return None;
+    }
+    let uid = e.view.objects[i].uid;
+    if x >= rx + INSPECT_W - 44.0 {
+        return Some(HierAct::Delete(uid));
+    }
+    if x < rx + 44.0 {
+        return Some(HierAct::Hide(uid));
+    }
+    let twice = e.hier_click.is_some_and(|(at, last)| last == uid && at.elapsed() < Duration::from_millis(450));
+    e.hier_click = if twice { None } else { Some((Instant::now(), uid)) };
+    Some(if twice { HierAct::Focus(uid) } else { HierAct::Select(uid) })
 }
 
 /// Where a click of the free pointer fell.
@@ -521,6 +1058,10 @@ fn toolbar_hit(x: f32, y: f32) -> Option<usize> {
 pub enum Click {
     /// Handled here, or on a panel with nothing to do.
     Panel,
+    /// A line or a button of the hierarchy: the game does it.
+    Hierarchy(HierAct),
+    /// A button of the scenes panel that touches the world.
+    Scene(SceneAct),
     /// A row of the list: its model is to be placed.
     Pick,
     /// Outside every panel: the world's.
@@ -529,30 +1070,42 @@ pub enum Click {
 
 /// Whether (`x`, `y`) is over the object list.
 pub fn over_list(x: f32, y: f32) -> bool {
-    y >= TOP && y < TOP + PANEL_H && x >= LIST_X && x < LIST_X + LIST_W
+    let from = if panel_open() { CAT_X } else { LIST_X };
+    y >= TOP && y < TOP + PANEL_H && x >= from && x < LIST_X + LIST_W
 }
 
 /// Whether (`x`, `y`) is on the world itself, under no panel.
 pub fn in_world(x: f32, y: f32, wide: f32) -> bool {
-    if toolbar_hit(x, y).is_some() || over_list(x, y) {
+    if over_list(x, y) {
         return false;
     }
     let categories = y >= TOP && y < TOP + PANEL_H && x >= CAT_X && x < CAT_X + CAT_W;
-    let inspector = x >= wide - INSPECT_W - 24.0 && y >= TOP && y < TOP + INSPECT_H;
-    let header = y < TOP && x < TB_X + TB_W;
+    let header = y < TOP && x < LIST_X + LIST_W;
     let low = if ghost_key().is_some() { 134.0 } else { 48.0 };
-    !(categories || inspector || header || y >= BAR_Y - low)
+    !(categories || on_right_column(x, y, wide) || header || y >= BAR_Y - low)
 }
 
 /// A left click at (`x`, `y`) on the HUD, `wide` across.
 pub fn click(x: f32, y: f32, wide: f32) -> Click {
-    if let Some(button) = toolbar_hit(x, y) {
+    if let Some(button) = toolbar_hit(x, y, wide) {
         if button < TOOLS.len() {
             set_tool(button);
         } else {
             toggle_local();
         }
         return Click::Panel;
+    }
+    if over_hierarchy(x, y, wide) {
+        return hierarchy_click(x, y, wide).map_or(Click::Panel, Click::Hierarchy);
+    }
+    if let Some(tab) = tab_hit(x, y) {
+        set_panel(tab == 1);
+        return Click::Panel;
+    }
+    if panel_open()
+        && let Some(click) = scenes_click(x, y)
+    {
+        return click;
     }
     if y >= TOP && y < TOP + PANEL_H {
         let line = y - TOP - HEAD;
@@ -577,11 +1130,10 @@ pub fn click(x: f32, y: f32, wide: f32) -> Click {
             return Click::Panel;
         }
     }
-    let inspector = x >= wide - INSPECT_W - 24.0 && y >= TOP && y < TOP + INSPECT_H;
-    let header = y < TOP && x < TB_X + TB_W;
+    let header = y < TOP && x < LIST_X + LIST_W;
     // The banner of what is being placed is no click for the world.
     let low = if ghost_key().is_some() { 134.0 } else { 48.0 };
-    if inspector || header || y >= BAR_Y - low {
+    if on_right_column(x, y, wide) || header || y >= BAR_Y - low {
         Click::Panel
     } else {
         Click::World
@@ -669,17 +1221,50 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
     // The title block.
     d.panel(CAT_X, 30.0, LIST_X + LIST_W - CAT_X, 92.0);
     d.text(CAT_X + 18.0, 42.0, 34.0, WHITE, tr("EDITOR MODE"));
+    let (scene_open, scene_name) = {
+        let mut sc = scenes();
+        (sc.open, sc.current())
+    };
     d.text(CAT_X + 20.0, 88.0, 17.0, PINK, format!("{} / {MAX_OBJECTS} {}", e.view.count, tr("objects")));
-    d.text(CAT_X + 230.0, 88.0, 17.0, SOFT, format!("{} {}", tr("Scene slot"), slot() + 1));
-    d.text(CAT_X + 400.0, 88.0, 17.0, TEAL, format!("{}: {}", tr("Step"), tr(step_name)));
+    d.text(CAT_X + 190.0, 88.0, 17.0, WHITE, format!("{}: {}", tr("Scene"), clip(&scene_name, 18)));
+    d.text(CAT_X + 440.0, 88.0, 17.0, TEAL, format!("{}: {}", tr("Step"), tr(step_name)));
 
-    // The tools.
-    d.panel(TB_X, TB_Y, TB_W, TB_H);
+    // The tools, top of the right column.
+    let rx = right_x(wide);
+    let pointer = e.view.pointer;
+    let near = |x: f32, y: f32, w: f32, h: f32| {
+        pointer.is_some_and(|p| p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h)
+    };
+    // The two tabs of the title block.
+    for (i, label) in ["Library", "Scenes"].into_iter().enumerate() {
+        let x = TAB_X + i as f32 * (TAB_W + 8.0);
+        let lit = (i == 1) == scene_open;
+        let back = if lit {
+            ROW_LIT
+        } else if near(x, TAB_Y, TAB_W, TAB_H) {
+            [104, 88, 146, 200]
+        } else {
+            GLASS_SOFT
+        };
+        d.round(x, TAB_Y, TAB_W, TAB_H, 8.0, back);
+        if lit {
+            d.rect(x + 10.0, TAB_Y + TAB_H - 4.0, TAB_W - 20.0, 3.0, PINK);
+        }
+        d.text(x + 14.0, TAB_Y + 7.0, 17.0, if lit { WHITE } else { SOFT }, tr(label));
+    }
+    d.panel(rx, TB_Y, TB_W, TB_H);
     let keys: [&str; 3] = if zqsd { ["A", "Z", "E"] } else { ["Q", "W", "E"] };
     for i in 0..4 {
-        let x = TB_X + 12.0 + i as f32 * (TB_BTN_W + 6.0);
+        let x = rx + 12.0 + i as f32 * (TB_BTN_W + TB_GAP);
         let lit = i < TOOLS.len() && i == tool_now;
-        d.round(x, TB_Y + 14.0, TB_BTN_W, 64.0, 8.0, if lit { ROW_LIT } else { GLASS_SOFT });
+        let back = if lit {
+            ROW_LIT
+        } else if near(x, TB_Y + 14.0, TB_BTN_W, 64.0) {
+            [104, 88, 146, 200]
+        } else {
+            GLASS_SOFT
+        };
+        d.round(x, TB_Y + 14.0, TB_BTN_W, 64.0, 8.0, back);
         if lit {
             d.rect(x + 8.0, TB_Y + 76.0, TB_BTN_W - 16.0, 3.0, PINK);
         }
@@ -692,69 +1277,73 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         d.round(x + 10.0, TB_Y + 50.0, 22.0, 20.0, 4.0, [255, 255, 255, 36]);
         d.text(x + 15.0, TB_Y + 53.0, 14.0, TEAL, cap);
         if i == 3 {
-            d.text(x + 38.0, TB_Y + 53.0, 14.0, SOFT, tr("Handles"));
+            d.text(x + 38.0, TB_Y + 55.0, 12.0, SOFT, tr("Handles"));
         }
     }
 
-    // The categories.
-    d.panel(CAT_X, TOP, CAT_W, PANEL_H);
-    d.text(CAT_X + 14.0, TOP + 16.0, 17.0, SOFT, tr("CATEGORIES"));
-    for page in 0..page_count() {
-        let y = TOP + HEAD + page as f32 * CAT_ROW;
-        if y + CAT_ROW > TOP + PANEL_H {
-            break;
+    if scene_open {
+        draw_scenes(&mut d, pointer);
+    } else {
+        // The categories.
+        d.panel(CAT_X, TOP, CAT_W, PANEL_H);
+        d.text(CAT_X + 14.0, TOP + 16.0, 17.0, SOFT, tr("CATEGORIES"));
+        for page in 0..page_count() {
+            let y = TOP + HEAD + page as f32 * CAT_ROW;
+            if y + CAT_ROW > TOP + PANEL_H {
+                break;
+            }
+            let lit = page == e.page;
+            if lit {
+                d.rect(CAT_X + 6.0, y, CAT_W - 12.0, CAT_ROW - 2.0, ROW_LIT);
+                d.rect(CAT_X + 6.0, y, 4.0, CAT_ROW - 2.0, PINK);
+            }
+            let colour = if lit {
+                WHITE
+            } else if page < FIXED_PAGES {
+                ORANGE
+            } else {
+                SOFT
+            };
+            d.text(CAT_X + 18.0, y + 5.0, 15.0, colour, clip(tr(page_name(page)), 27));
         }
-        let lit = page == e.page;
-        if lit {
-            d.rect(CAT_X + 6.0, y, CAT_W - 12.0, CAT_ROW - 2.0, ROW_LIT);
-            d.rect(CAT_X + 6.0, y, 4.0, CAT_ROW - 2.0, PINK);
-        }
-        let colour = if lit {
-            WHITE
-        } else if page < FIXED_PAGES {
-            ORANGE
-        } else {
-            SOFT
-        };
-        d.text(CAT_X + 18.0, y + 5.0, 15.0, colour, clip(tr(page_name(page)), 27));
-    }
 
-    // The objects of the category.
-    let len = page_len(&mut e);
-    d.panel(LIST_X, TOP, LIST_W, PANEL_H);
-    let shown_row = if len == 0 { 0 } else { e.row + 1 };
-    d.text(LIST_X + 14.0, TOP + 16.0, 17.0, WHITE, clip(tr(page_name(e.page)), 26).to_uppercase());
-    d.text(LIST_X + LIST_W - 90.0, TOP + 16.0, 16.0, SOFT, format!("{shown_row} / {len}"));
-    let favs = favourites(&mut e).clone();
-    let first = first_row(e.row, len, ROWS);
-    let placing = e.view.ghost;
-    for (line, i) in (first..len.min(first + ROWS)).enumerate() {
-        let y = TOP + HEAD + line as f32 * LIST_ROW;
-        let lit = i == e.row;
-        if lit {
-            d.rect(LIST_X + 6.0, y, LIST_W - 12.0, LIST_ROW - 2.0, ROW_LIT);
-            d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, PINK);
+        // The objects of the category.
+        let len = page_len(&mut e);
+        d.panel(LIST_X, TOP, LIST_W, PANEL_H);
+        let shown_row = if len == 0 { 0 } else { e.row + 1 };
+        d.text(LIST_X + 14.0, TOP + 16.0, 17.0, WHITE, clip(tr(page_name(e.page)), 26).to_uppercase());
+        d.text(LIST_X + LIST_W - 90.0, TOP + 16.0, 16.0, SOFT, format!("{shown_row} / {len}"));
+        let favs = favourites(&mut e).clone();
+        let first = first_row(e.row, len, ROWS);
+        let placing = e.view.ghost;
+        for (line, i) in (first..len.min(first + ROWS)).enumerate() {
+            let y = TOP + HEAD + line as f32 * LIST_ROW;
+            let lit = i == e.row;
+            if lit {
+                d.rect(LIST_X + 6.0, y, LIST_W - 12.0, LIST_ROW - 2.0, ROW_LIT);
+                d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, PINK);
+            }
+            let Some(key) = page_key(&mut e, i) else { continue };
+            if placing == Some(key) {
+                d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, TEAL);
+                d.text(LIST_X + LIST_W - 112.0, y + 8.0, 14.0, TEAL, tr("PLACING"));
+            }
+            if favs.contains(&key) {
+                d.round(LIST_X + LIST_W - 28.0, y + 10.0, 9.0, 9.0, 4.5, ORANGE);
+            }
+            d.text(LIST_X + 18.0, y + 6.0, 16.0, if lit { WHITE } else { SOFT }, clip(name_of(key), 34));
         }
-        let Some(key) = page_key(&mut e, i) else { continue };
-        if placing == Some(key) {
-            d.rect(LIST_X + 6.0, y, 4.0, LIST_ROW - 2.0, TEAL);
-            d.text(LIST_X + LIST_W - 112.0, y + 8.0, 14.0, TEAL, tr("PLACING"));
+        if len == 0 {
+            let why = match e.page {
+                FAVOURITES => tr("No favourite yet: B adds one."),
+                _ => tr("Nothing placed yet."),
+            };
+            d.text(LIST_X + 18.0, TOP + HEAD + 6.0, 16.0, SOFT, why);
         }
-        if favs.contains(&key) {
-            d.round(LIST_X + LIST_W - 28.0, y + 10.0, 9.0, 9.0, 4.5, ORANGE);
-        }
-        d.text(LIST_X + 18.0, y + 6.0, 16.0, if lit { WHITE } else { SOFT }, clip(name_of(key), 34));
-    }
-    if len == 0 {
-        let why = match e.page {
-            FAVOURITES => tr("No favourite yet: B adds one."),
-            _ => tr("Nothing placed yet."),
-        };
-        d.text(LIST_X + 18.0, TOP + HEAD + 6.0, 16.0, SOFT, why);
     }
 
     // The inspector.
-    let x = wide - INSPECT_W - 24.0;
+    let x = rx;
     d.panel(x, TOP, INSPECT_W, INSPECT_H);
     d.text(x + 16.0, TOP + 16.0, 17.0, SOFT, tr("SELECTION"));
     match e.view.selected {
@@ -788,19 +1377,73 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
             d.text(x + 16.0, TOP + 76.0, 15.0, SOFT, tr("Click one of your objects."));
         }
     }
-    // The keys that act on the selection.
-    let actions: [(&str, &str); 6] = [
-        ("G", "Grab / drop"),
-        ("C", "Duplicate"),
-        ("N", "To ground"),
-        ("F", "Focus"),
-        ("Del", "Delete"),
-        ("U", "Undo"),
-    ];
-    for (i, (key, label)) in actions.into_iter().enumerate() {
-        let cx = x + 16.0 + (i % 2) as f32 * 180.0;
-        let cy = TOP + 276.0 + (i / 2) as f32 * 34.0;
-        d.chip(cx, cy, key, label);
+    // The hierarchy: everything placed in the scene.
+    let (hx, hy) = (rx, HIER_Y);
+    d.panel(hx, hy, INSPECT_W, HIER_H);
+    d.text(hx + 16.0, hy + 16.0, 17.0, WHITE, tr("HIERARCHY"));
+    d.text(
+        hx + INSPECT_W - 112.0,
+        hy + 16.0,
+        16.0,
+        SOFT,
+        format!("{} / {MAX_OBJECTS}", e.view.objects.len()),
+    );
+    let total = e.view.objects.len();
+    let first = e.hier_first.min(total.saturating_sub(HIER_ROWS));
+    for (line, i) in (first..total.min(first + HIER_ROWS)).enumerate() {
+        let row = &e.view.objects[i];
+        let y = hy + HEAD + line as f32 * HIER_ROW;
+        let hover = near(hx + 6.0, y, INSPECT_W - 12.0, HIER_ROW - 2.0);
+        if row.selected {
+            d.rect(hx + 6.0, y, INSPECT_W - 12.0, HIER_ROW - 2.0, ROW_LIT);
+            d.rect(hx + 6.0, y, 4.0, HIER_ROW - 2.0, PINK);
+        } else if hover {
+            d.rect(hx + 6.0, y, INSPECT_W - 12.0, HIER_ROW - 2.0, [255, 255, 255, 22]);
+        }
+        // The eye: filled while the object is shown.
+        let (ex, ey) = (hx + 26.0, y + HIER_ROW / 2.0 - 1.0);
+        let eye = if row.hidden { [120, 108, 150, 255] } else { TEAL };
+        d.0.push(Cmd::Circle { x: ex, y: ey, radius: 7.0, width: 1.8, colour: eye });
+        if !row.hidden {
+            d.rect(ex - 2.5, ey - 2.5, 5.0, 5.0, eye);
+        }
+        let name_colour = if row.hidden {
+            [120, 108, 150, 255]
+        } else if row.selected {
+            WHITE
+        } else {
+            SOFT
+        };
+        d.text(hx + 48.0, y + 5.0, 15.0, name_colour, format!("{}  {}", clip(name_of(row.key), 27), i + 1));
+        // The cross: lit under the pointer.
+        let over_cross = near(hx + INSPECT_W - 44.0, y, 36.0, HIER_ROW - 2.0);
+        let (cx, cy) = (hx + INSPECT_W - 26.0, y + HIER_ROW / 2.0 - 1.0);
+        let cross = if over_cross { [255, 90, 110, 255] } else { [150, 138, 180, 255] };
+        let r = if over_cross { 5.5 } else { 4.5 };
+        d.0.push(Cmd::Line { x1: cx - r, y1: cy - r, x2: cx + r, y2: cy + r, width: 2.0, colour: cross });
+        d.0.push(Cmd::Line { x1: cx - r, y1: cy + r, x2: cx + r, y2: cy - r, width: 2.0, colour: cross });
+    }
+    if total == 0 {
+        d.text(hx + 18.0, hy + HEAD + 6.0, 16.0, SOFT, tr("Nothing placed yet."));
+        d.text(hx + 18.0, hy + HEAD + 32.0, 14.0, SOFT, clip(tr("Pick a model on the left, then click in the world."), 40));
+    } else if total > HIER_ROWS {
+        // A thin scroll bar.
+        let track = HIER_ROWS as f32 * HIER_ROW;
+        let bar = (track * HIER_ROWS as f32 / total as f32).max(24.0);
+        let at = (track - bar) * first as f32 / (total - HIER_ROWS) as f32;
+        d.round(hx + INSPECT_W - 9.0, hy + HEAD + at, 4.0, bar, 2.0, [255, 255, 255, 70]);
+    }
+    for (i, act) in FOOT_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = foot_rect(wide, i);
+        let (label, on) = match act {
+            HierAct::Duplicate => ("Duplicate", e.view.selected.is_some()),
+            HierAct::DeleteSelected => ("Delete", e.view.selected.is_some()),
+            HierAct::Undo => ("Undo", e.view.can_undo),
+            _ => ("Redo", e.view.can_redo),
+        };
+        let back = if on && near(bx, by, bw, bh) { [104, 88, 146, 220] } else { GLASS_SOFT };
+        d.round(bx, by, bw, bh, 7.0, back);
+        d.text(bx + 8.0, by + 8.0, 14.0, if on { WHITE } else { [120, 108, 150, 255] }, clip(tr(label), 10));
     }
 
     // The handles on the selection.
@@ -894,18 +1537,19 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
             ("H", "All controls"),
         ]
     };
-    let second: [(&str, &str); 7] = [
+    let second: [(&str, &str); 8] = [
         ("Wheel", "Dolly"),
         ("Ctrl", "Snap"),
         ("P", "Step"),
-        ("C", "Duplicate"),
+        ("Ctrl + D", "Duplicate"),
         ("Del", "Delete"),
-        ("F6 / F7", "Save / load"),
+        ("Ctrl + Z / Y", "Undo / redo"),
+        ("Ctrl + S / F8", "Save / scenes"),
         ("Backspace", "Quit"),
     ];
-    for (row, chips) in [first, second].into_iter().enumerate() {
+    for (row, chips) in [&first[..], &second[..]].into_iter().enumerate() {
         let mut x = bx + 18.0;
-        for (key, label) in chips {
+        for &(key, label) in chips {
             x += d.chip(x, BAR_Y + 14.0 + row as f32 * 34.0, key, label);
         }
     }
@@ -942,10 +1586,119 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
     }
 }
 
+/// The scenes panel, where the categories and the list are.
+fn draw_scenes(d: &mut Draw, pointer: Option<[f32; 2]>) {
+    let near = |x: f32, y: f32, w: f32, h: f32| {
+        pointer.is_some_and(|p| p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h)
+    };
+    let sc = scenes();
+    d.panel(CAT_X, TOP, SC_W, PANEL_H);
+    d.text(CAT_X + 14.0, TOP + 16.0, 17.0, WHITE, tr("SCENES"));
+    d.text(
+        CAT_X + SC_LIST_W - 118.0,
+        TOP + 16.0,
+        16.0,
+        SOFT,
+        format!("{} {}", sc.list.len(), tr("scenes")),
+    );
+    let current = sc.current.clone().unwrap_or_default();
+    let last = (sc.first + SC_ROWS).min(sc.list.len());
+    for (line, i) in (sc.first..last).enumerate() {
+        let scene = &sc.list[i];
+        let y = TOP + HEAD + line as f32 * SC_ROW;
+        let lit = i == sc.selected;
+        if lit {
+            d.rect(CAT_X + 6.0, y, SC_LIST_W - 12.0, SC_ROW - 2.0, ROW_LIT);
+            d.rect(CAT_X + 6.0, y, 4.0, SC_ROW - 2.0, PINK);
+        } else if near(CAT_X + 6.0, y, SC_LIST_W - 12.0, SC_ROW - 2.0) {
+            d.rect(CAT_X + 6.0, y, SC_LIST_W - 12.0, SC_ROW - 2.0, [255, 255, 255, 22]);
+        }
+        let is_current = scene.name.eq_ignore_ascii_case(&current);
+        if is_current {
+            d.round(CAT_X + 16.0, y + 10.0, 9.0, 9.0, 4.5, TEAL);
+        }
+        d.text(CAT_X + 34.0, y + 6.0, 16.0, if lit { WHITE } else { SOFT }, clip(&scene.name, 24));
+        let right = if scene.objects == UNSAVED {
+            tr("not saved yet").to_owned()
+        } else {
+            format!("{}", scene.objects)
+        };
+        let colour = if scene.objects == UNSAVED { ORANGE } else { SOFT };
+        d.text(CAT_X + SC_LIST_W - 12.0 - right.chars().count() as f32 * 8.6, y + 7.0, 15.0, colour, right);
+    }
+    if sc.list.len() > SC_ROWS {
+        let track = SC_ROWS as f32 * SC_ROW;
+        let bar = (track * SC_ROWS as f32 / sc.list.len() as f32).max(24.0);
+        let at = (track - bar) * sc.first as f32 / (sc.list.len() - SC_ROWS) as f32;
+        d.round(CAT_X + SC_LIST_W - 8.0, TOP + HEAD + at, 4.0, bar, 2.0, [255, 255, 255, 70]);
+    }
+    let saved = sc.saved_selection().is_some();
+    let armed = sc.armed.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(3)).map(|a| a.1.clone());
+    for (i, (button, label)) in SC_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = sc_button_rect(i);
+        let needs_scene = matches!(
+            button,
+            SceneButton::Load
+                | SceneButton::Add
+                | SceneButton::Rename
+                | SceneButton::Delete
+                | SceneButton::Export
+                | SceneButton::Copy
+        );
+        let on = saved || !needs_scene;
+        let sure = button == SceneButton::Delete
+            && armed.as_ref().is_some_and(|n| sc.list.get(sc.selected).is_some_and(|s| &s.name == n));
+        let back = if sure {
+            [255, 62, 90, 150]
+        } else if on && near(bx, by, bw, bh) {
+            [104, 88, 146, 220]
+        } else {
+            GLASS_SOFT
+        };
+        d.round(bx, by, bw, bh, 8.0, back);
+        let text = if sure { tr("Confirm") } else { tr(label) };
+        d.text(bx + 14.0, by + 11.0, 17.0, if on { WHITE } else { [120, 108, 150, 255] }, clip(text, 12));
+    }
+    // What is selected, under the buttons.
+    let info_y = TOP + HEAD + 6.0 * (SC_BTN_H + SC_BTN_GAP) + 4.0;
+    if let Some(s) = sc.list.get(sc.selected) {
+        d.text(SC_BTN_X, info_y, 15.0, SOFT, tr("SELECTED"));
+        d.text(SC_BTN_X, info_y + 22.0, 17.0, WHITE, clip(&s.name, 24));
+        let detail = if s.objects == UNSAVED {
+            tr("not saved yet").to_owned()
+        } else {
+            format!("{} {}", s.objects, tr("objects"))
+        };
+        d.text(SC_BTN_X, info_y + 46.0, 15.0, SOFT, detail);
+    }
+    // The footer: the name being typed, else a word of help.
+    let fy = TOP + HEAD + SC_ROWS as f32 * SC_ROW + 10.0;
+    match &sc.naming {
+        Some(n) => {
+            let what = match n.purpose {
+                NameFor::Rename => tr("RENAME"),
+                NameFor::SaveAs => tr("SAVE AS"),
+            };
+            d.text(CAT_X + 14.0, fy, 15.0, TEAL, what);
+            d.round(CAT_X + 14.0, fy + 22.0, SC_W - 28.0, 36.0, 6.0, [255, 255, 255, 30]);
+            let blink = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|t| t.as_millis() % 1000 < 520);
+            d.text(CAT_X + 26.0, fy + 29.0, 19.0, WHITE, format!("{}{}", n.text, if blink { "|" } else { "" }));
+            d.text(CAT_X + 14.0, fy + 64.0, 14.0, SOFT, tr("Enter keeps the name, Escape cancels."));
+        }
+        None => {
+            d.text(CAT_X + 14.0, fy, 14.0, SOFT, tr("Ctrl + S saves, F5 / F7: next / load, F8: this panel."));
+            d.text(CAT_X + 14.0, fy + 24.0, 14.0, SOFT, tr("Import takes every file of the Import folder."));
+            d.text(CAT_X + 14.0, fy + 48.0, 14.0, SOFT, tr("A save keeps the scene it replaces in Backup."));
+        }
+    }
+}
+
 /// Every control, over the whole picture.
 fn help(d: &mut Draw, wide: f32, zqsd: bool) {
-    let (w, h) = (1100.0, 860.0);
-    let (x, y) = ((wide - w) / 2.0, 100.0);
+    let (w, h) = (1100.0, 900.0);
+    let (x, y) = ((wide - w) / 2.0, 70.0);
     d.rect(0.0, 0.0, wide, 1080.0, [6, 4, 16, 150]);
     d.panel(x, y, w, h);
     d.text(x + 30.0, y + 24.0, 28.0, WHITE, tr("CONTROLS"));
@@ -953,7 +1706,7 @@ fn help(d: &mut Draw, wide: f32, zqsd: bool) {
     let fly = if zqsd { "ZQSD" } else { "WASD" };
     let tools_keys = if zqsd { "A Z E" } else { "Q W E" };
     let down_up = if zqsd { "A / E" } else { "Q / E" };
-    let keyboard: [(&str, &str); 24] = [
+    let keyboard: [(&str, &str); 27] = [
         ("Right mouse", "Hold: look around and fly"),
         (fly, "Fly (Shift: faster)"),
         (down_up, "Down / up while flying"),
@@ -973,10 +1726,13 @@ fn help(d: &mut Draw, wide: f32, zqsd: bool) {
         ("Home / B", "Favourites / star an object"),
         ("G", "Grab / put down"),
         ("I J K L / R", "Nudge (Shift + R: lower)"),
-        ("C / Del", "Duplicate / delete"),
+        ("Ctrl + D / Del", "Duplicate / delete the selection"),
+        ("Ctrl + Z / Y", "Undo / redo (Ctrl + Shift + Z too)"),
+        ("Hierarchy", "Click selects, twice frames, cross deletes"),
         ("N / X / O", "Ground / freeze / collision"),
         ("U", "Undo"),
-        ("F5 / F6 / F7", "Scene slot / save / load"),
+        ("F5 / F7 / F8", "Next scene / load it / scenes panel"),
+        ("Ctrl + S", "Save the scene being edited"),
         ("H / Backspace", "This help / cancel or quit"),
     ];
     let pad: [(&str, &str); 19] = [
@@ -1028,17 +1784,102 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_comes_back_as_it_was_saved_and_old_files_still_load() {
-        let rows = vec![
-            SceneRow { key: 0xAB, pos: [1.5, -2.0, 30.25], rot: [0.25, -0.5, 0.5], frozen: true, collision: false },
-            SceneRow { key: 7, pos: [0.0, 0.0, 1.0], rot: [0.0; 3], frozen: false, collision: true },
-        ];
-        assert_eq!(parse_scene(&scene_text(&rows)), rows);
-        let old = parse_scene("ab 1 2 3 0.5 1\n");
-        assert_eq!(old.len(), 1);
-        assert_eq!(old[0].rot, [0.0, 0.0, 0.5]);
-        assert!(old[0].collision);
-        assert!(parse_scene("garbage\nab 1 2 NaN 0 0\nab 1 2\n").is_empty());
+    fn the_scenes_panel_lists_selects_renames_deletes_and_asks_the_game() {
+        let _g = crate::scenes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("cptn-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        *crate::scenes::TEST_ROOT.lock().unwrap() = Some(root);
+        let row = SceneRow { key: 5, pos: [0.0; 3], rot: [0.0; 3], frozen: true, collision: true };
+        crate::scenes::write("Harbour", &[row, row, row]).unwrap();
+        crate::scenes::write("Airport", &[row]).unwrap();
+        {
+            let mut sc = scenes();
+            *sc = Scenes {
+                open: false,
+                current: None,
+                list: Vec::new(),
+                selected: 0,
+                first: 0,
+                naming: None,
+                armed: None,
+                clicked: None,
+            };
+        }
+        let wide = 1920.0;
+        // The scenes tab opens the panel; the scene being edited is a new one.
+        assert_eq!(click(TAB_X + TAB_W + 8.0 + 20.0, TAB_Y + 10.0, wide), Click::Panel);
+        assert!(panel_open() && over_list(CAT_X + 5.0, TOP + 5.0));
+        assert_eq!(current_scene(), "Scene 1");
+        // Unsaved current on top, then the files by name.
+        let names: Vec<String> = scenes().list.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, ["Scene 1", "Airport", "Harbour"]);
+        let line = |i: usize| TOP + HEAD + i as f32 * SC_ROW + 6.0;
+        assert_eq!(selected_scene(), None, "the unsaved one has no file to load");
+        // A click selects; the load button asks the game.
+        assert_eq!(click(CAT_X + 100.0, line(2), wide), Click::Panel);
+        assert_eq!(selected_scene().as_deref(), Some("Harbour"));
+        let (bx, by, bw, bh) = sc_button_rect(0);
+        assert_eq!(
+            click(bx + bw / 2.0, by + bh / 2.0, wide),
+            Click::Scene(SceneAct::Load("Harbour".into()))
+        );
+        let (bx, by, ..) = sc_button_rect(1);
+        assert_eq!(click(bx + 5.0, by + 5.0, wide), Click::Scene(SceneAct::Add("Harbour".into())));
+        let (bx, by, ..) = sc_button_rect(4);
+        assert_eq!(click(bx + 5.0, by + 5.0, wide), Click::Scene(SceneAct::New));
+        let (bx, by, ..) = sc_button_rect(2);
+        assert_eq!(click(bx + 5.0, by + 5.0, wide), Click::Scene(SceneAct::Save));
+        // Twice on a line loads it.
+        assert_eq!(click(CAT_X + 100.0, line(1), wide), Click::Panel);
+        assert_eq!(click(CAT_X + 100.0, line(1), wide), Click::Scene(SceneAct::Load("Airport".into())));
+        // Rename: the name is typed, then taken.
+        let (bx, by, ..) = sc_button_rect(5);
+        assert_eq!(click(bx + 5.0, by + 5.0, wide), Click::Panel);
+        assert!(naming_active() && editor_blocks_text());
+        for _ in 0..8 {
+            naming_back();
+        }
+        for c in "Old town".chars() {
+            naming_type(c);
+        }
+        naming_type('/');
+        assert_eq!(naming_enter(), None);
+        assert!(!naming_active());
+        assert!(crate::scenes::exists("Old town") && !crate::scenes::exists("Airport"));
+        assert_eq!(selected_scene().as_deref(), Some("Old town"));
+        // Save as: the game is asked, under the cleaned name.
+        let (bx, by, ..) = sc_button_rect(3);
+        click(bx + 5.0, by + 5.0, wide);
+        for _ in 0..12 {
+            naming_back();
+        }
+        for c in "My  race".chars() {
+            naming_type(c);
+        }
+        assert_eq!(naming_enter(), Some(SceneAct::SaveAs("My race".into())));
+        // Delete takes two clicks.
+        let (bx, by, ..) = sc_button_rect(6);
+        click(bx + 5.0, by + 5.0, wide);
+        assert!(crate::scenes::exists("Old town"));
+        click(bx + 5.0, by + 5.0, wide);
+        assert!(!crate::scenes::exists("Old town"));
+        // F5 walks the list; a click on the world closes nothing but is the world's.
+        let before = scenes().selected;
+        cycle_scene();
+        assert_ne!(scenes().selected, before);
+        assert_eq!(click(960.0, 540.0, wide), Click::World);
+        // Back to the library.
+        click(TAB_X + 20.0, TAB_Y + 10.0, wide);
+        assert!(!panel_open());
+        set_panel(false);
+    }
+
+    fn editor_blocks_text() -> bool {
+        set_editor(true);
+        let blocked = editor_blocks(i32::from(b'M')) && editor_blocks(0x1B);
+        set_editor(false);
+        blocked
     }
 
     #[test]
@@ -1068,16 +1909,75 @@ mod tests {
         assert_eq!(click(LIST_X + 40.0, TOP + HEAD + 4.0, 1920.0), Click::Pick);
         assert!(current_key().is_some());
         // The tool bar: the third button is the rotation.
-        let rotate = TB_X + 12.0 + 2.0 * (TB_BTN_W + 6.0) + 10.0;
+        let rotate = right_x(1920.0) + 12.0 + 2.0 * (TB_BTN_W + TB_GAP) + 10.0;
         assert_eq!(click(rotate, TB_Y + 40.0, 1920.0), Click::Panel);
         assert_eq!(tool(), 2);
         set_tool(1);
         assert!(over_list(LIST_X + 5.0, TOP + 5.0) && !over_list(960.0, 540.0));
     }
 
+    fn scene_of(n: u32) -> View {
+        View {
+            objects: (1..=n)
+                .map(|uid| HierRow { uid, key: 0x10 + u64::from(uid), selected: uid == 2, hidden: false })
+                .collect(),
+            can_undo: true,
+            ..View::default()
+        }
+    }
+
+    #[test]
+    fn the_hierarchy_selects_frames_hides_deletes_and_follows_the_selection() {
+        let wide = 1920.0;
+        let rx = right_x(wide);
+        let line = |i: usize| HIER_Y + HEAD + i as f32 * HIER_ROW + 6.0;
+        publish_view(scene_of(40));
+        // The selected object (the second) is in view.
+        assert_eq!(editor().hier_first, 0);
+        assert_eq!(click(rx + 100.0, line(4), wide), Click::Hierarchy(HierAct::Select(5)));
+        // Again at once: the camera goes to it.
+        assert_eq!(click(rx + 100.0, line(4), wide), Click::Hierarchy(HierAct::Focus(5)));
+        assert_eq!(click(rx + 100.0, line(4), wide), Click::Hierarchy(HierAct::Select(5)));
+        assert_eq!(click(rx + 20.0, line(1), wide), Click::Hierarchy(HierAct::Hide(2)));
+        assert_eq!(click(rx + INSPECT_W - 20.0, line(0), wide), Click::Hierarchy(HierAct::Delete(1)));
+        // Scrolled: the lines move.
+        scroll_hierarchy(10);
+        assert_eq!(click(rx + 100.0, line(0), wide), Click::Hierarchy(HierAct::Select(11)));
+        scroll_hierarchy(1000);
+        assert_eq!(editor().hier_first, 40 - HIER_ROWS);
+        scroll_hierarchy(-1000);
+        assert_eq!(editor().hier_first, 0);
+        // A selection out of view brings the list to it.
+        let mut far = scene_of(40);
+        far.objects[1].selected = false;
+        far.objects[30].selected = true;
+        publish_view(far);
+        let first = editor().hier_first;
+        assert_eq!(first, 30 + 1 - HIER_ROWS);
+        // Under the last line: nothing.
+        publish_view(scene_of(3));
+        assert_eq!(click(rx + 100.0, line(5), wide), Click::Panel);
+        // The buttons: undo is on, redo is not.
+        let (bx, by, bw, _) = foot_rect(wide, 2);
+        assert_eq!(click(bx + bw / 2.0, by + 8.0, wide), Click::Hierarchy(HierAct::Undo));
+        let (bx, by, bw, _) = foot_rect(wide, 3);
+        assert_eq!(click(bx + bw / 2.0, by + 8.0, wide), Click::Panel);
+        // The hierarchy is no click for the world, the wheel is its own.
+        assert!(!in_world(rx + 50.0, HIER_Y + 100.0, wide) && over_hierarchy(rx + 50.0, HIER_Y + 100.0, wide));
+        assert!(in_world(rx - 20.0, HIER_Y + 100.0, wide));
+        publish_view(View::default());
+    }
+
+    #[test]
+    fn the_hierarchy_fits_above_the_context_bar() {
+        assert!(HIER_Y + HIER_H < BAR_Y);
+        assert!(TB_Y + TB_H < TOP);
+        assert!(TOP + INSPECT_H < HIER_Y);
+    }
+
     #[test]
     fn the_editor_reads_its_tool_keys() {
-        for vk in [b'Q', b'W', b'E', 0x6B, 0x6D] {
+        for vk in [b'Q', b'W', b'E', 0x6B, 0x6D, b'D', b'Y', b'Z'] {
             assert!(EDITOR_KEYS.contains(&vk), "{vk:#x}");
         }
         assert!(!EDITOR_KEYS.contains(&b'M'));

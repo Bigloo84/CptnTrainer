@@ -760,6 +760,15 @@ pub fn mouse_ours() -> bool {
     pc_open() || editor_cursor()
 }
 
+/// Whether the low-level mouse hook must run: the mouse is the trainer's,
+/// or the editor is on. The editor needs it while the right button holds
+/// the camera too: the press was kept from the title, so the key state
+/// never shows it down, and only the hook's view tells a hold from a tap.
+/// It swallows nothing then; `mouse_ours` alone decides that.
+pub fn mouse_hook_wanted() -> bool {
+    mouse_ours() || (crate::spooner::editor_on() && work() & DRAW == 0)
+}
+
 /// The keyboard is read as ZQSD when the menu's language is French.
 pub fn zqsd() -> bool {
     matches!(crate::lang::current(), crate::lang::Lang::Fr)
@@ -915,7 +924,17 @@ pub fn set_ll_key(vk: u8, down: bool) {
 
 /// Whether the keyboard hook last saw `vk` go down.
 pub fn ll_key(vk: u8) -> bool {
-    LL_KEYS[usize::from(vk >> 6)].load(Ordering::Relaxed) & (1u64 << (vk & 63)) != 0
+    let one = |k: u8| LL_KEYS[usize::from(k >> 6)].load(Ordering::Relaxed) & (1u64 << (k & 63)) != 0;
+    // The hook sees the left and right modifiers (0xA0..=0xA5), never the
+    // generic Shift, Ctrl and Alt: a query for the generic key asks for
+    // either side. Without this a swallowed Ctrl was invisible to every
+    // `key_is_down(0x11)`, and Ctrl+Z never read as a chord.
+    match vk {
+        0x10 => one(0x10) || one(0xA0) || one(0xA1),
+        0x11 => one(0x11) || one(0xA2) || one(0xA3),
+        0x12 => one(0x12) || one(0xA4) || one(0xA5),
+        _ => one(vk),
+    }
 }
 
 /// The hook's view forgotten — re-armed or gone, it starts over.

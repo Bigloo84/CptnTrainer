@@ -16,6 +16,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+memchr = "2.8.3"
 toml = { version = "1.2.3", features = ["preserve_order"] }
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 
@@ -31,6 +32,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Diagnostics",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Diagnostics_ToolHelp",

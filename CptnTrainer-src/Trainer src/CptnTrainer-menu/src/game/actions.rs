@@ -1102,26 +1102,52 @@ struct ObjSpec {
     frozen: bool,
     collision: bool,
     record: bool,
+    /// The object's identity in the scene: kept when an undo makes it
+    /// again, 0 for a new one.
+    uid: u32,
 }
 
-/// One change of the editor's, as the undo takes it back.
+/// The identities of the scene's objects.
+static NEXT_UID: AtomicU32 = AtomicU32::new(1);
+
+fn new_uid() -> u32 {
+    NEXT_UID.fetch_add(1, Ordering::Relaxed).max(1)
+}
+
+/// One change of the editor's, as the history takes it back: each step
+/// is what to do to revert it, and doing it makes the opposite step for
+/// the other stack (the redo). Objects are named by identity, never by
+/// handle: an object made again has a new handle.
 enum Undo {
-    Placed([u64; 2]),
+    /// An object was placed: revert by removing it.
+    Placed(u32),
+    /// An object was deleted: revert by making it again.
     Deleted(ObjSpec),
-    Moved { obj: [u64; 2], pos: [f32; 3], rot: [f32; 3] },
+    /// An object was moved or turned: revert to this place.
+    Moved { uid: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// Frozen or solid was changed: revert to these.
+    Flags { uid: u32, frozen: bool, collision: bool },
+    /// Everything was deleted.
     Cleared(Vec<ObjSpec>),
+    /// The objects of a cleared scene were brought back: revert by
+    /// removing them again.
+    Removed(Vec<u32>),
 }
 
-static UNDO: Mutex<Vec<(Undo, std::time::Instant)>> = Mutex::new(Vec::new());
-const UNDO_MAX: usize = 80;
+type History = Mutex<Vec<(Undo, std::time::Instant)>>;
+static UNDO: History = Mutex::new(Vec::new());
+static REDO: History = Mutex::new(Vec::new());
+const UNDO_MAX: usize = 100;
 
-/// Notes a step; a held key's run of moves counts as one.
-fn push_undo(step: Undo) {
-    let mut list = UNDO.lock().unwrap_or_else(|e| e.into_inner());
+/// Puts a step on a stack; with `merge` a held key's run of moves of
+/// one object counts as one.
+fn push_history(stack: &History, step: Undo, merge: bool) {
+    let mut list = stack.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
-    if let (Undo::Moved { obj, .. }, Some((Undo::Moved { obj: last, .. }, at))) =
-        (&step, list.last_mut())
-        && obj == last
+    if merge
+        && let (Undo::Moved { uid, .. }, Some((Undo::Moved { uid: last, .. }, at))) =
+            (&step, list.last_mut())
+        && uid == last
         && now.duration_since(*at) < std::time::Duration::from_millis(600)
     {
         *at = now;
@@ -1131,6 +1157,29 @@ fn push_undo(step: Undo) {
         list.remove(0);
     }
     list.push((step, now));
+}
+
+/// Notes a change the user made: what was undone can no longer be redone.
+fn push_undo(step: Undo) {
+    REDO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    push_history(&UNDO, step, true);
+}
+
+/// What taking a step back did.
+enum Applied {
+    /// Done: the opposite step, and which kind of change it was.
+    Done(Undo, Change),
+    /// Its object is gone: the step is dropped.
+    Stale,
+    /// Not possible now: the step goes back where it was.
+    Blocked(Undo),
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Removed,
+    Made,
+    Edited,
 }
 
 /// A vehicle raindrop in flight: same machine as the objects', the
@@ -1182,6 +1231,10 @@ struct Placed {
     key: u64,
     /// Pitch, roll, yaw as last set, radians.
     rot: [f32; 3],
+    /// The identity the history and the hierarchy know it by.
+    uid: u32,
+    /// Hidden from the hierarchy's eye; still there, still solid.
+    hidden: bool,
 }
 
 /// Objects waiting to be made: a scene being loaded, a clear undone.
@@ -1222,6 +1275,13 @@ static GHOST: Mutex<Ghost> = Mutex::new(Ghost {
     yaw: 0.0,
     applied: f32::NAN,
 });
+
+/// Previews that were let go of and are not yet seen gone from the world.
+/// A preview is never left standing: each is deleted again until the
+/// game says it no longer exists (a delete asked at the wrong instant, or
+/// an existence query that failed once, would leave one in the scene,
+/// outside the hierarchy and out of reach).
+static GHOST_STRAY: Mutex<Vec<([u64; 2], u32)>> = Mutex::new(Vec::new());
 
 /// What a drag of the left button does to the selection.
 #[derive(Clone, Copy, PartialEq)]
@@ -10668,7 +10728,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
 
     fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64, kind: u8) {
         let spec =
-            ObjSpec { key, pos, rot: [0.0; 3], frozen: false, collision: true, record: false };
+            ObjSpec { key, pos, rot: [0.0; 3], frozen: false, collision: true, record: false, uid: 0 };
         self.post_object_spawn_spec(spec, frame, kind);
     }
 
@@ -10940,16 +11000,22 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
             }
         }
+        let uid = if spec.uid != 0 { spec.uid } else { new_uid() };
         SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).push(Placed {
             obj,
             frozen: spec.frozen,
             collision: spec.collision,
             key: spec.key,
             rot: spec.rot,
+            uid,
+            hidden: false,
         });
-        if spec.record {
+        // A new object, or one the history brought back: selected.
+        if spec.record || spec.uid != 0 {
             *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
-            push_undo(Undo::Placed(obj));
+        }
+        if spec.record {
+            push_undo(Undo::Placed(uid));
             crate::spooner::remember(spec.key);
             crate::spooner::status("Object placed.");
         }
@@ -11095,10 +11161,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
-    fn save_scene(&self) {
+    /// The scene's objects, as they stand.
+    fn scene_rows(&self) -> Vec<crate::spooner::SceneRow> {
         let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let rows: Vec<crate::spooner::SceneRow> = list
-            .iter()
+        list.iter()
             // SAFETY: called from the editor's tick, inside the script thread.
             .filter_map(|p| unsafe { self.spec_of(*p) })
             .map(|s| crate::spooner::SceneRow {
@@ -11108,22 +11174,186 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 frozen: s.frozen,
                 collision: s.collision,
             })
-            .collect();
-        let slot = crate::spooner::slot();
-        if rows.is_empty() {
-            crate::spooner::status("Nothing to save: the slot is left as it is.");
-            return;
+            .collect()
+    }
+
+    /// Saves the world as the scene `name`. Never an empty world over a
+    /// scene that has objects: that is the file left as it is.
+    fn scene_save(&self, name: &str) -> bool {
+        use crate::spooner as sp;
+        let rows = self.scene_rows();
+        if rows.is_empty() && crate::scenes::exists(name) {
+            sp::status("Nothing to save: the scene file is left as it is.");
+            return false;
         }
-        match crate::spooner::write_scene(slot, &rows) {
-            Ok(()) => crate::spooner::note(format!(
-                "{} {}: {} {}",
-                crate::lang::tr("Scene slot"),
-                slot + 1,
-                rows.len(),
-                crate::lang::tr("objects saved")
-            )),
-            Err(e) => crate::spooner::note(format!("{}: {e}", crate::lang::tr("Scene not saved"))),
+        match crate::scenes::write(name, &rows) {
+            Ok(()) => {
+                sp::refresh_scenes();
+                sp::note(format!(
+                    "{} {name}: {} {}",
+                    crate::lang::tr("Scene"),
+                    rows.len(),
+                    crate::lang::tr("objects saved")
+                ));
+                true
+            }
+            Err(e) => {
+                sp::note(format!("{}: {e}", crate::lang::tr("Scene not saved")));
+                false
+            }
         }
+    }
+
+    /// Leaving a scene: what stands is saved under its name, so nothing
+    /// is lost to a click (the file it replaces is kept in Backup).
+    fn scene_autosave(&self) {
+        if Self::placed_count() > 0 {
+            let name = crate::spooner::current_scene();
+            if self.scene_save(&name) {
+                log(&format!("scenes: autosaved {name}"));
+            }
+        }
+    }
+
+    /// Empties the world: every object, what waits to be made, the
+    /// ghost, the history (it speaks of objects that are gone).
+    unsafe fn scene_clear(&self) {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            self.editor_drop();
+            self.ghost_cancel(false);
+            LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let all = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for p in all {
+                self.editor_remove(p.obj);
+            }
+        }
+        UNDO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        REDO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Queues a scene's objects to be made, as many as there is room for.
+    fn scene_queue(&self, rows: Vec<crate::spooner::SceneRow>) -> usize {
+        let room = crate::spooner::MAX_OBJECTS.saturating_sub(Self::placed_count());
+        let mut queue = LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = queue.len();
+        queue.extend(rows.into_iter().take(room).map(|r| ObjSpec {
+            key: r.key,
+            pos: r.pos,
+            rot: r.rot,
+            frozen: r.frozen,
+            collision: r.collision,
+            record: false,
+            uid: 0,
+        }));
+        queue.len() - before
+    }
+
+    /// What the scenes panel, a scene key or a typed name asks.
+    ///
+    /// # Safety
+    /// From the editor's tick, inside a script thread.
+    unsafe fn scene_act(&self, act: crate::spooner::SceneAct, _frame: u64) {
+        use crate::spooner as sp;
+        use crate::spooner::SceneAct as A;
+        let current = sp::current_scene();
+        match act {
+            A::Save => {
+                self.scene_save(&current);
+            }
+            A::SaveAs(name) => {
+                let taken: Vec<String> = crate::scenes::list().into_iter().map(|s| s.name).collect();
+                // The name it was given, or one of its own: never over another scene.
+                let name = if name.eq_ignore_ascii_case(&current) {
+                    current
+                } else {
+                    crate::scenes::unique_name(&name, &taken)
+                };
+                if self.scene_save(&name) {
+                    sp::set_current(&name);
+                }
+            }
+            A::New => {
+                self.scene_autosave();
+                // SAFETY: forwarded from this method's contract.
+                unsafe { self.scene_clear() };
+                let name = sp::new_scene_name();
+                sp::set_current(&name);
+                sp::note(format!("{}: {name}", crate::lang::tr("New scene")));
+            }
+            A::Load(name) => {
+                let rows = match crate::scenes::read(&name) {
+                    Ok(rows) => rows,
+                    Err(_) => {
+                        sp::status("The scene could not be read.");
+                        return;
+                    }
+                };
+                // Loading the scene being edited takes it back as it was saved.
+                if !name.eq_ignore_ascii_case(&current) {
+                    self.scene_autosave();
+                }
+                // SAFETY: forwarded from this method's contract.
+                unsafe { self.scene_clear() };
+                let total = rows.len();
+                let queued = self.scene_queue(rows);
+                sp::set_current(&name);
+                let mut said = format!("{} {name} ({queued})...", crate::lang::tr("Loading"));
+                if queued < total {
+                    said.push_str(&format!(" — {}", crate::lang::tr("too many objects: the rest is left out")));
+                }
+                sp::note(said);
+            }
+            A::Add(name) => match crate::scenes::read(&name) {
+                Ok(rows) => {
+                    let total = rows.len();
+                    let queued = self.scene_queue(rows);
+                    let mut said = format!("{} {name} ({queued})...", crate::lang::tr("Adding"));
+                    if queued < total {
+                        said.push_str(&format!(" — {}", crate::lang::tr("too many objects: the rest is left out")));
+                    }
+                    sp::note(said);
+                }
+                Err(_) => sp::status("The scene could not be read."),
+            },
+        }
+    }
+
+    /// The keys of a scene name being typed: A-Z, 0-9, space, dash
+    /// (Shift: underscore), Backspace, Enter, Escape.
+    fn naming_tick(&self) -> Option<crate::spooner::SceneAct> {
+        use crate::spooner as sp;
+        static HELD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let shift = key_is_down(0x10);
+        let mut act = None;
+        for vk in (0x41..=0x5Au8).chain(0x30..=0x39).chain(0x60..=0x69).chain([0x20, 0x6D, 0xBD, 0x08, 0x0D, 0x1B]) {
+            let down = key_is_down(vk);
+            let was = held.contains(&vk);
+            if down && !was {
+                held.push(vk);
+                match vk {
+                    0x0D => act = sp::naming_enter(),
+                    0x1B => sp::naming_cancel(),
+                    0x08 => sp::naming_back(),
+                    0x20 => sp::naming_type(' '),
+                    0x6D | 0xBD => sp::naming_type(if shift { '_' } else { '-' }),
+                    0x60..=0x69 => sp::naming_type(char::from(b'0' + (vk - 0x60))),
+                    0x30..=0x39 => sp::naming_type(char::from(vk)),
+                    _ => {
+                        let c = char::from(vk);
+                        sp::naming_type(if shift { c } else { c.to_ascii_lowercase() });
+                    }
+                }
+                if !sp::naming_active() {
+                    break;
+                }
+            } else if !down && was {
+                held.retain(|&k| k != vk);
+            }
+        }
+        act
     }
 
     /// The editor mode, game side: Unity's scene navigation. The pointer
@@ -11150,6 +11380,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     self.ghost_cancel(false);
                 }
                 DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
+                sp::naming_cancel();
                 end_look();
                 crate::knobs::set_editor_cursor(false);
                 FREECAM_ON.store(FREECAM_BEFORE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
@@ -11203,8 +11434,22 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         if looking {
             pressed.clear();
         }
-        let down = |vk: u8| pressed.contains(&vk);
+        // A scene name being typed takes every key.
+        if sp::naming_active() {
+            pressed.clear();
+            if looking {
+                sp::naming_cancel();
+            } else if let Some(act) = self.naming_tick() {
+                // SAFETY: forwarded from this method's contract.
+                unsafe { self.scene_act(act, frame) };
+            }
+        }
         let shift = key_is_down(0x10);
+        // Ctrl turns Z, Y and D into the history and the copy; the single
+        // keys are not read meanwhile (the move tool is on Z on ZQSD).
+        let ctrl = key_is_down(0x11);
+        let down = |vk: u8| !ctrl && pressed.contains(&vk);
+        let combo = |vk: u8| ctrl && pressed.contains(&vk);
 
         // ---- the wheel ----
         let notches = crate::knobs::take_wheel();
@@ -11213,7 +11458,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             && !looking
             && let Some(p) = &pointer
         {
-            if sp::over_list(p.x, p.y) {
+            if sp::over_hierarchy(p.x, p.y, p.wide) {
+                sp::scroll_hierarchy(-(notches as isize));
+            } else if sp::over_list(p.x, p.y) {
                 sp::step_object(-(notches as isize));
             } else if Self::ghost_wanted().is_some() {
                 self.ghost_turn(notches as f32 * 15.0f32.to_radians());
@@ -11264,7 +11511,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if down(b'Q') { sp::set_tool(0); }
             if down(b'W') { sp::set_tool(1); }
             if down(b'E') { sp::set_tool(2); }
-            if down(0x74) { sp::cycle_slot(); }
+            if down(0x74) { sp::cycle_scene(); }
+            if down(0x77) { sp::toggle_panel(); }
             for (vk, by) in [(0x6B, 1.5f32), (0x6D, 1.0 / 1.5)] {
                 if down(vk) {
                     let now = f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
@@ -11311,6 +11559,16 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                     None => sp::status("Nothing of yours under the pointer."),
                 }
+            }
+            // ---- the history and the copy ----
+            if combo(b'Z') {
+                self.editor_history(frame, !shift);
+            }
+            if combo(b'Y') {
+                self.editor_history(frame, false);
+            }
+            if combo(b'D') && !ghost {
+                self.editor_duplicate(frame);
             }
             // ---- edit the selection ----
             if let Some(p) = Self::selected_record() {
@@ -11387,6 +11645,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     if !frozen && !p.collision {
                         sp::status("Turn collision on (O) before unfreezing.");
                     } else {
+                        push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
                         let _ = self.native(
                             FREEZE_ENTITY_POSITION,
                             &[obj[0], obj[1], u64::from(frozen)],
@@ -11396,6 +11655,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
                 if down(b'O') && !held_now {
                     let collision = !p.collision;
+                    push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
                     if !collision {
                         let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
                         Self::editor_edit(obj, |p| p.frozen = true);
@@ -11404,22 +11664,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], on, on, 0]);
                     Self::editor_edit(obj, |p| p.collision = collision);
                 }
-                if down(b'C') && count < sp::MAX_OBJECTS {
-                    if let Some(mut spec) = self.spec_of(p) {
-                        spec.pos[0] += 0.5;
-                        spec.pos[1] += 0.5;
-                        self.post_object_spawn_spec(spec, frame, 0);
-                        sp::status("Duplicating...");
-                    }
+                if down(b'C') && !ghost {
+                    self.editor_duplicate(frame);
                 }
-                if down(0x2E) && !key_is_down(0x10) && !ghost {
-                    if let Some(spec) = self.spec_of(p) {
-                        push_undo(Undo::Deleted(spec));
-                    }
-                    GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    self.editor_remove(obj);
-                    sp::status("Deleted. U brings it back.");
+                if down(0x2E) && !shift && !ghost {
+                    self.editor_delete(p);
                 }
             }
             // ---- the object being placed ----
@@ -11454,29 +11703,16 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
             }
             if down(b'U') {
-                self.editor_undo(frame);
+                self.editor_history(frame, true);
             }
             // ---- scenes ----
-            if down(0x75) {
-                self.save_scene();
+            if down(0x75) || combo(b'S') {
+                self.scene_act(sp::SceneAct::Save, frame);
             }
             if down(0x76) {
-                match sp::read_scene(sp::slot()) {
-                    Ok(rows) => {
-                        sp::note(format!("{} ({})...", crate::lang::tr("Loading"), rows.len()));
-                        let room = sp::MAX_OBJECTS.saturating_sub(Self::placed_count());
-                        let mut queue = LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                        queue.clear();
-                        queue.extend(rows.into_iter().take(room).map(|r| ObjSpec {
-                            key: r.key,
-                            pos: r.pos,
-                            rot: r.rot,
-                            frozen: r.frozen,
-                            collision: r.collision,
-                            record: false,
-                        }));
-                    }
-                    Err(_) => sp::status("Nothing saved in this slot."),
+                match sp::selected_scene() {
+                    Some(name) => self.scene_act(sp::SceneAct::Load(name), frame),
+                    None => sp::status("Select a saved scene first."),
                 }
             }
             // ---- the held object follows the pointer ----
@@ -11546,6 +11782,15 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let speed = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
                 * 4.0
                 * f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
+            let objects = list
+                .iter()
+                .map(|p| sp::HierRow {
+                    uid: p.uid,
+                    key: p.key,
+                    selected: selected == Some(p.obj),
+                    hidden: p.hidden,
+                })
+                .collect();
             sp::publish_view(sp::View {
                 count: list.len(),
                 selected: shown,
@@ -11556,6 +11801,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 looking,
                 mouse_active: !looking && pointer.is_some() && aims_by_pointer,
                 speed,
+                objects,
+                pointer: pointer.as_ref().filter(|_| !looking).map(|p| [p.x, p.y]),
+                can_undo: !UNDO.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+                can_redo: !REDO.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             });
         }
     }
@@ -11689,10 +11938,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
 
     /// A left click on the picture: the library's rows pick a model, the
     /// world places the ghost, drags the handles or selects.
-    unsafe fn editor_click(&self, _frame: u64, p: &Pointer, cam: Option<&Cam>, shift: bool) {
+    unsafe fn editor_click(&self, frame: u64, p: &Pointer, cam: Option<&Cam>, shift: bool) {
         use crate::spooner as sp;
         match sp::click(p.x, p.y, p.wide) {
             sp::Click::Panel => {}
+            // SAFETY: forwarded from this method's contract.
+            sp::Click::Hierarchy(act) => unsafe { self.hierarchy_act(act, frame) },
+            // SAFETY: as above.
+            sp::Click::Scene(act) => unsafe { self.scene_act(act, frame) },
             // SAFETY: forwarded from this method's contract.
             sp::Click::Pick => unsafe { self.ghost_pick() },
             sp::Click::World => {
@@ -11912,12 +12165,59 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             g.obj.take()
         };
         if let Some(obj) = obj {
-            // SAFETY: forwarded from the tick's contract; the delete
-            // asks whether the entity exists first.
-            unsafe { self.spooner_delete(obj) };
+            // SAFETY: forwarded from the tick's contract.
+            unsafe { self.ghost_discard(obj) };
         }
         if say {
             crate::spooner::status("Cancelled.");
+        }
+    }
+
+    /// A preview is let go of: deleted now, and again until it is gone.
+    unsafe fn ghost_discard(&self, obj: [u64; 2]) {
+        {
+            let mut stray = GHOST_STRAY.lock().unwrap_or_else(|e| e.into_inner());
+            if !stray.iter().any(|(o, _)| *o == obj) {
+                stray.push((obj, 0));
+            }
+        }
+        // SAFETY: forwarded from the tick's contract; the delete asks
+        // whether the entity exists first.
+        unsafe { self.spooner_delete(obj) };
+    }
+
+    /// Checks the let-go previews against the world, deleting those that
+    /// are still there.
+    unsafe fn ghost_sweep(&self) {
+        let list = std::mem::take(&mut *GHOST_STRAY.lock().unwrap_or_else(|e| e.into_inner()));
+        if list.is_empty() {
+            return;
+        }
+        let mut again = Vec::new();
+        for (obj, tries) in list {
+            // SAFETY: forwarded from the tick's contract.
+            let exists = unsafe { self.native(DOES_ENTITY_EXIST, &[obj[0], obj[1]]) };
+            match exists {
+                // Gone: nothing more to do.
+                Ok(r) if r[0] == 0 => {}
+                other => {
+                    if tries >= 60 {
+                        log("spooner: a preview could not be removed");
+                        continue;
+                    }
+                    if other.is_ok() {
+                        // SAFETY: as above.
+                        unsafe { self.spooner_delete(obj) };
+                    }
+                    again.push((obj, tries + 1));
+                }
+            }
+        }
+        let mut stray = GHOST_STRAY.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in again {
+            if !stray.iter().any(|(o, _)| *o == entry.0) {
+                stray.push(entry);
+            }
         }
     }
 
@@ -11937,6 +12237,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             sp::status("Too many objects: delete some first.");
             return;
         }
+        let uid = new_uid();
         // SAFETY: forwarded from the tick's contract.
         unsafe {
             let rot = self.spooner_rot(obj).unwrap_or([0.0; 3]);
@@ -11948,10 +12249,12 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 collision: true,
                 key,
                 rot,
+                uid,
+                hidden: false,
             });
         }
         *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
-        push_undo(Undo::Placed(obj));
+        push_undo(Undo::Placed(uid));
         sp::remember(key);
         {
             let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -11971,6 +12274,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         pointer: Option<&Pointer>,
         by_cursor: bool,
     ) {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe { self.ghost_sweep() };
         let (want, obj, key, pending, since, yaw, applied) = {
             let g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
             (g.want, g.obj, g.key, g.pending, g.since, g.yaw, g.applied)
@@ -11982,10 +12287,12 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // SAFETY: forwarded from the tick's contract throughout.
         unsafe {
             if let Some(o) = obj {
-                let there = self.native(DOES_ENTITY_EXIST, &[o[0], o[1]]).is_ok_and(|r| r[0] != 0);
-                if !there || Some(key) != want {
-                    if there {
-                        self.spooner_delete(o);
+                // Only a clear "it does not exist" lets the preview go
+                // unchecked: a query that failed says nothing.
+                let gone = self.native(DOES_ENTITY_EXIST, &[o[0], o[1]]).is_ok_and(|r| r[0] == 0);
+                if gone || Some(key) != want {
+                    if !gone {
+                        self.ghost_discard(o);
                     }
                     GHOST.lock().unwrap_or_else(|e| e.into_inner()).obj = None;
                     obj = None;
@@ -12004,7 +12311,23 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 GHOST.lock().unwrap_or_else(|e| e.into_inner()).pending = false;
                 pending = false;
             }
-            let aim = self.aim_point(cam, pointer, by_cursor);
+            // The pointer over a panel (the library, the hierarchy) is no
+            // aim: the preview stays where the world last pointed, and a new
+            // one starts there, instead of following the pointer onto the
+            // menu while a model is being picked.
+            static LAST_AIM: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+            let over_panel = by_cursor && pointer.is_some_and(|p| !crate::spooner::in_world(p.x, p.y, p.wide));
+            let aim = if over_panel {
+                let last = *LAST_AIM.lock().unwrap_or_else(|e| e.into_inner());
+                // A preview already standing is left alone.
+                last.or_else(|| self.aim_point(cam, None, false)).filter(|_| obj.is_none())
+            } else {
+                let fresh = self.aim_point(cam, pointer, by_cursor);
+                if let Some(a) = fresh.filter(|a| valid_pos(*a)) {
+                    *LAST_AIM.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+                }
+                fresh
+            };
             match (want, obj) {
                 (Some(model), None) if !pending => {
                     if let Some(at) = aim.filter(|a| valid_pos(*a)) {
@@ -12015,6 +12338,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             frozen: true,
                             collision: false,
                             record: false,
+                            uid: 0,
                         };
                         {
                             let mut g = GHOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -12060,7 +12384,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
                 let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
             } else {
-                self.spooner_delete(obj);
+                self.ghost_discard(obj);
             }
         }
     }
@@ -12135,23 +12459,75 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 frozen: p.frozen,
                 collision: p.collision,
                 record: false,
+                uid: p.uid,
             })
         }
     }
 
     /// Where `obj` stands now, noted for the undo before it changes.
     unsafe fn undo_moved(&self, obj: [u64; 2]) {
+        let Some(uid) = Self::uid_of(obj) else { return };
         // SAFETY: forwarded from the tick's contract.
         let at = unsafe { self.spooner_pos(obj) };
         // SAFETY: as above.
         let rot = unsafe { self.spooner_rot(obj) };
         if let (Some(pos), Some(rot)) = (at, rot) {
-            push_undo(Undo::Moved { obj, pos, rot });
+            push_undo(Undo::Moved { uid, pos, rot });
         }
     }
 
-    /// Deletes a placed object and forgets it.
+    /// The identity of a placed handle.
+    fn uid_of(obj: [u64; 2]) -> Option<u32> {
+        SPOONED_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.obj == obj)
+            .map(|p| p.uid)
+    }
+
+    /// Whether an object with this identity is waiting to be made.
+    fn uid_pending(uid: u32) -> bool {
+        OBJ_SPAWN_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|j| j.spec.uid == uid)
+            || LOAD_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s.uid == uid)
+    }
+
+    /// The record of the object with this identity.
+    fn placed_by_uid(uid: u32) -> Option<Placed> {
+        SPOONED_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.uid == uid)
+            .copied()
+    }
+
+    /// Deletes a placed object and forgets it: nothing holds, drags or
+    /// selects it any more.
     unsafe fn editor_remove(&self, obj: [u64; 2]) {
+        let mut grabbed = GRABBED.lock().unwrap_or_else(|e| e.into_inner());
+        if grabbed.is_some_and(|(g, _)| g == obj) {
+            *grabbed = None;
+        }
+        drop(grabbed);
+        let mut drag = DRAG.lock().unwrap_or_else(|e| e.into_inner());
+        if drag.as_ref().is_some_and(|d| d.obj == obj) {
+            *drag = None;
+        }
+        drop(drag);
+        let mut selected = SELECTED.lock().unwrap_or_else(|e| e.into_inner());
+        if *selected == Some(obj) {
+            *selected = None;
+        }
+        drop(selected);
         // SAFETY: forwarded from the tick's contract.
         unsafe { self.spooner_delete(obj) };
         SPOONED_OBJECTS
@@ -12160,49 +12536,250 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             .retain(|p| p.obj != obj);
     }
 
-    /// Takes the last change back.
-    unsafe fn editor_undo(&self, frame: u64) {
+    /// Deletes a placed object, one step to undo.
+    unsafe fn editor_delete(&self, p: Placed) {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            if let Some(spec) = self.spec_of(p) {
+                push_undo(Undo::Deleted(spec));
+            }
+            self.editor_remove(p.obj);
+        }
+        crate::spooner::status("Deleted. U brings it back.");
+    }
+
+    /// A copy of the selection, a little aside, selected once made.
+    unsafe fn editor_duplicate(&self, frame: u64) {
+        let Some(p) = Self::selected_record() else {
+            crate::spooner::status("Nothing selected.");
+            return;
+        };
+        if Self::placed_count() >= crate::spooner::MAX_OBJECTS {
+            crate::spooner::status("Too many objects: delete some first.");
+            return;
+        }
+        // SAFETY: forwarded from the tick's contract.
+        if let Some(mut spec) = unsafe { self.spec_of(p) } {
+            spec.pos[0] += 0.5;
+            spec.pos[1] += 0.5;
+            spec.uid = 0;
+            spec.record = true;
+            self.post_object_spawn_spec(spec, frame, 0);
+            crate::spooner::status("Duplicating...");
+        }
+    }
+
+    /// Shows or hides an object: the eye of the hierarchy.
+    unsafe fn editor_hide(&self, uid: u32) {
+        let Some(p) = Self::placed_by_uid(uid) else { return };
+        let hidden = !p.hidden;
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            let _ = self.native(SET_ENTITY_VISIBLE, &[p.obj[0], p.obj[1], u64::from(!hidden)]);
+        }
+        Self::editor_edit(p.obj, |p| p.hidden = hidden);
+    }
+
+    /// A click on the hierarchy.
+    unsafe fn hierarchy_act(&self, act: crate::spooner::HierAct, frame: u64) {
+        use crate::spooner::HierAct as A;
+        let select = |uid: u32| {
+            let found = Self::placed_by_uid(uid);
+            if let Some(p) = found {
+                *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.obj);
+            }
+            found
+        };
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            match act {
+                A::Select(uid) => {
+                    if let Some(p) = select(uid) {
+                        let held = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).map(|g| g.0);
+                        if held.is_some_and(|h| h != p.obj) {
+                            self.editor_drop();
+                        }
+                    }
+                }
+                A::Focus(uid) => {
+                    if let Some(p) = select(uid) {
+                        match self.spooner_pos(p.obj) {
+                            Some(at) => {
+                                *EDITOR_FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                                crate::spooner::status("Framed.");
+                            }
+                            None => crate::spooner::status("Nothing to frame."),
+                        }
+                    }
+                }
+                A::Delete(uid) => {
+                    if let Some(p) = Self::placed_by_uid(uid) {
+                        self.editor_delete(p);
+                    }
+                }
+                A::Hide(uid) => self.editor_hide(uid),
+                A::Duplicate => self.editor_duplicate(frame),
+                A::DeleteSelected => match Self::selected_record() {
+                    Some(p) => self.editor_delete(p),
+                    None => crate::spooner::status("Nothing selected."),
+                },
+                A::Undo => self.editor_history(frame, true),
+                A::Redo => self.editor_history(frame, false),
+            }
+        }
+    }
+
+    /// Takes the last change back (`undo`) or brings it again (redo).
+    unsafe fn editor_history(&self, frame: u64, undo: bool) {
         use crate::spooner as sp;
+        let (from, to) = if undo { (&UNDO, &REDO) } else { (&REDO, &UNDO) };
         loop {
-            let Some((step, _)) = UNDO.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
-                sp::status("Nothing to undo.");
+            let Some((step, _)) = from.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                sp::status(if undo { "Nothing to undo." } else { "Nothing to redo." });
                 return;
             };
-            let alive = |obj: [u64; 2]| {
-                SPOONED_OBJECTS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|p| p.obj == obj)
-            };
             // SAFETY: forwarded from the tick's contract.
-            unsafe {
-                match step {
-                    Undo::Placed(obj) if alive(obj) => {
-                        GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        self.editor_remove(obj);
-                        sp::status("Undone: object removed.");
-                    }
-                    Undo::Moved { obj, pos, rot } if alive(obj) => {
-                        self.editor_drop();
-                        self.spooner_move_to(obj, pos);
-                        self.spooner_set_rot(obj, rot);
-                        Self::editor_edit(obj, |p| p.rot = rot);
-                        sp::status("Undone.");
-                    }
-                    Undo::Deleted(spec) => {
-                        self.post_object_spawn_spec(spec, frame, 0);
-                        sp::status("Undone: bringing it back...");
-                    }
-                    Undo::Cleared(specs) => {
-                        sp::note(format!("{} ({})", crate::lang::tr("Undone: bringing it back..."), specs.len()));
-                        LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).extend(specs);
-                    }
-                    // Its object is gone: the step before it, then.
-                    _ => continue,
+            match unsafe { self.history_apply(step, frame) } {
+                Applied::Done(opposite, change) => {
+                    push_history(to, opposite, false);
+                    let said = match (undo, change) {
+                        (true, Change::Removed) => "Undone: object removed.",
+                        (true, Change::Made) => "Undone: bringing it back...",
+                        (true, Change::Edited) => "Undone.",
+                        (false, Change::Removed) => "Redone: object removed.",
+                        (false, Change::Made) => "Redone: bringing it back...",
+                        (false, Change::Edited) => "Redone.",
+                    };
+                    sp::status(said);
+                    return;
+                }
+                // Its object is gone: the step before it, then.
+                Applied::Stale => continue,
+                Applied::Blocked(step) => {
+                    from.lock().unwrap_or_else(|e| e.into_inner()).push((step, std::time::Instant::now()));
+                    return;
                 }
             }
-            return;
+        }
+    }
+
+    /// Does the revert of one step; the step that reverts the revert.
+    unsafe fn history_apply(&self, step: Undo, frame: u64) -> Applied {
+        use crate::spooner as sp;
+        let room = |n: usize| Self::placed_count() + n <= sp::MAX_OBJECTS;
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            match step {
+                Undo::Placed(uid) => {
+                    let Some(p) = Self::placed_by_uid(uid) else {
+                        // Still being made (an undo, then at once a redo):
+                        // the step waits for it instead of being lost.
+                        if Self::uid_pending(uid) {
+                            sp::status("Undone: bringing it back...");
+                            return Applied::Blocked(Undo::Placed(uid));
+                        }
+                        return Applied::Stale;
+                    };
+                    let Some(spec) = self.spec_of(p) else {
+                        // Not readable: it is gone from the world.
+                        self.editor_remove(p.obj);
+                        return Applied::Stale;
+                    };
+                    self.editor_remove(p.obj);
+                    Applied::Done(Undo::Deleted(spec), Change::Removed)
+                }
+                Undo::Deleted(spec) => {
+                    if !room(1) {
+                        sp::status("Too many objects: delete some first.");
+                        return Applied::Blocked(Undo::Deleted(spec));
+                    }
+                    // An object that is already there is not made twice.
+                    if spec.uid != 0 && Self::placed_by_uid(spec.uid).is_some() {
+                        return Applied::Stale;
+                    }
+                    let mut spec = spec;
+                    spec.record = false;
+                    if spec.uid == 0 {
+                        spec.uid = new_uid();
+                    }
+                    let uid = spec.uid;
+                    self.post_object_spawn_spec(spec, frame, 0);
+                    Applied::Done(Undo::Placed(uid), Change::Made)
+                }
+                Undo::Moved { uid, pos, rot } => {
+                    let Some(p) = Self::placed_by_uid(uid) else { return Applied::Stale };
+                    let (Some(now_pos), Some(now_rot)) = (self.spooner_pos(p.obj), self.spooner_rot(p.obj))
+                    else {
+                        return Applied::Stale;
+                    };
+                    self.editor_drop();
+                    self.spooner_move_to(p.obj, pos);
+                    self.spooner_set_rot(p.obj, rot);
+                    Self::editor_edit(p.obj, |p| p.rot = rot);
+                    *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.obj);
+                    Applied::Done(Undo::Moved { uid, pos: now_pos, rot: now_rot }, Change::Edited)
+                }
+                Undo::Flags { uid, frozen, collision } => {
+                    let Some(p) = Self::placed_by_uid(uid) else { return Applied::Stale };
+                    self.editor_drop();
+                    // Without collision a free object falls for ever.
+                    let frozen = frozen || !collision;
+                    let on = u64::from(collision);
+                    let _ = self.native(SET_ENTITY_COLLISION, &[p.obj[0], p.obj[1], on, on, 0]);
+                    let _ = self.native(FREEZE_ENTITY_POSITION, &[p.obj[0], p.obj[1], u64::from(frozen)]);
+                    Self::editor_edit(p.obj, |p| {
+                        p.frozen = frozen;
+                        p.collision = collision;
+                    });
+                    *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.obj);
+                    Applied::Done(
+                        Undo::Flags { uid, frozen: p.frozen, collision: p.collision },
+                        Change::Edited,
+                    )
+                }
+                Undo::Cleared(specs) => {
+                    if !room(specs.len()) {
+                        sp::status("Too many objects: delete some first.");
+                        return Applied::Blocked(Undo::Cleared(specs));
+                    }
+                    sp::note(format!(
+                        "{} ({})",
+                        crate::lang::tr("Undone: bringing it back..."),
+                        specs.len()
+                    ));
+                    let mut uids = Vec::with_capacity(specs.len());
+                    let mut queue = LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    for mut spec in specs {
+                        if spec.uid == 0 {
+                            spec.uid = new_uid();
+                        }
+                        spec.record = false;
+                        uids.push(spec.uid);
+                        queue.push_back(spec);
+                    }
+                    Applied::Done(Undo::Removed(uids), Change::Made)
+                }
+                Undo::Removed(uids) => {
+                    // What is still waiting to be made is not made.
+                    LOAD_QUEUE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|s| !uids.contains(&s.uid));
+                    let mut specs = Vec::new();
+                    for uid in uids {
+                        if let Some(p) = Self::placed_by_uid(uid) {
+                            if let Some(spec) = self.spec_of(p) {
+                                specs.push(spec);
+                            }
+                            self.editor_remove(p.obj);
+                        }
+                    }
+                    if specs.is_empty() {
+                        return Applied::Stale;
+                    }
+                    Applied::Done(Undo::Cleared(specs), Change::Removed)
+                }
+            }
         }
     }
 

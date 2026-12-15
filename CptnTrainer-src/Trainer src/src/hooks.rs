@@ -695,7 +695,7 @@ unsafe fn arm_ll() -> bool {
 /// from the key state at each setting — nothing is swallowed then.
 unsafe fn sync_mouse_ll() {
     unsafe {
-        let want = cptn_trainer_menu::knobs::mouse_ours();
+        let want = cptn_trainer_menu::knobs::mouse_hook_wanted();
         let have = MOUSE_LL.load(Ordering::Relaxed) != 0;
         if want == have {
             return;
@@ -760,7 +760,7 @@ pub fn ll_watchdog() {
     let open = cptn_trainer_menu::is_open();
     let was_open = WAS_OPEN.swap(open, Ordering::Relaxed);
     static WAS_PC: AtomicBool = AtomicBool::new(false);
-    let pc = cptn_trainer_menu::knobs::mouse_ours();
+    let pc = cptn_trainer_menu::knobs::mouse_hook_wanted();
     if WAS_PC.swap(pc, Ordering::Relaxed) != pc {
         let tid = MOUSE_LL_TID.load(Ordering::Relaxed);
         // SAFETY: a plain post to the hook thread's queue.
