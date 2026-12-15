@@ -58,6 +58,20 @@ const HANDLE_OFF: usize = 0x9C;
 /// what the title counts, so the deposit's math and its confirmation
 /// are done in its terms.
 const BANK_GETTER_RVA: usize = 0x00B7_C910; // int64 ()
+/// The same for the cash on hand.
+const CASH_GETTER_RVA: usize = 0x00B7_C9E0; // int64 ()
+
+/// Paying the character's own inventory (Kerosene's `credit`; the method
+/// is worldsmith's, by worldsmithh and the worldsmith contributors,
+/// GPL-3.0-or-later): the ped reference's entity, its inventory, and the
+/// title's own payment call, which creates the cash item when there is
+/// none.
+const PED_ENTITY_RVA: usize = 0x0526_E340; // entity* (const 16-byte ped reference*)
+const INVENTORY_CASH_RVA: usize = 0x00B7_CA10; // int64 (inventory*)
+const PAY_RVA: usize = 0x011F_C930; // void (query, u32* transaction, u32 item, i64 amount, u32 reason, const u8* flags)
+
+/// Pocket cash is capped by the title at $20,000 per character.
+pub const CASH_CAP: i64 = 20_000;
 
 /// The deposit transaction (Kerosene's `kBankPaySigs` block): the
 /// steps the title's own cash credit takes, with the bank's currency
@@ -92,7 +106,23 @@ pub const BANK_CAP: i64 = 999_999_999;
 
 /// The first bytes of every title function used, recorded on 1.0.2.1 —
 /// a single mismatch locks the feature, the same stance MetaPed takes.
-const SIGS: [(usize, [u8; 12]); 11] = [
+const SIGS: [(usize, [u8; 12]); 15] = [
+    (
+        CASH_GETTER_RVA,
+        [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x4D, 0xA4, 0xFD, 0x09, 0x48],
+    ),
+    (
+        PED_ENTITY_RVA,
+        [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x86, 0x8F, 0x1C, 0xFB, 0x48, 0x85],
+    ),
+    (
+        INVENTORY_CASH_RVA,
+        [0x48, 0x85, 0xC9, 0x74, 0x10, 0xBA, 0x83, 0x70, 0x40, 0x7C, 0x41, 0xB8],
+    ),
+    (
+        PAY_RVA,
+        [0x4D, 0x85, 0xC9, 0x0F, 0x8F, 0xA7, 0x7E, 0xCC, 0x01, 0x8B, 0x05, 0x41],
+    ),
     (
         ENTITY_FROM_HANDLE_RVA,
         [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0],
@@ -256,6 +286,89 @@ impl Wallet {
     pub unsafe fn bank_balance(&self) -> i64 {
         // SAFETY: forwarded from this function's contract, behind the vehguard.
         unsafe { super::vehguard::guarded4(self.base + BANK_GETTER_RVA, 0, 0, 0, 0) as i64 }
+    }
+
+    /// The cash on hand as the title itself counts it.
+    ///
+    /// # Safety
+    /// On a title thread.
+    pub unsafe fn cash_balance(&self) -> i64 {
+        // SAFETY: signature-checked above, takes nothing.
+        unsafe { super::vehguard::guarded4(self.base + CASH_GETTER_RVA, 0, 0, 0, 0) as i64 }
+    }
+
+    /// Pays `amount` into the wallet of the character `ped` (the natives'
+    /// two-cell reference), through the title's own payment call.
+    ///
+    /// # Safety
+    /// On a title script thread; `ped` is the player's reference of this
+    /// frame.
+    pub unsafe fn pay_cash(&self, ped: [u64; 2], amount: i64) -> Result<(), String> {
+        #[repr(align(16))]
+        struct Ref([u64; 2]);
+        let reference = Ref(ped);
+        // SAFETY: signature-checked title routines; every pointer is read
+        // with the checked memory reader before it is passed on.
+        unsafe {
+            let entity = super::vehguard::guarded4(
+                self.base + PED_ENTITY_RVA,
+                reference.0.as_ptr() as u64,
+                0,
+                0,
+                0,
+            ) as usize;
+            let handle = if entity > 0x10000 {
+                mem::read_u32(entity + HANDLE_OFF).unwrap_or(0)
+            } else {
+                0
+            };
+            if handle == 0 {
+                return Err("this character has no wallet of its own".into());
+            }
+            let inventory = super::vehguard::guarded4(
+                self.base + ENTITY_FROM_HANDLE_RVA,
+                u64::from(handle),
+                0,
+                0,
+                0,
+            ) as usize;
+            if inventory <= 0x10000 {
+                return Err("this character has no wallet of its own".into());
+            }
+            let (Some(id), Some(storage), Some(query)) = (
+                mem::read_u32(inventory + 0x0C),
+                mem::read_u64(inventory + 0x10),
+                mem::read_u64(inventory + QUERY_OFF),
+            ) else {
+                return Err("the inventory could not be read".into());
+            };
+            if query < 0x10000 || mem::read_u64(query as usize).is_none() {
+                return Err("Not yet: the inventory isn't ready.".into());
+            }
+            if super::vehguard::guarded4(self.base + READY_RVA, u64::from(id), storage, 0, 0) as u32
+                == 0
+            {
+                return Err("Not yet: the inventory isn't ready.".into());
+            }
+            let Some(none) = mem::read_u32(self.base + NO_TRANSACTION_RVA) else {
+                return Err("the transaction sentinel is unreadable".into());
+            };
+            let mut transaction = none;
+            let flags: u8 = 0;
+            super::vehguard::guarded6(
+                self.base + PAY_RVA,
+                query,
+                std::ptr::from_mut::<u32>(&mut transaction) as u64,
+                u64::from(MONEY_ITEM),
+                amount as u64,
+                u64::from(PAY_REASON),
+                std::ptr::from_ref::<u8>(&flags) as u64,
+            );
+            if transaction == none {
+                return Err("the game didn't take the payment".into());
+            }
+        }
+        Ok(())
     }
 
     /// Files a deposit of `amount` into the bank account through the

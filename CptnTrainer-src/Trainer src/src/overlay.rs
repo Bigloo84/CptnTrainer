@@ -411,31 +411,22 @@ struct Overlay {
     pointer: Surface,
 }
 
-/// The trainer's sleep until the world is there. A mods-folder load puts
-/// the trainer inside the runner at the process's birth, long before the
-/// game: everything created past this point — the layered windows, the
-/// input hooks, the menu's threads — would live through the port's own
-/// boot, whose pipeline-compilation overlay does not survive the
-/// company. So the boot is not timed but watched: the game side alone
-/// starts (an invisible memory watch — no window, no hook, nothing the
-/// player or another overlay can see), and the trainer's whole interface
-/// waits for the player ped. The ped is wired before the loading's
-/// fade-in hands over control, so the wake fires in the loading, not
-/// after it — the first frame of play already has the trainer. A classic
-/// injection lands in a process whose world long exists: the same watch
-/// answers inside a second, so the classic flow is unchanged. Only a
-/// conclusively failed game side wakes the trainer without the world —
-/// a greyed menu the player can open beats one that never answers.
-fn wait_for_world() {
-    log("the trainer sleeps until the world is there");
+/// How long the game's window must have been there before the menu's
+/// surfaces and input hooks join it, so they do not fight the port's own
+/// start-up.
+const WINDOW_GRACE: Duration = Duration::from_secs(5);
+
+/// Sleeps until the game shows its window, then [`WINDOW_GRACE`]. A window
+/// of the game's size is the signal, so a slow computer just waits longer.
+fn wait_for_window() {
+    log("waiting for the game's window");
+    let mut window = GameWindow::default();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        if cptn_trainer_menu::world_reached() {
-            log("the world is there — the trainer wakes");
-            return;
-        }
-        if cptn_trainer_menu::game_side_failed() {
-            log("the game side did not start — the trainer wakes without the world");
+        window.find();
+        if window.rect.is_some_and(|(_, _, w, h)| w >= 640 && h >= 360) {
+            std::thread::sleep(WINDOW_GRACE);
+            log("the menu starts; the cheats wake once in game");
             return;
         }
     }
@@ -447,7 +438,7 @@ pub fn run() {
     // The game side first and alone: the module watch, the scan, the
     // frame hook — the invisible pieces the wake is read from.
     cptn_trainer_menu::game_side_start();
-    wait_for_world();
+    wait_for_window();
     unsafe {
         timeBeginPeriod(1);
         register_class();
@@ -507,7 +498,7 @@ pub fn run() {
                 break;
             }
             // The New PC menu follows the mouse: a faster beat while up.
-            let pc_up = knobs::pc_open();
+            let pc_up = knobs::mouse_ours();
             if pc_up && title_in_front() {
                 // The title's confinement is lifted every beat, whether
                 // the import detours reached its ClipCursor or not: a
@@ -656,7 +647,7 @@ pub fn run() {
             // read from the cursor every beat — the menu's picture is
             // never uploaded again for it.
             let mut pointer_now = false;
-            if shown_now && knobs::pc_layout() {
+            if (shown_now && knobs::pc_layout()) || knobs::editor_cursor() {
                 let mut p = POINT { x: 0, y: 0 };
                 let (gx, gy, gw, gh) = (view.0, view.1, view.2 as i32, view.3 as i32);
                 if GetCursorPos(&mut p) != 0

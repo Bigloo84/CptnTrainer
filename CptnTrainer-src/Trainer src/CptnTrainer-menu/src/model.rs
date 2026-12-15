@@ -595,6 +595,22 @@ impl Menu {
         self.message = None;
     }
 
+    /// [`Menu::replace_pages`] for pages whose content changed in place
+    /// (the shop after a fit): the player stays where they are as long as
+    /// the page there is still the same page.
+    pub fn refresh_pages(&mut self, pages: Vec<Page>, volatile: usize) {
+        let titles: Vec<(usize, &'static str)> = self
+            .stack
+            .iter()
+            .filter_map(|c| self.pages.get(c.page).map(|p| (c.page, p.title)))
+            .collect();
+        let same = titles
+            .iter()
+            .all(|&(i, title)| pages.get(i).is_some_and(|p| p.title == title));
+        let volatile = if same { pages.len() } else { volatile };
+        self.replace_pages(pages, volatile);
+    }
+
     pub fn visible(&self) -> usize {
         self.visible
     }
@@ -633,7 +649,11 @@ impl Menu {
         if input == Input::Toggle {
             self.close_entry();
             self.open = !self.open;
-            self.message = None;
+            self.message = if self.open {
+                crate::crashguard::take_notice().map(|note| (note, false))
+            } else {
+                None
+            };
             return true;
         }
         if !self.open {

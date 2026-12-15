@@ -232,6 +232,24 @@ pub fn world_reached() -> bool {
     }
 }
 
+/// The player's request to wake the cheats (in game).
+pub fn request_activation() {
+    #[cfg(windows)]
+    crate::game::request_activation();
+}
+
+/// Whether the cheats still wait for that request.
+pub fn waiting_activation() -> bool {
+    #[cfg(windows)]
+    {
+        crate::game::waiting_activation()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Whether the game side's boot conclusively failed — the wake of last
 /// resort, so a broken build still gets an openable (greyed) menu
 /// instead of a trainer that never answers. Never true off Windows.
@@ -310,6 +328,11 @@ pub fn start() {
             // The player's own pins mirror into memory; the game's
             // restore applies them once the world is there.
             crate::pins::load(&saved);
+            // What the last session died right after stays off.
+            if let Some(culprit) = crate::crashguard::boot() {
+                crate::game::log(&format!("crash guard: the last session ended right after {culprit}: quarantined"));
+            }
+            crate::game::drop_quarantined();
         }
         // Logs default on; only an explicit false turns them off — a
         // missing key is a new install, and that logs.
@@ -505,8 +528,11 @@ fn hud() {
             4 => 16,
             _ => 33,
         });
+        let editing = crate::spooner::editor_on();
         let frame = if speedo.is_some() || speedo_alpha > 0.01 {
             speedo_frame
+        } else if editing {
+            Duration::from_millis(33)
         } else if !esp.is_empty() {
             Duration::from_millis(50)
         } else {
@@ -591,6 +617,7 @@ fn hud() {
             && !perf_on
             && !boot
             && !noclip
+            && !editing
             && note.is_none()
             && speedo_draw.is_none()
             && esp.is_empty()
@@ -730,6 +757,11 @@ fn hud() {
         } else if !perf_cmds.is_empty() || perf_built.is_some() {
             perf_cmds.clear();
             perf_built = None;
+        }
+        // The menu takes the screen's left side: the editor's panels wait.
+        if editing && !is_open() {
+            let (w, h) = output_size().unwrap_or((1920, 1080));
+            crate::spooner::hud(&mut cmds, 1080.0 * (w as f32 / h.max(1) as f32));
         }
         for m in &esp {
             // CptnMath's ESP frame: a 2 px box in the entity's colour,
@@ -2717,13 +2749,25 @@ fn run() {
                 );
             });
         }
+        // The shop follows the car only while one of its rows shows.
+        crate::vehshop::VIEWING.store(
+            is_open()
+                && app.menu.selected().is_some_and(|i| {
+                    i.id.starts_with("vshop.") || i.id.starts_with("go.vshop.")
+                }),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Entering the editor closes the menu: the keys are the editor's.
+        if crate::spooner::take_close_menu() && app.menu.close() {
+            changed = true;
+        }
         // The visual changed: the tree's conditional items are rebuilt.
         if knobs::take_tree_stale()
             || crate::vehshop::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
             || crate::spooner::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             app.menu
-                .replace_pages(crate::tree::pages_with_mods(), MODS + 1);
+                .refresh_pages(crate::tree::pages_with_mods(), MODS + 1);
             changed = true;
         }
         // The New PC layout's mouse, while it is open and the cursor is

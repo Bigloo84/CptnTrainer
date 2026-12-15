@@ -42,14 +42,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use super::mem;
-use super::money;
 use super::natives::{self, Natives};
 use super::pe::Image;
 use super::scriptthread::{self, Want};
 use super::sites::{self as places, Site, Sites};
 use super::metaped::{self, MetaPed};
 use super::bodyshape::{self, BodyShape};
-use super::wallet::{BANK_CAP, Wallet};
+use super::wallet::{BANK_CAP, CASH_CAP, Wallet};
 use crate::model::Value;
 /// Times `$e` into cost region `$r`: the details panel's per-feature
 /// breakdown. Two clock reads a frame a site — tens of nanoseconds
@@ -609,20 +608,31 @@ static SBX_GUN_RESTORE: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 /// The mod item catalog, walked once a session (the walk is seconds
 /// of reads — never twice).
 static VSHOP_CATALOG: Mutex<Option<Vec<crate::game::vehmods::CatalogItem>>> = Mutex::new(None);
-/// The paint catalog being built: the hashes the walk found, the
-/// index the native probing reached, the finished paints. Primary,
-/// secondary, third — the RGB the game answers for each.
-static VSHOP_PAINTS: Mutex<(Vec<u32>, usize, Vec<(u32, u32, u8, u8, u8)>)> =
-    Mutex::new((Vec::new(), 0, Vec::new()));
-/// The paint catalog's state: 0 not started, 1 building, 2 ready, -1 unreadable.
-static VSHOP_PAINT_STATE: AtomicU64 = AtomicU64::new(0);
-/// The car's own paint the first time the shop changes it: the items
-/// the four paint slots wore (0 unknown), for Restore.
-static PAINT_ORIGINAL: Mutex<([u64; 2], [u32; 4], bool)> = Mutex::new(([0, 0], [0; 4], false));
 
 /// The mod shop's pending fit checks: what should show in a slot a
 /// moment after the fit (Kerosene's 0.4 s — twenty-four frames).
 static VSHOP_PENDING: Mutex<Vec<([u64; 2], u32, u32, u64, bool)>> = Mutex::new(Vec::new());
+/// The game's paint items and the colour of each, read a few at a time:
+/// (slot, item) still to ask, then (slot, item, colour) as answered.
+struct Paints {
+    listed: bool,
+    todo: std::collections::VecDeque<(u32, u32)>,
+    found: Vec<(u32, u32, [u8; 3])>,
+}
+static PAINTS: Mutex<Paints> = Mutex::new(Paints {
+    listed: false,
+    todo: std::collections::VecDeque::new(),
+    found: Vec::new(),
+});
+/// The colour asked for on the primary and on the secondary paint.
+static PAINT_WANTED: Mutex<[Option<usize>; 2]> = Mutex::new([None, None]);
+/// (item, int* r, int* g, int* b) -> bool: a paint item's colour
+/// (Kerosene's `vmods::paints`).
+const PAINT_COLOUR_OF: u64 = 0xCC96_74C5_3671_0C5C;
+/// Thousands of shades a slot: an even sample this big is plenty.
+const PAINTS_PER_SLOT: usize = 240;
+/// The second slot a car's secondary paint may sit in.
+const PAINT_SECONDARY_ALT: u32 = 0x32A8_7BF6;
 /// What the shop changed on the current car, as it was before — the
 /// Back to Stock memory (slot, item that was there, 0 for empty).
 static VSHOP_STOCK: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -1076,9 +1086,51 @@ static SPAWN_JOBS: Mutex<Vec<PedSpawnJob>> = Mutex::new(Vec::new());
 struct ObjSpawnJob {
     state: SpawnState,
     frame0: u64,
-    /// 0 the spooner's, 1 the money gun's cash — the completion list
+    spec: ObjSpec,
+    /// 0 the editor's, 1 the money gun's cash — the completion list
     /// differs, the machine is the same.
     kind: u8,
+}
+
+/// One object to make: model, place, pitch/roll/yaw in radians, how it
+/// lands, and whether making it is a step to undo.
+#[derive(Clone, Copy)]
+struct ObjSpec {
+    key: u64,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    frozen: bool,
+    collision: bool,
+    record: bool,
+}
+
+/// One change of the editor's, as the undo takes it back.
+enum Undo {
+    Placed([u64; 2]),
+    Deleted(ObjSpec),
+    Moved { obj: [u64; 2], pos: [f32; 3], rot: [f32; 3] },
+    Cleared(Vec<ObjSpec>),
+}
+
+static UNDO: Mutex<Vec<(Undo, std::time::Instant)>> = Mutex::new(Vec::new());
+const UNDO_MAX: usize = 80;
+
+/// Notes a step; a held key's run of moves counts as one.
+fn push_undo(step: Undo) {
+    let mut list = UNDO.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let (Undo::Moved { obj, .. }, Some((Undo::Moved { obj: last, .. }, at))) =
+        (&step, list.last_mut())
+        && obj == last
+        && now.duration_since(*at) < std::time::Duration::from_millis(600)
+    {
+        *at = now;
+        return;
+    }
+    if list.len() >= UNDO_MAX {
+        list.remove(0);
+    }
+    list.push((step, now));
 }
 
 /// A vehicle raindrop in flight: same machine as the objects', the
@@ -1096,7 +1148,32 @@ static OBJ_SPAWN_JOBS: Mutex<Vec<ObjSpawnJob>> = Mutex::new(Vec::new());
 static VEH_SPAWN_JOBS: Mutex<Vec<VehSpawnJob>> = Mutex::new(Vec::new());
 /// What the spooner placed and still stands: the entity handles and
 /// the frozen flags. The last entry is the one the rows adjust.
-static SPOONED_OBJECTS: Mutex<Vec<([u64; 2], bool)>> = Mutex::new(Vec::new());
+static SPOONED_OBJECTS: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
+
+/// One object the spooner placed.
+#[derive(Clone, Copy)]
+struct Placed {
+    obj: [u64; 2],
+    frozen: bool,
+    collision: bool,
+    key: u64,
+    /// Pitch, roll, yaw as last set, radians.
+    rot: [f32; 3],
+}
+
+/// Objects waiting to be made: a scene being loaded, a clear undone.
+static LOAD_QUEUE: Mutex<std::collections::VecDeque<ObjSpec>> =
+    Mutex::new(std::collections::VecDeque::new());
+/// The editor's object held on the aim point, and its height above it.
+static GRABBED: Mutex<Option<([u64; 2], f32)>> = Mutex::new(None);
+/// The editor's selected object.
+static SELECTED: Mutex<Option<[u64; 2]>> = Mutex::new(None);
+/// Keys held on the last editor tick, with the next repeat's instant.
+static EDITOR_HELD: Mutex<Vec<(u8, std::time::Instant)>> = Mutex::new(Vec::new());
+/// The freecam's state before the editor took it (0 off, 1 on).
+static FREECAM_BEFORE: AtomicUsize = AtomicUsize::new(0);
+/// Whether the editor's side effects are in place.
+static EDITOR_ENGAGED: AtomicBool = AtomicBool::new(false);
 
 /// The bodyguards in the world, for the dismissal and the count.
 static GUARDS_LIST: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
@@ -1372,6 +1449,8 @@ static PINS_KEEP_LAST: AtomicU64 = AtomicU64::new(0);
 /// sixty updates a second: the game drifts those values slowly, and
 /// the background cost stays invisible.
 const PINS_KEEP_EVERY: u64 = 1800;
+/// Updates between two rows of the boot restore.
+const PINS_ROW_GAP: u64 = 45;
 /// The ped the presence's reads last saw — a different one re-arms
 /// the settle grace (fresh spawns, respawns and body swaps are the
 /// frames the title's own functions must not be asked about).
@@ -1580,6 +1659,27 @@ pub(crate) fn extra_saves(s: &mut crate::settings::Settings) {
     s.set("kept.sbx_gun", integer(SBX_GUN.load(Ordering::Relaxed) as i64));
 }
 
+
+/// The kept switches the last session died right after stay off.
+pub(crate) fn drop_quarantined() {
+    let quarantined = crate::crashguard::quarantined;
+    FLAGS_ON
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id| !quarantined(id));
+    if quarantined("sbx.gun") {
+        SBX_GUN.store(0, Ordering::Relaxed);
+    }
+    if quarantined("player.super_jump") {
+        SUPERJUMP_ON.store(false, Ordering::Relaxed);
+    }
+    if quarantined("world.gravity") {
+        WORLD_GRAVITY.store(0, Ordering::Relaxed);
+    }
+    if quarantined("world.sea_level") {
+        SEA_LEVEL.store(0, Ordering::Relaxed);
+    }
+}
 
 /// The small saves as the settings file left them, at startup.
 pub(crate) fn restore_extras(saved: &crate::settings::Settings) {
@@ -2106,7 +2206,8 @@ fn dir_from(rot: [f32; 3], degrees: bool) -> [f32; 3] {
 /// The forward of a camera rotation in the units the title really
 /// uses — the learned ones, degrees while unknown.
 fn rot_to_dir(rot: [f32; 3]) -> [f32; 3] {
-    dir_from(rot, ROT_UNITS.load(Ordering::Relaxed) != 2)
+    // This build's rotations are radians: degrees only once learned.
+    dir_from(rot, ROT_UNITS.load(Ordering::Relaxed) == 1)
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -2295,7 +2396,14 @@ static VIGNETTE_OFF: AtomicBool = AtomicBool::new(false);
 /// "Everyone loves you" as the menu shows it; the pairs themselves are
 /// set on the title's thread ([`Request::Love`]).
 /// Flags that crashed the game on this build: greyed as WIP, not run.
-const CRASHED: &[&str] = &["weapons.explosive", "player.wip_regen"];
+const CRASHED: &[&str] = &["weapons.explosive"];
+/// Body shaping calls the title's resolve/store routines directly. They
+/// want a script thread behind them (where Kerosene calls them): from the
+/// title's own update they took the game down, every logged crash stopping
+/// right after "the deep half engages". So the shaping runs only while the
+/// trainer's work is inside a script thread.
+const BODY_SHAPING: bool = true;
+const NO_BODY_SHAPING: &str = "Disabled: body shaping crashes this game build.";
 /// Whether the natives that give the player's place in the world were
 /// found; that place, and the update it was read at (on the title's thread,
 /// every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
@@ -2593,6 +2701,8 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 /// that never runs `work` again (paused on a menu) times out instead.
 static FLAGS_DRAIN: AtomicBool = AtomicBool::new(false);
 static FLAGS_DRAINED: AtomicBool = AtomicBool::new(false);
+/// The restore's script job is still on its way.
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The game actions' thread of `CPTNTRAINER_GAME_ACTIONS_RUN`, kept so
 /// [`quit`] can wait on it.
@@ -2605,7 +2715,7 @@ static SCRIPT_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(No
 pub(super) fn quit() {
     FLAGS_DRAIN.store(true, Ordering::Relaxed);
     for _ in 0..200 {
-        if FLAGS_DRAINED.load(Ordering::Relaxed) {
+        if FLAGS_DRAINED.load(Ordering::Relaxed) && !RESTORE_PENDING.load(Ordering::Relaxed) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2614,10 +2724,10 @@ pub(super) fn quit() {
         log("the kept-up cheats could not be turned off before the shutdown");
     }
     QUIT.store(true, Ordering::Relaxed);
+    crate::crashguard::disarm();
     // The detached money scan reads the title's memory in chunks: it
     // answers the quit flag inside one read, but it must be GONE, not
     // merely asked, before the module unmaps.
-    money::join_scan();
     if let Some(thread) = SCRIPT_THREAD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2700,7 +2810,7 @@ const SET_PED_CAN_RAGDOLL: u64 = 0xA95A_B1D5_4ED7_C88F;
 const SET_STAMINA_DEPLETION_MULTIPLIER: u64 = 0x7A27_6DB4_10A5_C2DD;
 const SET_PED_INFINITE_AMMO_ALL_WEAPONS: u64 = 0xB974_9640_0434_A90C;
 const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x4943_58BE_0455_E1F9;
-const SET_PED_TO_PLAYER_WEAPON_DAMAGE_MODIFIER: u64 = 0xEE48_4EF5_2895_1B79;
+const SET_PED_TO_PLAYER_WEAPON_DAMAGE_MODIFIER: u64 = 0xEE48_4EF5_2885_1B79;
 const SET_PED_ARMOUR: u64 = 0x3447_39AA_F8F2_9535;
 const SET_PED_MONEY: u64 = 0x797B_3E4A_5637_69F1;
 /// SET_PED_UNDERWATER_TIME_MULTIPLIER (CptnTrainer's `breath`): the ped's
@@ -2713,7 +2823,7 @@ const SET_PLAYER_SPECIAL_ABILITY_METER: u64 = 0x74C5_D2DA_F356_C98E;
 const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
 const SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
 const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
-const TURN_PLAYER_RADIO_OFF: u64 = 0xCCF4_C8D9_84F9_8D22;
+const TURN_PLAYER_RADIO_OFF: u64 = 0xCCF4_C8D9_84F8_8D22;
 const TURN_PLAYER_RADIO_ON: u64 = 0x5F75_7FE3_CEA9_DC72;
 const SET_VEHICLE_FIXED: u64 = 0x562E_51A9_867E_ED7D;
 const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
@@ -2943,6 +3053,7 @@ const TASK_KNOCKED_OUT: u64 = 0xF5B6_A5D7_06FB_D80F;
 const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
 const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
 const SET_ENTITY_HAS_GRAVITY: u64 = 0x5EF7_C058_F312_48D7;
 const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
@@ -2979,7 +3090,7 @@ const RELATION_GET: u64 = 0x90E7_41FD_01D3_9097;
 const CRIMINAL_SCORE: u64 = 0x4FA3_A918_D3A6_2600;
 const CRIMINAL_LEVEL: u64 = 0x6FD0_83FF_CF8D_1155;
 const CRIMINAL_STATE: u64 = 0x8E7E_5529_D775_CC9F;
-const CRIMINAL_RESET: u64 = 0xB99B_A0E3_611E_FBBB;
+const CRIMINAL_RESET: u64 = 0xB99B_A0E3_611E_FFBB;
 const CRIMINAL_TRANSITION: u64 = 0x7085_16B9_C4A3_3070;
 /// The two characters' ids, their scopes and the four attribute items
 /// (CptnTrainer's `player_progress`).
@@ -2999,9 +3110,6 @@ const SET_WEAPON_DAMAGE_MODIFIER: u64 = 0x8260_8733_2247_0EBB;
 /// MISC::SET_TIME_SCALE (float): the CE table's slow motion — the clock
 /// hook is not needed for it.
 const SET_TIME_SCALE: u64 = 0xAF7A_B7A9_697D_509F;
-/// MISC::CLEAR_AREA (Vector3, float radius, int flag): the CE table's
-/// clear area, radius adjustable.
-const CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
 /// The CE table's first-person camera toggle (BOOL).
 const SET_FIRST_PERSON: u64 = 0xF800_DCFF_50A3_EC2B;
 /// The FoW layer hash the CE table's map reveal passes
@@ -3046,7 +3154,6 @@ const GIVE_WEAPON_NATIVE: u64 = 0xF6B9_0B9A_3B4F_8493;
 const SUPPRESS_CRIME_THIS_FRAME: u64 = 0x2A82_8C76_87AE_881B;
 /// The [WIP] natives, every hash read off CptnTrainer's named tables.
 const SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME: u64 = 0xD0E2_14F5_2A3E_6759;
-const SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER: u64 = 0x1430_8F21_7766_3DBB;
 const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8B35_3295_CA52_6C73;
 const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
 const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0xCAEF_901A_142F_5B16;
@@ -3096,12 +3203,6 @@ const SET_VEHICLE_INFLUENCES_WANTED_LEVEL: u64 = 0x02AF_E25D_3E7B_D0BF;
 /// playing tells).
 const ANIMPOSTFX_GET_STACKHASH: u64 = 0x6E00_3264_7BD3_336B;
 const SET_ANIMPOSTFX_STRENGTH: u64 = 0xA4D4_8DB9_354B_22D2;
-/// SET_EXPLOSIVE_AMMO / SET_FIRE_AMMO (CptnMath's toggles, worldsmith by
-/// worldsmithh GPL-3.0-or-later): the player index and on or off — the
-/// title's own explosive-ammo cheat crashes on this build, but these
-/// natives are what the cheat was meant to reach.
-const SET_EXPLOSIVE_AMMO: u64 = 0xFC2F_B742_A0E6_A6F3;
-const SET_FIRE_AMMO: u64 = 0x080F_FE81_EDA3_499E;
 /// SET_ENTITY_ALPHA (CptnMath): the entity's opacity, 255 opaque; the
 /// see-through toggle sits at 110.
 const SET_ENTITY_ALPHA: u64 = 0xE261_8458_F208_96D4;
@@ -3114,14 +3215,21 @@ const SET_RAGDOLL_BLOCKING_FLAGS: u64 = 0x988D_727B_D996_A138;
 const CLEAR_RAGDOLL_BLOCKING_FLAGS: u64 = 0x302F_F5B4_2792_EFE0;
 /// Every ragdoll block the title knows (CptnMath's ALL_RAGDOLL_BLOCKS).
 const ALL_RAGDOLL_BLOCKS: u64 = 0x2_F7F7;
-/// SET_PED_FALL_DAMAGE_SCALE (CptnMath's no fall damage): -1.0 cancels
-/// fall harm; 15.0 is the title's own scale.
-const SET_PED_FALL_DAMAGE_SCALE: u64 = 0x904A_2993_EA9F_3327;
-/// SET_ENTITY_PROOFS (CptnMath's damage proofs): the ped's damage
-/// immunities as a bitmask — 1 bullet, 2 fire, 4 explosion — and a zero
-/// slot. 7 is every proof CptnMath's submenu holds.
+/// The ped's per-damage-type multiplier (Z-ROX's layout, as chiev-vi
+/// uses it): (ped, type, factor), type 10 being the fall. The hash used
+/// before it (0x904A2993EA9F3327) is the ped's emissive scale on this
+/// build — no fall damage did nothing.
+const SET_PED_DAMAGE_TYPE_MULTIPLIER: u64 = 0x3E81_CFC1_C023_3E07;
+const DAMAGE_FALL: u64 = 10;
+/// VI_CHARGE_SPECIAL_ABILITY (ped, ability type 0 or 1, amount, two
+/// flags): fills the Focus meter with the first flag set (chiev-vi).
+const VI_CHARGE_SPECIAL_ABILITY: u64 = 0x8C63_A232_9E25_363C;
+/// SET_ENTITY_PROOFS (the ped's damage immunities): a bit set and whether
+/// those bits go on or off — chiev-vi's call. Which bit is which is not
+/// known, so every bit moves together. (A 0 in the last slot turned
+/// nothing on.)
 const SET_ENTITY_PROOFS: u64 = 0x9076_F447_0511_F663;
-const ALL_PROOFS: u64 = 7;
+const ALL_PROOFS: u64 = 0x7FFF_FFFF;
 /// RESET_ALL_VEHICLE_DIRT (CptnMath's always clean): every dirt layer —
 /// dirt, mud, inside, wet — gone in one call, kept up while the toggle
 /// is on (their CAR_CLEAN slow tick).
@@ -3425,10 +3533,6 @@ const TRACKER_SLOT: u32 = 0x8C57_0222;
 const ADVANCED_TRACKER: u32 = 0xBCD8_A25F;
 const RUN_MULTIPLIER: usize = 0x1C0;
 const FAST_RUN_MULT: f32 = 1.5;
-/// The title's own fall damage scale (CptnMath's FALL_DAMAGE_DEFAULT).
-const FALL_SCALE_DEFAULT: u64 = 15.0f32.to_bits() as u64;
-/// The fall-cancel scale (CptnMath).
-const FALL_SCALE_NONE: u64 = ((-1.0f32).to_bits()) as u64;
 
 /// The vehicle creation request's natives (CptnTrainer's
 /// `vehicle_spawn.cpp`): MODEL_IS_VALID and MODEL_IS_VEHICLE gate the
@@ -3496,12 +3600,6 @@ const VEHICLE_POOL_RVA: usize = 0x0ABB_E8C8;
 const PED_POOL_RVA: usize = 0x0ABB_6918;
 /// The local ped's entity pointer — the table's `addr_local_ped`.
 const LOCAL_PED_RVA: usize = 0x0AB5_6E38;
-/// The table's entity functions, as image offsets (its G_* defines).
-const VEH_DELETE_RVA: usize = 0x009E_A7E0;
-const PED_DELETE_RVA: usize = 0x0124_D700;
-const PED_CAN_DELETE_RVA: usize = 0x004C_8910;
-const ENT_SCRIPT_OWNER_RVA: usize = 0x00B8_2E60;
-const VEH_NONRAND_OCC_RVA: usize = 0x002F_AE00;
 /// One of the menu's toggles, as the natives that turn it on and off. A
 /// float argument is the f32's bits in the slot's low half, as the title's
 /// handlers read their slots.
@@ -3523,7 +3621,6 @@ struct Flag {
 const F1: u64 = 1.0f32.to_bits() as u64;
 const F0: u64 = 0.0f32.to_bits() as u64;
 const F5: u64 = 5.0f32.to_bits() as u64;
-const F10: u64 = 10.0f32.to_bits() as u64;
 const F30: u64 = 30.0f32.to_bits() as u64;
 const F1000: u64 = 1000.0f32.to_bits() as u64;
 const F100000: u64 = 100000.0f32.to_bits() as u64;
@@ -3566,7 +3663,7 @@ static FLAGS: &[Flag] = &[
         id: "player.long_breath",
         target: NativeTarget::Ped,
         on: (SET_PED_UNDERWATER_TIME_MULTIPLIER, &[F100000]),
-        off: (SET_PED_UNDERWATER_TIME_MULTIPLIER, &[F1]),
+        off: (SET_PED_UNDERWATER_TIME_MULTIPLIER, &[F30]),
         keep: true,
     },
     // Fast run and fast swim: the move blend ratio native blocked the
@@ -3657,21 +3754,23 @@ static FLAGS: &[Flag] = &[
         off: (SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[F1]),
         keep: true,
     },
-    // CptnMath's bullet mods (worldsmith by worldsmithh, GPL-3.0-or-later):
-    // the player-index setters the title's own crashing cheat never reaches.
+    // The bullet mods: no native of their own (the handler returns early,
+    // `shot_rounds_tick` does the work).
     Flag {
         id: "weapons.explosive_ammo",
-        target: NativeTarget::Player,
-        on: (SET_EXPLOSIVE_AMMO, &[1]),
-        off: (SET_EXPLOSIVE_AMMO, &[0]),
-        keep: true,
+        target: NativeTarget::Ped,
+        // Only for the menu's "is it there" check.
+        on: (IS_PED_SHOOTING, &[]),
+        off: (IS_PED_SHOOTING, &[]),
+        keep: false,
     },
     Flag {
         id: "weapons.fire_ammo",
-        target: NativeTarget::Player,
-        on: (SET_FIRE_AMMO, &[1]),
-        off: (SET_FIRE_AMMO, &[0]),
-        keep: true,
+        target: NativeTarget::Ped,
+        // Only for the menu's "is it there" check.
+        on: (IS_PED_SHOOTING, &[]),
+        off: (IS_PED_SHOOTING, &[]),
+        keep: false,
     },
     // CptnMath's see-through me: the ped half transparent; 255 is opaque again.
     Flag {
@@ -3695,8 +3794,8 @@ static FLAGS: &[Flag] = &[
     Flag {
         id: "player.no_fall_damage",
         target: NativeTarget::Ped,
-        on: (SET_PED_FALL_DAMAGE_SCALE, &[FALL_SCALE_NONE]),
-        off: (SET_PED_FALL_DAMAGE_SCALE, &[FALL_SCALE_DEFAULT]),
+        on: (SET_PED_DAMAGE_TYPE_MULTIPLIER, &[DAMAGE_FALL, F0]),
+        off: (SET_PED_DAMAGE_TYPE_MULTIPLIER, &[DAMAGE_FALL, F1]),
         keep: true,
     },
     // CptnMath's damage proofs in one switch: bullets, fire and blasts
@@ -3705,8 +3804,8 @@ static FLAGS: &[Flag] = &[
     Flag {
         id: "player.damage_proofs",
         target: NativeTarget::Ped,
-        on: (SET_ENTITY_PROOFS, &[ALL_PROOFS, 0]),
-        off: (SET_ENTITY_PROOFS, &[0, 0]),
+        on: (SET_ENTITY_PROOFS, &[ALL_PROOFS, 1]),
+        off: (SET_ENTITY_PROOFS, &[ALL_PROOFS, 0]),
         keep: true,
     },
     // CptnMath's continuous vehicle care: the kept-up calls re-run every
@@ -3786,11 +3885,12 @@ static FLAGS: &[Flag] = &[
         keep: true,
     },
     Flag {
-        id: "player.wip_regen",
-        target: NativeTarget::Player,
-        on: (SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER, &[F10]),
-        off: (SET_PLAYER_HEALTH_RECHARGE_MULTIPLIER, &[F1]),
-        keep: true,
+        id: "player.regen",
+        target: NativeTarget::Ped,
+        // Only for the menu's "is it there" check: `regen_tick` does it.
+        on: (GET_ENTITY_HEALTH, &[]),
+        off: (GET_ENTITY_HEALTH, &[]),
+        keep: false,
     },
     Flag {
         id: "vehicle.wip_tyres",
@@ -4014,6 +4114,26 @@ struct CallContext {
     rest: [u32; 22],
 }
 
+/// What a native writes through a pointer (a vector, a reference, a
+/// probe's answer): 16-byte aligned, as Kerosene aligns its own — the
+/// handler may store with aligned moves, and a plain array on the stack is
+/// only 8-byte aligned, so it faulted or not by chance.
+#[repr(C, align(16))]
+struct Out<const N: usize>([u64; N]);
+
+impl<const N: usize> std::ops::Deref for Out<N> {
+    type Target = [u64; N];
+    fn deref(&self) -> &[u64; N] {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for Out<N> {
+    fn deref_mut(&mut self) -> &mut [u64; N] {
+        &mut self.0
+    }
+}
+
 /// Argument or result slots, 16-byte aligned: a vector is four packed
 /// floats in two slots, which a handler may move with aligned loads and
 /// stores.
@@ -4052,44 +4172,6 @@ pub(super) unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
     // SAFETY: as above; the context and its slots live through the call.
     unsafe { handler(&mut context) };
     [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
-}
-
-/// A cash reward entry of the title's inventory grant request.
-#[repr(C)]
-struct CashReward {
-    hash: u32,
-    amount: f32,
-    flags: u32,
-}
-
-/// The title's inventory grant request, as its worker reads it
-/// (CptnTrainer's `RewardRequest`, 0x40 bytes).
-#[repr(C)]
-struct RewardRequest {
-    vtable: usize,
-    context: u64,
-    type_: u32,
-    flags: u32,
-    reason: u32,
-    reserved: u32,
-    capacity: u32,
-    count: u32,
-    rewards: *mut CashReward,
-    extra_capacity: u32,
-    extra_count: u32,
-    extra: *mut core::ffi::c_void,
-}
-
-/// The cash grant in flight: the player's ped reference, the inventory
-/// owner and what is left of the amount, verified against the balance
-/// each frame until it catches up.
-struct Cash {
-    ped: [u64; 2],
-    inventory: usize,
-    remaining: i64,
-    expected: i64,
-    submitted: std::time::Instant,
-    transaction: u32,
 }
 
 /// The title's weapon inventory request, as its worker reads it
@@ -4149,9 +4231,15 @@ static WEAPON_ACQ: Mutex<Option<WeaponAcq>> = Mutex::new(None);
 /// to the new one, one acquisition at a time.
 static WEAPON_CARRY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// The cash grant in flight, if any. Only the title's thread touches it
-/// (the deferred work), but the menu may ask whether one is running.
-static CASH: Mutex<Option<Cash>> = Mutex::new(None);
+/// A cash payment filed through the title, waiting for the cash getter
+/// to rise.
+struct PendingCash {
+    before: i64,
+    since: std::time::Instant,
+}
+
+/// The cash payment in flight, if any.
+static CASH: Mutex<Option<PendingCash>> = Mutex::new(None);
 
 /// A bank deposit filed through the title's transaction system,
 /// waiting for the bank getter to rise. The commit is quick but the
@@ -5152,6 +5240,10 @@ impl Game {
                 }
                 // SAFETY: as above; SET_ENTITY_INVINCIBLE with the reference's two slots and on or off.
                 unsafe { self.native(SET_ENTITY_INVINCIBLE, &[me[0], me[1], u64::from(on)]) }?;
+                // Kerosene's second half: the invincibility alone lets
+                // some damage through.
+                // SAFETY: as above; the reference and a bool.
+                let _ = unsafe { self.native(SET_ENTITY_CAN_BE_DAMAGED, &[me[0], me[1], u64::from(!on)]) };
                 Ok(format!(
                     "god mode {} (the player's reference {:#x} {:#x})",
                     if on { "on" } else { "off" },
@@ -5193,8 +5285,8 @@ impl Game {
                     };
                     *SNAP_XY.lock().unwrap_or_else(|e| e.into_inner()) = Some((to[0], to[1]));
                     let [x, y, _] = to.map(f32::to_bits);
-                    let mut ground = [0u64; 2];
-                    let mut normal = [0u64; 2];
+                    let mut ground = Out([0u64; 2]);
+                    let mut normal = Out([0u64; 2]);
                     // The spot's z is a placeholder (0): the ground is
                     // asked for from high above, or the query looks under
                     // the map and finds nothing.
@@ -5442,8 +5534,8 @@ impl Game {
                     return Err("no mission route — start a mission first".into());
                 };
                 let mut dist = u64::from((-0.001f32).to_bits());
-                let mut at = [0u64; 4];
-                let mut dir = [0u64; 4];
+                let mut at = Out([0u64; 4]);
+                let mut dir = Out([0u64; 4]);
                 // SAFETY: as above; the native writes the distance, the
                 // end point and the direction through the three pointers,
                 // each buffer 16 bytes and more.
@@ -5505,8 +5597,8 @@ impl Game {
                 }
                 // The ground at the waypoint when it answers, else the
                 // player's own height: the explosions are forgiving.
-                let mut ground = [0u64; 2];
-                let mut normal = [0u64; 2];
+                let mut ground = Out([0u64; 2]);
+                let mut normal = Out([0u64; 2]);
                 let xy = u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
                 // SAFETY: as above; the query writes two Vector3s
                 // through the two pointers, each buffer 16 bytes.
@@ -5575,11 +5667,8 @@ impl Game {
                 } else {
                     // SAFETY: forwarded from this function's contract;
                     // the camera rotation is a vector.
-                    let yaw = unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }
-                        .ok()
-                        .map(|r| f32::from_bits(r[1] as u32).to_radians())
-                        .unwrap_or(0.0);
-                    [p[0] + 50.0 * yaw.sin(), p[1] + 50.0 * yaw.cos(), p[2]]
+                    let (ahead, _) = unsafe { self.camera_level() };
+                    [p[0] + 50.0 * ahead[0], p[1] + 50.0 * ahead[1], p[2]]
                 };
                 // SAFETY: as above; the teleport's own path.
                 unsafe { self.perform(&Request::Teleport { to }, frame) }
@@ -5640,13 +5729,10 @@ impl Game {
                 };
                 // 3 m ahead, the camera's yaw — CptnMath's drop.
                 // SAFETY: as above.
-                let yaw = unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }
-                    .ok()
-                    .map(|r| f32::from_bits(r[1] as u32).to_radians())
-                    .unwrap_or(0.0);
+                let (ahead, _) = unsafe { self.camera_level() };
                 let to = [
-                    at[0] + 3.0 * yaw.sin(),
-                    at[1] + 3.0 * yaw.cos(),
+                    at[0] + 3.0 * ahead[0],
+                    at[1] + 3.0 * ahead[1],
                     at[2] + 0.5,
                 ];
                 let xy = u64::from(to[0].to_bits()) | (u64::from(to[1].to_bits()) << 32);
@@ -5873,11 +5959,11 @@ impl Game {
                             script_program(block).ok_or("the script program did not answer")?;
                         let rec = type_record(prog, MISSION_EVENT_TYPE)
                             .ok_or("no event type in this script program")?;
-                        let mut payload = [0u64; 0x1b0 / 8];
+                        let mut payload = Out([0u64; 0x1b0 / 8]);
                         payload[0] = u64::from(SKIP_STAGE);
-                        let tyo = [0u64, 0, rec as u64];
+                        let tyo = Out([0u64, 0, rec as u64]);
                         let player = ctx.native(GET_PLAYER_INDEX, &[]).map_or(0, |r| r[0]);
-                        let mut bits = 1u64 << (player & 63);
+                        let mut bits = Out([1u64 << (player & 63)]);
                         ctx.native(
                             SUBMIT_SCRIPT_EVENT,
                             &[
@@ -5987,7 +6073,7 @@ impl Game {
                             ctx.native(GUARD_TASKS_CLEAR, &[ped[0], ped[1], 0xE0D2_835F]);
                             ctx.native(GUARD_RESET, &[ped[0], ped[1], 0]);
                             ctx.native(SET_ENTITY_AS_MISSION_ENTITY, &[ped[0], ped[1], 1, 1]);
-                            let mut e = ped;
+                            let mut e = Out(ped);
                             ctx.native(
                                 DELETE_PED,
                                 &[std::ptr::from_mut(&mut e).cast::<u8>() as usize as u64],
@@ -6101,7 +6187,7 @@ impl Game {
                         ctx.native(GUARD_TASKS_CLEAR, &[ped[0], ped[1], 0xE0D2_835F]);
                         ctx.native(GUARD_RESET, &[ped[0], ped[1], 0]);
                         ctx.native(SET_ENTITY_AS_MISSION_ENTITY, &[ped[0], ped[1], 1, 1]);
-                        let mut e = ped;
+                        let mut e = Out(ped);
                         ctx.native(
                             DELETE_PED,
                             &[std::ptr::from_mut(&mut e).cast::<u8>() as usize as u64],
@@ -6436,7 +6522,14 @@ impl Game {
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(id);
                 let (hash, args) = if on { f.on } else { f.off };
-                // The player-index natives (explosive / fire ammo, regen)
+                // Explosive and incendiary rounds set nothing: `work`
+                // watches the shots and acts where they land
+                // (`shot_rounds_tick`). The unnamed setters used before
+                // did nothing that could be relied on.
+                if id == "weapons.explosive_ammo" || id == "weapons.fire_ammo" {
+                    return Ok(format!("{id} {} (per shot)", if on { "on" } else { "off" }));
+                }
+                // The player-index natives (regen)
                 // are CptnMath's: run inside a script thread with
                 // GET_PLAYER_INDEX's index — called from the main thread
                 // with another index they took the game down.
@@ -6509,6 +6602,27 @@ impl Game {
                         // SAFETY: as above; CLEAR_PLAYER_WANTED_LEVEL takes
                         // only the ped's slots.
                         let _ = unsafe { self.native_on(f.target, CLEAR_PLAYER_WANTED_LEVEL, &[]) };
+                    }
+                }
+                // Focus: chiev-vi's charge call beside the unnamed setter,
+                // for both ability types, again at every keep.
+                if id == "player.focus" && on {
+                    for kind in [0, 1] {
+                        // SAFETY: as above; (ped, type, amount, two bools).
+                        let _ = unsafe {
+                            self.native_on(f.target, VI_CHARGE_SPECIAL_ABILITY, &[kind, F1, 1, 0])
+                        };
+                    }
+                }
+                // No ragdoll: the one switch alone does not keep the ped
+                // on its feet (Kerosene's finding), so the player impact
+                // and every ragdoll cause are blocked with it.
+                if id == "player.no_ragdoll" {
+                    // SAFETY: as above; each takes the ped's slots then its own.
+                    unsafe {
+                        let _ = self.native_on(f.target, SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT, &[u64::from(!on)]);
+                        let block = if on { SET_RAGDOLL_BLOCKING_FLAGS } else { CLEAR_RAGDOLL_BLOCKING_FLAGS };
+                        let _ = self.native_on(f.target, block, &[ALL_RAGDOLL_BLOCKS]);
                     }
                 }
                 // vehicle.god marks the vehicle itself invincible and
@@ -6629,17 +6743,35 @@ impl Game {
             }
             Request::AddCash(amount) => {
                 self.ready(&[], true)?;
-                unsafe { self.start_cash(amount, frame) }
+                if !(1..=CASH_CAP).contains(&amount) {
+                    return Err(format!("cash: an amount from 1 to {CASH_CAP}"));
+                }
+                self.wallet_job("cash", move |game, wallet| {
+                    // SAFETY: the job runs in a script thread.
+                    unsafe { game.pay_now(wallet, amount) }
+                })
             }
             Request::AddCashTo(total) => {
                 self.ready(&[], true)?;
-                // SAFETY: forwarded from this function's contract.
-                unsafe { self.sync_cash(total, frame) }
+                if !(0..=CASH_CAP).contains(&total) {
+                    return Err(format!("cash: a total from 0 to {CASH_CAP}"));
+                }
+                self.wallet_job("cash", move |game, wallet| {
+                    // SAFETY: the job runs in a script thread.
+                    let before = unsafe { wallet.cash_balance() };
+                    if total <= before {
+                        return Ok(format!("already at {before} (target {total})"));
+                    }
+                    // SAFETY: as above.
+                    unsafe { game.pay_now(wallet, total - before) }
+                })
             }
             Request::SetBank(total) => {
                 self.ready(&[], true)?;
-                // SAFETY: forwarded from this function's contract.
-                unsafe { self.set_bank_to(total, frame) }
+                self.wallet_job("bank", move |game, _| {
+                    // SAFETY: the job runs in a script thread.
+                    unsafe { game.set_bank_to(total, frame) }
+                })
             }
             Request::Noclip(on) => {
                 self.ready(&[], true)?;
@@ -6704,154 +6836,78 @@ impl Game {
         }
     }
 
-    /// The player's inventory owner, from the title's own function
-    /// (CptnTrainer's `inventory`, RVA 0x02EDE700).
-    fn inventory(&self) -> Option<usize> {
-        // SAFETY: the title's function at a verified offset of this build,
-        // behind the vehguard — it takes nothing and gives the owner pointer.
-        let owner = unsafe { super::vehguard::guarded4(self.base + 0x02EDE700, 0, 0, 0, 0) } as usize;
-        mem::plausible_ptr(owner).then_some(owner)
-    }
-
-    /// The cash balance of an inventory owner (CptnTrainer's
-    /// `cash_balance`, RVA 0x00B1EF00).
-    fn cash_balance(&self, owner: usize) -> Option<i64> {
-        self.currency_balance(owner, 0x96F2DE61)
-    }
-
-    /// Any currency balance of an inventory owner: the same title
-    /// function `cash_balance` wraps, with the currency hash as the
-    /// third argument (0x545AA73A is the bank).
-    fn currency_balance(&self, owner: usize, currency: u32) -> Option<i64> {
-        // SAFETY: the title's function at a verified offset of this build,
-        // behind the vehguard; a negative result means the query failed.
-        let balance = unsafe {
-            super::vehguard::guarded4(
-                self.base + 0x00B1EF00,
-                owner as u64,
-                0x7C407083,
-                u64::from(currency),
-                0,
-            ) as i64
-        };
-        (balance >= 0).then_some(balance)
-    }
-
-    /// Writes a currency balance through the title's stat setter
-    /// (RVA 0x02EBFB70): the same descriptor table `cash_balance`
-    /// reads, op `0xF6468BC0` in the transaction dispatcher.
-    ///
-    /// NOTE: the first argument must be the *resolved* stat context
-    /// (what `0x144FA9690` produces from the inventory owner), not the
-    /// raw owner — passing the owner crashed the title. Kept for when
-    /// the resolution step is wired in.
-    #[allow(dead_code)]
-    fn set_currency(&self, owner: usize, currency: u32, value: i64) -> bool {
-        // SAFETY: the title's function at a verified offset of this build,
-        // behind the vehguard; returns whether the write was accepted.
-        unsafe {
-            super::vehguard::guarded4(
-                self.base + 0x02EBFB70,
-                owner as u64,
-                value.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32 as u64,
-                u64::from(currency),
-                0,
-            ) != 0
+    /// Posts a wallet operation to a real script thread, where the
+    /// reference mod makes the same calls. `what` names it in the log.
+    fn wallet_job(
+        &self,
+        what: &'static str,
+        job: impl FnOnce(&Game, &Wallet) -> Result<String, String> + Send + 'static,
+    ) -> Result<String, String> {
+        // The signatures first: another build never gets a job at all.
+        Wallet::checked(self.base, self.size as u32)?;
+        if !scriptthread::open() {
+            return Err(format!("{what}: the script thread is not available"));
         }
+        scriptthread::post(scriptthread::Want::Script, move |_| {
+            let Some(game) = GAME.get() else { return };
+            let done = Wallet::checked(game.base, game.size as u32)
+                .and_then(|wallet| job(game, &wallet));
+            match done {
+                Ok(line) => log(&format!("{what}: {line}")),
+                Err(why) => log(&format!("{what} not done: {why}")),
+            }
+        });
+        Ok(format!("{what} asked"))
     }
 
-    /// Grants `amount` of cash through the title's inventory reward path
-    /// (CptnTrainer's `grant_cash`, RVA 0x01BDFAB0).
-    fn grant_cash(&self, owner: usize, amount: i64, transaction: &mut u32) -> bool {
-        let mut reward = CashReward {
-            hash: 0x64C35A35,
-            amount: amount as f32,
-            flags: 0,
-        };
-        let request = RewardRequest {
-            vtable: self.base + 0x0670ED20,
-            context: 0,
-            type_: 0xBC9403C8,
-            flags: 0,
-            reason: 0xE9458527,
-            reserved: 0,
-            capacity: 1,
-            count: 1,
-            rewards: &mut reward,
-            extra_capacity: 0,
-            extra_count: 0,
-            extra: core::ptr::null_mut(),
-        };
-        // SAFETY: the title's function at a verified offset of this build,
-        // behind the vehguard; the request and its reward live through the call.
-        unsafe {
-            super::vehguard::guarded4(
-                self.base + 0x01BDFAB0,
-                owner as u64,
-                std::ptr::from_mut::<u32>(transaction) as u64,
-                std::ptr::addr_of!(request) as u64,
-                2,
-            )
-        };
-        // A failed transaction is marked with the value at this global.
-        let invalid = mem::read_u32(self.base + 0x0AB3CD80).unwrap_or(0);
-        *transaction != invalid
-    }
-
-    /// Submits the next batch of the cash grant in `cash`.
-    fn submit_cash_batch(&self, cash: &mut Cash) -> bool {
-        let Some(before) = self.cash_balance(cash.inventory) else {
-            return false;
-        };
-        let amount = cash.remaining.min(100_000);
-        if before > i64::MAX - amount {
-            return false;
-        }
-        cash.expected = before + amount;
-        if !self.grant_cash(cash.inventory, amount, &mut cash.transaction) {
-            return false;
-        }
-        cash.remaining -= amount;
-        cash.submitted = std::time::Instant::now();
-        log(&format!(
-            "cash batch {} of {} submitted (expected {})",
-            cash.transaction, amount, cash.expected
-        ));
-        true
-    }
-
-    /// Dumps the title's hash→descriptor registries into the log: the
-    /// stat table (+0xb0/+0xb8) and the reward table (+0x98/+0xa0) of
-    /// the object the lookups share, for finding the bank write path.
-    /// Entries are 0x20 bytes: hash at +0, descriptor pointer at +8.
+    /// Pays `amount` into the current character's wallet, inside a script
+    /// thread, and leaves the confirmation to [`Game::cash_tick`].
     ///
     /// # Safety
-    /// On the title's thread, from the deferred call.
-
-    /// Syncs the wallet's cash to `total`: grants only the difference
-    /// against the balance the title reports, so spending money and
-    /// asking the same figure again tops up what is missing.
-    ///
-    /// # Safety
-    /// On the title's thread, from the deferred call.
-    unsafe fn sync_cash(&self, total: i64, frame: u64) -> Result<String, String> {
-        if !(0..=10_000_000).contains(&total) {
-            return Err("cash: a total from 0 to 10000000".into());
+    /// On a title script thread.
+    unsafe fn pay_now(&self, wallet: &Wallet, amount: i64) -> Result<String, String> {
+        let mut pending = CASH.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() {
+            return Err("a cash payment is still being booked".into());
         }
-        let owner = self
-            .inventory()
-            .ok_or("the player's inventory was not found")?;
-        let before = self
-            .cash_balance(owner)
-            .ok_or("the cash balance could not be read")?;
+        // SAFETY: forwarded from this function's contract.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+        if me[0] == 0 {
+            return Err("no player reference".into());
+        }
+        // SAFETY: as above.
+        let before = unsafe { wallet.cash_balance() };
         CASH_BAL.store(before, Ordering::Relaxed);
-        let delta = total - before;
-        if delta <= 0 {
-            return Ok(format!("cash already at {before} (target {total})"));
+        let pay = amount.min(CASH_CAP - before);
+        if pay < 1 {
+            return Err(format!("the wallet is full (the game caps it at ${CASH_CAP})"));
         }
-        // SAFETY: same contract as this function's.
-        unsafe { self.start_cash(delta, frame) }
-            .map(|msg| format!("cash {before} -> {total}: {msg}"))
+        // SAFETY: as above; the reference is this frame's.
+        unsafe { wallet.pay_cash([me[0], me[1]], pay) }?;
+        *pending = Some(PendingCash {
+            before,
+            since: std::time::Instant::now(),
+        });
+        Ok(format!("payment of {pay} filed (had {before})"))
+    }
+
+    /// Reads cash and bank for the menu's rows, inside a script thread.
+    fn sample_wallet(&self) {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if !scriptthread::open() || BUSY.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        scriptthread::post(scriptthread::Want::Script, |_| {
+            if let Some(game) = GAME.get()
+                && let Ok(wallet) = Wallet::checked(game.base, game.size as u32)
+            {
+                // SAFETY: in a script thread; the getters take nothing.
+                let (cash, bank) = unsafe { (wallet.cash_balance(), wallet.bank_balance()) };
+                CASH_BAL.store(cash, Ordering::Relaxed);
+                BANK.store(bank, Ordering::Relaxed);
+            }
+            BUSY.store(false, Ordering::Relaxed);
+        });
     }
 
     /// Sets the bank balance to `total` the only way that leaves the
@@ -6944,88 +7000,37 @@ impl Game {
         }
     }
 
-    /// Reads the bank balance through the title's stat engine, then
-    /// tries the memory-scan wallet write (the ped's money struct) —
-    /// whichever the title honours shows up in the after-read. The
-    /// stat setter itself needs the resolved transaction context, not
-    /// the raw inventory owner (calling it directly crashed the title).
-    /// Starts a cash grant of `amount` through the title's inventory
-    /// reward path (the CptnTrainer approach). The first batch is
-    /// submitted now; [`Game::cash_tick`] finishes the rest.
-    /// # Safety
-    /// On the title's thread, from the deferred call.
-    unsafe fn start_cash(&self, amount: i64, _frame: u64) -> Result<String, String> {
-        if !(1..=10_000_000).contains(&amount) {
-            return Err("cash: an amount from 1 to 10000000".into());
-        }
-        // CptnTrainer's `cash_transactions_available`: the three title
-        // functions must sit inside this image before they are called.
-        if ![0x02EDE700usize, 0x00B1EF00, 0x01BDFAB0]
-            .iter()
-            .all(|&rva| (self.base..self.base + self.size).contains(&(self.base + rva)))
-        {
-            return Err("the title's cash functions were not found".into());
-        }
-        if CASH.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            return Err("a cash grant is already running".into());
-        }
-        // SAFETY: forwarded from this function's contract.
-        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
-        if me[0] == 0 {
-            return Err("no player reference".into());
-        }
-        let Some(inventory) = self.inventory() else {
-            return Err("the title's inventory owner was not found".into());
-        };
-        let mut cash = Cash {
-            ped: [me[0], me[1]],
-            inventory,
-            remaining: amount,
-            expected: 0,
-            submitted: std::time::Instant::now(),
-            transaction: 0,
-        };
-        if !self.submit_cash_batch(&mut cash) {
-            return Err("the title refused the first cash batch".into());
-        }
-        *CASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(cash);
-        Ok(format!("cash grant of {amount} started"))
-    }
-
-    /// Advances the cash grant in flight, one batch at a time.
+    /// Watches the cash payment in flight: the title books it on its own
+    /// time, the getter rising is the confirmation.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn cash_tick(&self, frame: u64) {
+        if !frame.is_multiple_of(10) {
+            return;
+        }
         let mut guard = CASH.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cash) = guard.as_mut() else { return };
-        // SAFETY: forwarded from this function's contract.
-        let same_ped = unsafe { self.native(PLAYER_PED_ID, &[]) }
-            .map(|me| me[0] == cash.ped[0] && me[1] == cash.ped[1])
-            .unwrap_or(false);
-        if !same_ped || self.inventory() != Some(cash.inventory) {
-            *guard = None;
-            log(&format!("update {frame}: cash grant interrupted"));
+        let Some(pending) = guard.as_ref() else { return };
+        let (before, late) = (pending.before, pending.since.elapsed().as_secs() >= 3);
+        drop(guard.take_if(|_| late));
+        if late {
+            log(&format!("update {frame}: cash payment unconfirmed (had {before})"));
             return;
         }
-        let Some(balance) = self.cash_balance(cash.inventory) else {
-            *guard = None;
-            log(&format!("update {frame}: cash grant interrupted"));
-            return;
-        };
-        CASH_BAL.store(balance, Ordering::Relaxed);
-        if balance == cash.expected {
-            if cash.remaining == 0 {
-                *guard = None;
-                log(&format!("update {frame}: cash grant complete"));
-            } else if !self.submit_cash_batch(cash) {
-                *guard = None;
-                log(&format!("update {frame}: cash grant failed"));
+        drop(guard);
+        scriptthread::post(scriptthread::Want::Script, move |_| {
+            let Some(game) = GAME.get() else { return };
+            let Ok(wallet) = Wallet::checked(game.base, game.size as u32) else {
+                return;
+            };
+            // SAFETY: in a script thread; the getter takes nothing.
+            let now = unsafe { wallet.cash_balance() };
+            CASH_BAL.store(now, Ordering::Relaxed);
+            let mut guard = CASH.lock().unwrap_or_else(|e| e.into_inner());
+            if now > before && guard.take().is_some() {
+                log(&format!("cash payment booked: {before} -> {now}"));
             }
-        } else if cash.submitted.elapsed().as_secs() > 10 {
-            *guard = None;
-            log(&format!("update {frame}: cash grant unconfirmed"));
-        }
+        });
     }
 
     /// The entity noclip moves: the player's vehicle when occupied, else
@@ -7145,8 +7150,9 @@ impl Game {
         let buttons = pad_guard.buttons();
         let pad = pad_guard.sticks();
         let (lx, ly, _rx, _ry, lt, rt) = pad.unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
-        let forward = (key(0x57) - key(0x53) + ly).clamp(-1.0, 1.0); // W - S, stick up
-        let side = (key(0x44) - key(0x41) + lx).clamp(-1.0, 1.0); // D - A, stick right
+        let [kf, kb, kl, kr] = crate::knobs::move_keys().map(i32::from);
+        let forward = (key(kf) - key(kb) + ly).clamp(-1.0, 1.0); // W / Z - S, stick up
+        let side = (key(kr) - key(kl) + lx).clamp(-1.0, 1.0); // D - A / Q, stick right
         let up = (key(0x20) - key(0x11) + rt - lt).clamp(-1.0, 1.0); // Space - Ctrl, RT - LT
         let length = (forward * forward + side * side + up * up).sqrt();
         // The fly spot is ours, not the game's: physics contact can
@@ -7197,10 +7203,10 @@ impl Game {
                 1.0
             };
             let step = speed * elapsed * boost / length;
-            let (yaw, pitch) = (rotation[2], rotation[0]);
-            to[0] += (-yaw.sin() * pitch.cos() * forward + yaw.cos() * side) * step;
-            to[1] += (yaw.cos() * pitch.cos() * forward + yaw.sin() * side) * step;
-            to[2] += (pitch.sin() * forward + up) * step;
+            let (f3, r3) = flight_axes(rotation);
+            to[0] += (f3[0] * forward + r3[0] * side) * step;
+            to[1] += (f3[1] * forward + r3[1] * side) * step;
+            to[2] += (f3[2] * forward + up) * step;
         }
         let [x, y, z] = to.map(f32::to_bits);
         let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
@@ -7263,10 +7269,12 @@ impl Game {
         }?;
         for kind in [0xE118_B47Eu32, 0x87F4_1B44u32] {
             // StatId { kind, item, scope, index = -1 } as two slots.
-            let id = [
+            // 16-byte aligned, as every block a native reads through a
+            // pointer (see `Out`).
+            let id = Out([
                 u64::from(kind) | u64::from(ATTRIBUTE_ITEMS[attribute]) << 32,
                 u64::from(SCOPES[character]) | 0xFFFF_FFFF_0000_0000,
-            ];
+            ]);
             let ptr = std::ptr::from_ref(&id).cast::<u8>() as usize as u64;
             // SAFETY: as above; stat_set takes the id's pointer and the value.
             let out = unsafe { self.native(STAT_SET, &[ptr, value]) }?;
@@ -7357,6 +7365,14 @@ impl Game {
         let object = self
             .relationship_object()
             .ok_or("the relationship object was not found")?;
+        // Already there (the pin's keeper asks every half minute): the
+        // object is left alone.
+        // SAFETY: forwarded from this function's contract.
+        if unsafe { self.native(RELATION_GET, &[]) }
+            .is_ok_and(|out| (f32::from_bits(out[0] as u32) - points as f32).abs() < 0.5)
+        {
+            return Ok(format!("relationship already {points}"));
+        }
         if !unsafe { self.submit_relationship(points, object) } {
             return Err("the relationship points were refused".into());
         }
@@ -7690,40 +7706,29 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     }
     let menu_open = crate::is_open();
     let key = |vk: i32| -> f32 {
-        // SAFETY: a Win32 call with no safety requirements.
-        if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) } as u16
-            & 0x8000
-            != 0
-        {
+        if u8::try_from(vk).is_ok_and(key_is_down) {
             1.0
         } else {
             0.0
         }
     };
-    let (pitch, _, yaw) = (
-        rotation[0].to_radians(),
-        rotation[1].to_radians(),
-        rotation[2].to_radians(),
-    );
-    let (fwd, right, up) = if menu_open {
-        (0.0, 0.0, 0.0)
+    let [kf, kb, kl, kr] = crate::knobs::move_keys().map(i32::from);
+    let (fwd, right, up, pad_fast) = if menu_open {
+        (0.0, 0.0, 0.0, false)
     } else {
+        let (pf, ps, pu, fast) = pad_flight();
         (
-            key(0x57) - key(0x53),
-            key(0x44) - key(0x41),
-            key(0x20) - key(0x11),
+            (key(kf) - key(kb) + pf).clamp(-1.0, 1.0),
+            (key(kr) - key(kl) + ps).clamp(-1.0, 1.0),
+            (key(0x20) - key(0x11) + pu).clamp(-1.0, 1.0),
+            fast,
         )
     };
     let step = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
         * 4.0
         * dt
-        * if key(0x10) != 0.0 { 3.0 } else { 1.0 };
-    let f3 = [
-        yaw.sin() * pitch.cos(),
-        yaw.cos() * pitch.cos(),
-        pitch.sin(),
-    ];
-    let r3 = [yaw.cos(), -yaw.sin(), 0.0];
+        * if pad_fast || key(0x10) != 0.0 { 3.0 } else { 1.0 };
+    let (f3, r3) = flight_axes(rotation);
     for i in 0..3 {
         at.0[i] += step * (f3[i] * fwd + r3[i] * right + if i == 2 { up } else { 0.0 });
     }
@@ -7951,24 +7956,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 0.0
             }
         };
-        let (pitch, _, yaw) = (
-            rotation[0].to_radians(),
-            rotation[1].to_radians(),
-            rotation[2].to_radians(),
-        );
-        let (fwd, right, up) = (
-            key(0x57) - key(0x53),
-            key(0x44) - key(0x41),
-            key(0x20) - key(0x11),
-        );
+        let [kf, kb, kl, kr] = crate::knobs::move_keys().map(i32::from);
+        let (pf, ps, pu, pfast) = pad_flight();
+        let fwd = (key(kf) - key(kb) + pf).clamp(-1.0, 1.0);
+        let right = (key(kr) - key(kl) + ps).clamp(-1.0, 1.0);
+        let up = (key(0x20) - key(0x11) + pu).clamp(-1.0, 1.0);
         let speed = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
-            * if key(0x10) != 0.0 { 3.0 } else { 1.0 };
-        let f3 = [
-            yaw.sin() * pitch.cos(),
-            yaw.cos() * pitch.cos(),
-            pitch.sin(),
-        ];
-        let r3 = [yaw.cos(), -yaw.sin(), 0.0];
+            * if pfast || key(0x10) != 0.0 { 3.0 } else { 1.0 };
+        let (f3, r3) = flight_axes(rotation);
         let v: [f32; 3] = std::array::from_fn(|i| {
             speed * (f3[i] * fwd + r3[i] * right + if i == 2 { up } else { 0.0 })
         });
@@ -7977,7 +7972,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let _ = unsafe {
                 self.native(
                     SET_ENTITY_HEADING,
-                    &[me[0], me[1], u64::from(yaw.to_degrees().to_bits())],
+                    &[me[0], me[1], u64::from(rotation[2].to_bits())],
                 )
             };
         }
@@ -8195,7 +8190,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                                 &[ped[0], ped[1], 1, 1],
                                             )
                                         };
-                                        let mut failed = ped;
+                                        let mut failed = Out(ped);
                                         let _ = unsafe {
                                             self.native(
                                                 DELETE_PED,
@@ -8568,8 +8563,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     // Rotations are radians on this build (the spooner's notes).
                     let heading = a + std::f32::consts::FRAC_PI_2;
                     let xy0 = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
-                    let mut ground = [0u64; 2];
-                    let mut normal = [0u64; 2];
+                    let mut ground = Out([0u64; 2]);
+                    let mut normal = Out([0u64; 2]);
                     let hit = ctx.native(
                         GET_GROUND_Z_AND_NORMAL,
                         &[
@@ -8703,7 +8698,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         let _ = unsafe { self.native(TASK_STAND_STILL, &[ped[0], ped[1], 0xffff_ffff]) };
         // SAFETY: as above.
         let _ = unsafe { self.native(0xF043_FD10_68E2_C789, &[ped[0], ped[1], 1]) };
-        let mut gone = ped;
+        let mut gone = Out(ped);
         // SAFETY: as above; the native takes the guid by pointer.
         let _ = unsafe {
             self.native(
@@ -8746,7 +8741,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         };
         // SAFETY: as above.
         let _ = unsafe { self.native(0xF043_FD10_68E2_C789, &[ped[0], ped[1], 1]) };
-        let mut gone = ped;
+        let mut gone = Out(ped);
         // SAFETY: as above; the native takes the guid by pointer.
         let _ = unsafe {
             self.native(
@@ -8840,7 +8835,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // CptnMath's let-go: the ped is the world's now, the title
         // cleans it up when it is far.
-        let mut gone = ped;
+        let mut gone = Out(ped);
         // SAFETY: as above; the native takes the guid by pointer.
         let _ = unsafe {
             self.native(
@@ -9114,7 +9109,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 } else if protagonist {
                     let _ = self.native(CLEAR_PED_TASKS, &[me[0], me[1], 1, 0]);
                     let _ = self.native(SET_ENTITY_AS_MISSION_ENTITY, &[me[0], me[1], 1, 1]);
-                    let mut e = me;
+                    let mut e = Out(me);
                     let _ = self.native(
                         DELETE_PED,
                         &[std::ptr::from_mut(&mut e).cast::<u8>() as usize as u64],
@@ -9429,216 +9424,125 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         out
     }
 
-    /// grid position is the centre; the vehicle pool gives up to 30
-    /// ambient cars and the ped pool up to 10 ambient peds inside the
-    /// radius — same +0xE8 nibble filter, same script-owner and
-    /// non-random-occupant checks, same delete functions. No native
-    /// is called per entity: positions come from the sector grid.
+    /// Removes the people and vehicles around the player, with natives
+    /// alone and inside a script thread (Kerosene's way). The sweep used
+    /// the title's internal delete functions, which nothing guards on this
+    /// runtime: one entity they did not take was a crash.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn clear_area(&self) -> Result<String, String> {
-        let radius = f32::from_bits(CLEAR_RADIUS.load(Ordering::Relaxed) as u32);
-        let r2 = radius * radius;
-        // The local ped's entity pointer — the table's `[addr_local_ped]`
-        // dereference — and its grid position as the centre.
-        let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
-            .filter(|&p| mem::plausible_ptr(p as usize))
-            .ok_or("no local ped pointer")? as usize;
-        let Some([x, y, z]) = self.entity_pos(ped_ptr) else {
-            return Err("the local ped has no position".into());
-        };
-        // The car the player sits in keeps its guid for the skip; the
-        // ped's own natives answer it (best effort: no vehicle, no skip).
-        let mut skip = [0u64; 2];
-        // SAFETY: forwarded from this function's contract.
-        if let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
-            && me[0] != 0
-            // SAFETY: as above; GET_VEHICLE_PED_IS_IN takes the ped's
-            // reference and a flag.
-            && let Ok(v) = unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }
-            && v[0] != 0
-        {
-            skip = [v[0], v[1]];
+        if !scriptthread::open() {
+            return Err("the game's scripts are not running yet".into());
         }
-        // The table's own functions, at their table offsets — each is
-        // only called when its address lands inside the image.
-        let in_image = |rva: usize| {
-            let at = self.base + rva;
-            at >= self.base && at < self.base + self.size
+        static QUEUED: AtomicBool = AtomicBool::new(false);
+        let radius = f32::from_bits(CLEAR_RADIUS.load(Ordering::Relaxed) as u32);
+        if !QUEUED.swap(true, Ordering::Relaxed) {
+            scriptthread::post(scriptthread::Want::Script, move |_| {
+                QUEUED.store(false, Ordering::Relaxed);
+                if let Some(game) = GAME.get() {
+                    // SAFETY: inside a script thread, the natives' own place.
+                    unsafe { game.clear_area_job(radius) };
+                }
+            });
+        }
+        Ok(format!("clearing the area within {radius:.0} m"))
+    }
+
+    /// The sweep itself: up to 20 vehicles, then up to 30 people a pass.
+    /// Mission and script-owned entities stay (CptnMath's ambient filter),
+    /// as do the player, their vehicle, the one they last drove, anyone
+    /// riding in those, and the bodyguards.
+    ///
+    /// # Safety
+    /// Inside a script thread.
+    unsafe fn clear_area_job(&self, radius: f32) {
+        if quit_requested() {
+            return;
+        }
+        let Some(ped_ptr) = mem::read_u64(self.base + LOCAL_PED_RVA)
+            .filter(|&p| mem::plausible_ptr(p as usize))
+            .map(|p| p as usize)
+        else {
+            return;
         };
-        // The addresses alone: every call goes through the vehguard,
-        // the title's own delete paths faulting on the port's entities
-        // was the sweep's crash.
-        let owner: Option<usize> =
-            in_image(ENT_SCRIPT_OWNER_RVA).then(|| self.base + ENT_SCRIPT_OWNER_RVA);
-        let nonrand: Option<usize> = in_image(VEH_NONRAND_OCC_RVA).then(|| self.base + VEH_NONRAND_OCC_RVA);
-        let veh_delete: Option<usize> = in_image(VEH_DELETE_RVA).then(|| self.base + VEH_DELETE_RVA);
-        let can_delete: Option<usize> = in_image(PED_CAN_DELETE_RVA).then(|| self.base + PED_CAN_DELETE_RVA);
-        let ped_delete: Option<usize> = in_image(PED_DELETE_RVA).then(|| self.base + PED_DELETE_RVA);
-        const MASK: u32 = 0x1FFFF;
-        // The rejection counts per gate, logged at the end: a sweep that
-        // deletes nothing says exactly which filter ate every entity.
-        let mut gate_flags = 0u32;
-        let mut gate_owner = 0u32;
-        let mut gate_candel = 0u32;
-        let mut gate_seen = 0u32;
-        let sweep = |rva: usize,
-                     max: u32,
-                     is_vehicle: bool,
-                     gate_flags: &mut u32,
-                     gate_owner: &mut u32,
-                     gate_candel: &mut u32,
-                     gate_seen: &mut u32|
-         -> u32 {
+        let Some(at) = self.entity_pos(ped_ptr) else {
+            return;
+        };
+        // SAFETY (every native below): forwarded from this function's
+        // contract; references are the title's own.
+        let Ok(me) = (unsafe { self.native(PLAYER_PED_ID, &[]) }) else {
+            return;
+        };
+        let me = [me[0], me[1]];
+        let vehicle_of = |ped: [u64; 2]| {
+            unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[ped[0], ped[1], 0]) }
+                .ok()
+                .filter(|v| v[0] != 0)
+                .map(|v| [v[0], v[1]])
+        };
+        let mine = vehicle_of(me);
+        let last = unsafe { self.native(GET_PLAYERS_LAST_VEHICLE, &[]) }
+            .ok()
+            .filter(|v| v[0] != 0)
+            .map(|v| [v[0], v[1]]);
+        let guards = GUARDS_LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut removed = [0u32; 2];
+        for (kind, rva, max) in [(0, VEHICLE_POOL_RVA, 20), (1, PED_POOL_RVA, 30)] {
             let Some((storage, stride, slots_addr, capacity)) = self.pool_at(rva) else {
-                return 0;
+                continue;
             };
             let Some(slots) = self.pool_slots(capacity, slots_addr) else {
-                return 0;
+                continue;
             };
-            let mut done = 0u32;
             for (i, &slot) in slots.iter().enumerate() {
-                if done >= max {
+                if removed[kind] >= max {
                     break;
                 }
-                if (slot & MASK) != MASK {
+                if (slot & 0x1FFFF) != 0x1FFFF {
                     continue;
                 }
                 let entity = storage + i * stride as usize;
-                // CptnMath's ambient filter: +0xE8 bits 18-21 in
-                // 1..=5 — script-owned or mission entities stay.
-                let Some(flags) = mem::read_u32(entity + 0xE8) else {
-                    continue;
-                };
-                if !((1..=5).contains(&((flags >> 18) & 0xF))) {
-                    *gate_flags += 1;
-                    continue;
-                }
-                *gate_seen += 1;
                 if entity == ped_ptr {
                     continue;
                 }
-                let Some([vx, vy, vz]) = self.entity_pos(entity) else {
+                let ambient = mem::read_u32(entity + 0xE8)
+                    .is_some_and(|flags| (1..=5).contains(&((flags >> 18) & 0xF)));
+                if !ambient {
+                    continue;
+                }
+                let Some(pos) = self.entity_pos(entity) else {
                     continue;
                 };
-                let dx = vx - x;
-                let dy = vy - y;
-                let dz = vz - z;
-                if dx * dx + dy * dy + dz * dz > r2 {
+                let d = sub3(pos, at);
+                // The slot must still hold what it held: an entity gone
+                // since the list was read is not looked up.
+                if dot3(d, d) > radius * radius || mem::read_u32(slots_addr + i * 4) != Some(slot) {
                     continue;
                 }
-                // The slot must still hold the same value before the
-                // entity is used.
-                if mem::read_u32(slots_addr + i * 4) != Some(slot) {
+                let h = unsafe { self.entity_guid(entity) };
+                if h[0] == 0 || h == me || guards.contains(&h) {
                     continue;
                 }
-                // No script owner, and for vehicles no non-random
-                // occupancy — the table's two guards.
-                if let Some(f) = owner
-                    // SAFETY: the title's own function on a live pool
-                    // entity that passed every check above, behind the vehguard.
-                    && unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) } != 0
-                {
-                    *gate_owner += 1;
+                if Some(h) == mine || Some(h) == last {
                     continue;
                 }
-                if is_vehicle
-                    && let (Some(f), Some(slot_id)) = (nonrand, mem::read_u32(entity + 0x9C))
-                    // SAFETY: as above; the occupancy word's reader.
-                    && (unsafe { super::vehguard::guarded4(f, u64::from(slot_id), 0, 0, 0) } & 0xFF) != 0
-                {
+                if kind == 1 && vehicle_of(h).is_some_and(|v| Some(v) == mine || Some(v) == last) {
                     continue;
                 }
-                if is_vehicle {
-                    // The player's own car is found by guid — the one
-                    // native pair it takes, only for survivors.
-                    if skip[0] != 0 {
-                        // SAFETY: as above; the guid call on a live
-                        // pool entity.
-                        let guid = unsafe { self.entity_guid(entity) };
-                        if guid == skip {
-                            continue;
-                        }
-                    }
-                    if let Some(f) = veh_delete {
-                        // SAFETY: as above, behind the vehguard; the
-                        // table's delete(entity, 0).
-                        unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) };
-                        done += 1;
-                    }
-                } else {
-                    // CptnMath's smart sweep: our own bodyguards are
-                    // spared — the conversion made them mission-free,
-                    // so the table's own filters would not save them.
-                    {
-                        let guards = GUARDS_LIST.lock().unwrap_or_else(|e| e.into_inner());
-                        if !guards.is_empty() {
-                            // SAFETY: as above; the guid call on a live
-                            // pool entity.
-                            let guid = unsafe { self.entity_guid(entity) };
-                            if guards.contains(&guid) {
-                                continue;
-                            }
-                        }
-                    }
-                    let ok = match can_delete {
-                        Some(f) => {
-                            // SAFETY: as above, behind the vehguard; the
-                            // table's can_delete(entity, 0, 0, 0, 0, 0, 0).
-                            (unsafe {
-                                super::vehguard::guarded10(f, entity as u64, 0, 0, 0, [0; 6])
-                            } & 0xFF) != 0
-                        }
-                        None => true,
-                    };
-                    if !ok {
-                        *gate_candel += 1;
-                        continue;
-                    }
-                    if let Some(f) = ped_delete {
-                        // SAFETY: as above, behind the vehguard; the
-                        // table's delete(entity, 0).
-                        unsafe { super::vehguard::guarded4(f, entity as u64, 0, 0, 0) };
-                        done += 1;
-                    }
+                let _ = unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[h[0], h[1], 1, 1]) };
+                let mut gone = Out(h);
+                if unsafe { self.native(DELETE_ENTITY_NATIVE, &[gone.as_mut_ptr() as u64, 0]) }.is_ok() {
+                    removed[kind] += 1;
                 }
             }
-            done
-        };
-        let vehicles = sweep(
-            VEHICLE_POOL_RVA,
-            30,
-            true,
-            &mut gate_flags,
-            &mut gate_owner,
-            &mut gate_candel,
-            &mut gate_seen,
-        );
-        let peds = sweep(
-            PED_POOL_RVA,
-            10,
-            false,
-            &mut gate_flags,
-            &mut gate_owner,
-            &mut gate_candel,
-            &mut gate_seen,
-        );
-        // The table never calls CLEAR_AREA — kept as a best-effort
-        // extra only (it may not even be registered on this build).
-        let xy = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
-        let _ = unsafe {
-            self.native(
-                CLEAR_AREA,
-                &[xy, u64::from(z.to_bits()), u64::from(radius.to_bits()), 0],
-            )
-        };
-        log(&format!(
-            "clear area: {vehicles} vehicles, {peds} peds deleted within {radius:.0} m (past flags {gate_seen}, dropped: flags {gate_flags}, owner {gate_owner}, can-delete {gate_candel})"
-        ));
-        Ok(format!(
-            "cleared the area within {radius:.0} m ({vehicles} vehicles, {peds} peds)"
-        ))
+        }
+        if removed != [0, 0] {
+            log(&format!(
+                "clear area: {} vehicles, {} peds removed within {radius:.0} m",
+                removed[0], removed[1]
+            ));
+        }
     }
 
     /// The weapon damage multiplier's kept-up state (the CE table's):
@@ -9791,6 +9695,22 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
+    /// Where the camera faces on the ground (a unit vector), and its
+    /// right. North when the rotation cannot be read.
+    ///
+    /// # Safety
+    /// On a title thread, as the natives ask.
+    unsafe fn camera_level(&self) -> ([f32; 2], [f32; 2]) {
+        // SAFETY: forwarded from this function's contract.
+        let yaw = unsafe { self.native(GET_GAMEPLAY_CAM_ROT, &[2]) }
+            .ok()
+            .map(|r| f32::from_bits(r[1] as u32))
+            .filter(|y| y.is_finite())
+            .unwrap_or(0.0);
+        let (_, right) = flight_axes([0.0, 0.0, yaw]);
+        ([-right[1], right[0]], [right[0], right[1]])
+    }
+
     /// The camera's position and look direction (rotation order as the
     /// title renders it).
     unsafe fn sbx_cam(&self) -> Option<([f32; 3], [f32; 3])> {
@@ -9910,10 +9830,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // Four cells each, generously: the writes' exact cell count is
         // not proven, and a short buffer would be stack corruption.
-        let mut hit = [0u64; 4];
-        let mut end = [0u64; 4];
-        let mut normal = [0u64; 4];
-        let mut ent = [0u64; 4];
+        let mut hit = Out([0u64; 4]);
+        let mut end = Out([0u64; 4]);
+        let mut normal = Out([0u64; 4]);
+        let mut ent = Out([0u64; 4]);
         // SAFETY: the four buffers live until the synchronous call
         // returns; the native writes them through the passed pointers.
         let st = unsafe {
@@ -10264,213 +10184,6 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
-    /// The paint catalog's builder: a few hundred native probes a
-    /// frame until every candidate answered — the game's own RGB
-    /// reader, the slot native beside it (Kerosene's exact method).
-    #[allow(unused_unsafe)]
-    unsafe fn vshop_paint_tick(&self) {
-        // SAFETY: the whole body runs on the game's script thread with
-        // the natives and the pools as the ticks above use them; the
-        // per-call contracts are the comments inside.
-        unsafe {
-            let state = VSHOP_PAINT_STATE.load(Ordering::Relaxed);
-            if state == 0 {
-                // The probe is off on this runtime: a thousand rapid-fire
-                // colour-reader natives on the port's translated item
-                // database killed the game within frames of the first
-                // pass, every session, guard or no guard — the failures
-                // are not clean faults the vehguard can catch but the
-                // runtime's own state breaking under the hammering.
-                // The picker keeps what it can do without the catalog.
-                if crate::vehshop::OPENED.load(Ordering::Relaxed) {
-                    VSHOP_PAINT_STATE.store((-1i64) as u64, Ordering::Relaxed);
-                    log("mod shop: the paint probe is off on this runtime — RGB matching unavailable");
-                    return;
-                }
-                return;
-                #[allow(unreachable_code)]
-                // Start: the candidates are the catalog's paint-slotted
-                // items plus whatever the trait table calls a paint.
-                VSHOP_PAINT_STATE.store(1, Ordering::Relaxed);
-                let cat = unsafe { self.vshop_catalog() };
-                if cat.is_empty() {
-                    VSHOP_PAINT_STATE.store((-1i64) as u64, Ordering::Relaxed);
-                    log("mod shop: the item catalog does not read: no paint matching");
-                    return;
-                }
-                let mut hashes = Vec::new();
-                for c in &cat {
-                    if crate::game::vehmods::is_paint_slot(c.slot) {
-                        hashes.push(c.hash);
-                    }
-                }
-                log(&format!("mod shop: paint catalog: {} candidates to probe", hashes.len()));
-                let mut p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
-                p.0 = hashes;
-                p.1 = 0;
-            } else if state == 1 {
-                let mut p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
-                let mut n = 0;
-                while n < 200 && p.1 < p.0.len() {
-                    let hash = p.0[p.1];
-                    p.1 += 1;
-                    n += 1;
-                    // The game's own colour reader: (item, &r, &g, &b) —
-                    // false means no colour, not a purchasable paint.
-                    let mut r = 0u64;
-                    let mut g = 0u64;
-                    let mut b = 0u64;
-                    // SAFETY: as above; the three buffers outlive the call.
-                    let ok = unsafe {
-                        self.native(
-                            crate::game::vehmods::PAINT_RGB_NATIVE,
-                            &[
-                                u64::from(hash),
-                                &mut r as *mut u64 as u64,
-                                &mut g as *mut u64 as u64,
-                                &mut b as *mut u64 as u64,
-                            ],
-                        )
-                    };
-                    if ok.map(|res| res[0] & 0xFF).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    // SAFETY: as above.
-                    let slot = unsafe {
-                        self.native(crate::game::vehmods::MOD_ITEM_SLOT_NATIVE, &[u64::from(hash)])
-                    }
-                    .map(|res| res[0] as u32)
-                    .unwrap_or(0);
-                    if !crate::game::vehmods::is_paint_slot(slot) {
-                        continue;
-                    }
-                    let byte = |v: u64| -> u8 { (v as i64).clamp(0, 255) as u8 };
-                    p.2.push((hash, slot, byte(r), byte(g), byte(b)));
-                }
-                if p.1 >= p.0.len() {
-                    let count = p.2.len();
-                    VSHOP_PAINT_STATE.store(2, Ordering::Relaxed);
-                    log(&format!("mod shop: paint catalog ready — {count} paints"));
-                    crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
-                }
-            }
-    
-        }
-    }
-
-    /// The nearest paint in a slot to an RGB (the catalog's exact
-    /// distance: the sum of squared channels).
-    fn vshop_nearest_paint(&self, slot: u32, r: u8, g: u8, b: u8) -> Option<(u32, u8, u8, u8)> {
-        let p = VSHOP_PAINTS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut best: Option<(u32, u8, u8, u8)> = None;
-        let mut bestd = i64::MAX;
-        for &(hash, sl, pr, pg, pb) in p.2.iter() {
-            if sl != slot {
-                continue;
-            }
-            let (dr, dg, db) = ((pr as i64) - (r as i64), (pg as i64) - (g as i64), (pb as i64) - (b as i64));
-            let d = dr * dr + dg * dg + db * db;
-            if d < bestd {
-                bestd = d;
-                best = Some((hash, pr, pg, pb));
-                if d == 0 {
-                    break;
-                }
-            }
-        }
-        best
-    }
-
-    /// The custom paint application: both slots, live on every slider
-    /// move. The car's own paint is remembered the first time, so
-    /// Restore puts it back (Kerosene's exact semantics, the secondary
-    /// falling back to its alternative slot).
-    #[allow(unused_unsafe)]
-    unsafe fn vshop_paint_apply(&self, frame: u64) {
-        // SAFETY: the whole body runs on the game's script thread with
-        // the natives and the pools as the ticks above use them; the
-        // per-call contracts are the comments inside.
-        unsafe {
-            if VSHOP_PAINT_STATE.load(Ordering::Relaxed) != 2 {
-                log("mod shop: the paint catalog is still being read — a moment");
-                return;
-            }
-            let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
-                return;
-            };
-            // The original, once per car.
-            {
-                let mut orig = PAINT_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
-                if orig.0 != veh || !orig.2 {
-                    let mut items = [0u32; 4];
-                    let slots = [
-                        crate::game::vehmods::SLOT_PRIMARY,
-                        crate::game::vehmods::SLOT_SECONDARY,
-                        crate::game::vehmods::SLOT_THIRD,
-                        crate::game::vehmods::SLOT_SECONDARY_ALT,
-                    ];
-                    for (i, sl) in slots.iter().enumerate() {
-                        items[i] = self
-                            .native(VSHOP_GET_SLOT, &[veh[0], veh[1], u64::from(*sl)])
-                            .ok()
-                            .map(|r| r[0] as u32)
-                            .filter(|&v| v != *sl)
-                            .unwrap_or(0);
-                    }
-                    *orig = (veh, items, true);
-                }
-            }
-            let rgb: Vec<u8> = crate::vehshop::PAINT_CHANNELS
-                .iter()
-                .map(|a| a.load(Ordering::Relaxed).min(255) as u8)
-                .collect();
-            // Primary in PAINT1, secondary in PAINT2 with its alternative
-            // as the fallback (the car decides which it wears).
-            let jobs = [
-                (crate::game::vehmods::SLOT_PRIMARY, rgb[0], rgb[1], rgb[2]),
-                (crate::game::vehmods::SLOT_SECONDARY, rgb[3], rgb[4], rgb[5]),
-            ];
-            for (slot, r, g, b) in jobs {
-                let Some((hash, ..)) = self.vshop_nearest_paint(slot, r, g, b).or_else(|| {
-                    if slot == crate::game::vehmods::SLOT_SECONDARY {
-                        self.vshop_nearest_paint(crate::game::vehmods::SLOT_SECONDARY_ALT, r, g, b)
-                    } else {
-                        None
-                    }
-                }) else {
-                    continue;
-                };
-                unsafe { self.vshop_fit(slot, hash, frame) };
-            }
-    
-        }
-    }
-
-    /// Restore the car's own paint, exactly as remembered.
-    #[allow(unused_unsafe)]
-    unsafe fn vshop_paint_restore(&self, frame: u64) {
-        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
-            return;
-        };
-        let orig = *PAINT_ORIGINAL.lock().unwrap_or_else(|e| e.into_inner());
-        if orig.0 != veh || !orig.2 {
-            log("mod shop: no paint remembered for this car");
-            return;
-        }
-        let slots = [
-            crate::game::vehmods::SLOT_PRIMARY,
-            crate::game::vehmods::SLOT_SECONDARY,
-            crate::game::vehmods::SLOT_THIRD,
-            crate::game::vehmods::SLOT_SECONDARY_ALT,
-        ];
-        for (i, sl) in slots.iter().enumerate() {
-            if orig.1[i] != 0 {
-                unsafe { self.vshop_fit(*sl, orig.1[i], frame) };
-            }
-        }
-        log("mod shop: the car's own paint is back");
-    }
-
     /// The spooner's object creation, posted to the script thread
     /// whose program owns the object task type — the ped machine's
     /// exact shape, Kyuhl's cells over it: the key, the position
@@ -10745,6 +10458,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     }
 
     fn post_object_spawn(&self, key: u64, pos: [f32; 3], frame: u64, kind: u8) {
+        let spec =
+            ObjSpec { key, pos, rot: [0.0; 3], frozen: false, collision: true, record: false };
+        self.post_object_spawn_spec(spec, frame, kind);
+    }
+
+    fn post_object_spawn_spec(&self, spec: ObjSpec, frame: u64, kind: u8) {
+        let ObjSpec { key, pos, .. } = spec;
         if !valid_pos(pos) {
             log(&format!(
                 "create: an object spawn was dropped — the position is not finite or out of the world ({:.1}, {:.1}, {:.1})",
@@ -10752,6 +10472,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             ));
             return;
         }
+        log(&format!(
+            "spooner: spawn {key:x} asked at ({:.1}, {:.1}, {:.1})",
+            pos[0], pos[1], pos[2]
+        ));
         let (tx, rx) = std::sync::mpsc::channel();
         scriptthread::post(Want::OwnsType(OBJECT_TASK), move |ctx| {
             let result = (|| {
@@ -10778,9 +10502,11 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     0,
                     u64::from(token),
                 ];
+                log("spooner: calling the object create");
                 let ret = ctx
                     .native(CREATE_OBJECT, &cells)
                     .ok_or("the object create is not bound here".to_string())?;
+                log("spooner: the create returned, holding its task");
                 let task = ret[0] as usize;
                 if task == 0 || mem::read_u64(task).is_none() {
                     return Err("the object create gave no task".to_string());
@@ -10803,6 +10529,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 if holder[0] as u32 == 0 {
                     return Err("could not hold the object task".to_string());
                 }
+                log("spooner: task held, waiting for the object");
                 let thread = ctx
                     .native(GET_ID_OF_THIS_THREAD, &[])
                     .map(|r| r[0] as u32)
@@ -10817,6 +10544,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             .push(ObjSpawnJob {
                 state: SpawnState::Submitting(rx),
                 frame0: frame,
+                spec,
                 kind,
             });
     }
@@ -10836,15 +10564,17 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         let mut keep = Vec::new();
         for job in std::mem::take(&mut *jobs) {
-            let ObjSpawnJob { state, frame0, kind } = job;
+            let ObjSpawnJob { state, frame0, spec, kind } = job;
             if frame.wrapping_sub(frame0) > 300 {
                 log("spooner: an object spawn timed out (300 frames)");
+                crate::spooner::status("Spawn timed out.");
                 continue;
             }
             match state {
                 SpawnState::Submitting(rx) => match rx.try_recv() {
                     Ok(Ok((holder, thread))) => {
                         keep.push(ObjSpawnJob {
+                            spec,
                             state: SpawnState::Polling {
                                 holder,
                                 thread,
@@ -10854,9 +10584,13 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                             kind,
                         });
                     }
-                    Ok(Err(e)) => log(&format!("spooner: {e}")),
+                    Ok(Err(e)) => {
+                        log(&format!("spooner: {e}"));
+                        crate::spooner::note(format!("{}: {e}", crate::lang::tr("Spawn failed")));
+                    }
                     Err(TryRecvError::Empty) => {
                         keep.push(ObjSpawnJob {
+                            spec,
                             state: SpawnState::Submitting(rx),
                             frame0,
                             kind,
@@ -10888,6 +10622,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     if let Some((err, obj)) = landed {
                         if err != 0 || obj[0] == 0 {
                             log(&format!("spooner: the title refused the object (error {err:#x})"));
+                            crate::spooner::status("The game refused this object.");
                         } else {
                             // The async create leaves it hidden until a
                             // script shows it; made a mission entity it
@@ -10910,11 +10645,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                                     unsafe { self.spooner_delete(old) };
                                 }
                             } else {
-                                SPOONED_OBJECTS
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push((obj, false));
-                                self.spooner_publish();
+                                // SAFETY: as above.
+                                unsafe { self.editor_landed(obj, spec) };
                             }
                             log("spooner: the object is in the world");
                         }
@@ -10965,6 +10697,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         waiting = Some(rx);
                     }
                     keep.push(ObjSpawnJob {
+                        spec,
                         state: SpawnState::Polling {
                             holder,
                             thread,
@@ -10979,16 +10712,33 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         *jobs = keep;
     }
 
-    /// Publishes what the spooner's pages show: how many stand, a
-    /// last one to adjust, its frozen flag. What no longer exists is
-    /// pruned — the world clears things on its own sometimes.
-    fn spooner_publish(&self) {
-        let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut shared = crate::spooner::SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        shared.count = list.len();
-        shared.has_last = !list.is_empty();
-        shared.frozen = list.last().map(|(_, f)| *f).unwrap_or(false);
-        crate::spooner::DIRTY.store(true, Ordering::Relaxed);
+    /// A new object of the editor's: set as asked and listed.
+    unsafe fn editor_landed(&self, obj: [u64; 2], spec: ObjSpec) {
+        // SAFETY: forwarded from the poll's contract.
+        unsafe {
+            if spec.rot != [0.0; 3] {
+                self.spooner_set_rot(obj, spec.rot);
+            }
+            if !spec.collision {
+                let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
+            }
+            if spec.frozen {
+                let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+            }
+        }
+        SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).push(Placed {
+            obj,
+            frozen: spec.frozen,
+            collision: spec.collision,
+            key: spec.key,
+            rot: spec.rot,
+        });
+        if spec.record {
+            *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
+            push_undo(Undo::Placed(obj));
+            crate::spooner::remember(spec.key);
+            crate::spooner::status("Object placed.");
+        }
     }
 
     /// The spooner, game-thread side: the creates are polled, the
@@ -10998,155 +10748,660 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// On the title's thread, from the frame's update.
     #[allow(unused_unsafe)]
     unsafe fn spooner_tick(&self, frame: u64) {
+        // SAFETY: the vehicle creates' own poll, on the title's thread.
+        unsafe { self.veh_spawn_poll(frame) };
+        // Everything of the spooner runs inside a script thread: the
+        // camera's ray and the creates crash the title elsewhere.
+        static QUEUED_AT: AtomicU64 = AtomicU64::new(0);
+        let pending = crate::spooner::editor_on()
+            || EDITOR_ENGAGED.load(Ordering::Relaxed)
+            || !OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || (frame.is_multiple_of(120)
+                && !SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        if !pending || !scriptthread::open() {
+            return;
+        }
+        let since = QUEUED_AT.load(Ordering::Relaxed);
+        // A job no thread took within ten seconds was dropped: ask again.
+        if since != 0 && frame.wrapping_sub(since) < 900 {
+            return;
+        }
+        QUEUED_AT.store(frame.max(1), Ordering::Relaxed);
+        scriptthread::post(Want::Script, move |_| {
+            QUEUED_AT.store(0, Ordering::Relaxed);
+            if let Some(game) = GAME.get() {
+                // SAFETY: inside a script thread, the natives' own place.
+                unsafe { game.spooner_job(frame) };
+            }
+        });
+    }
+
+    /// The spooner's work, inside a script thread.
+    ///
+    /// # Safety
+    /// From a job posted to a script thread.
+    #[allow(unused_unsafe)]
+    unsafe fn spooner_job(&self, frame: u64) {
         // SAFETY: the whole body runs on the game's script thread with
         // the natives as the spawns use them; the per-call contracts
         // are the comments inside.
         unsafe {
             self.obj_spawn_poll(frame);
-            self.veh_spawn_poll(frame);
-            for req in crate::spooner::take_requests() {
-                match req {
-                    crate::spooner::Request::Spawn { key } => {
-                        // Where the camera looks, four meters out, the
-                        // ground probed so it does not sink — the
-                        // sandbox's own camera read.
-                        if let Some((cam, fwd)) = self.sbx_cam() {
-                            let at = [
-                                cam[0] + fwd[0] * 4.0,
-                                cam[1] + fwd[1] * 4.0,
-                                cam[2] + fwd[2] * 4.0,
-                            ];
-                            let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
-                            let mut ground = [0u64; 2];
-                            let mut normal = [0u64; 2];
-                            let hit = self.native(
-                                GET_GROUND_Z_AND_NORMAL,
-                                &[
-                                    xy,
-                                    u64::from((at[2] + 2.0).to_bits()),
-                                    std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
-                                    normal.as_mut_ptr() as u64,
-                                ],
-                            );
-                            let gz = f32::from_bits(ground[1] as u32);
-                            let z = if hit.is_ok() && gz.is_finite() && (gz - at[2]).abs() < 30.0 {
-                                gz + 0.05
-                            } else {
-                                at[2]
-                            };
-                            self.post_object_spawn(key, [at[0], at[1], z], frame, 0);
-                        }
-                    }
-                    crate::spooner::Request::Nudge { axis, sign } => {
-                        let obj = SPOONED_OBJECTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .last()
-                            .map(|(o, _)| *o);
-                        if let Some(obj) = obj {
-                            if let Ok(pos) = self.native(GET_ENTITY_COORDS, &[obj[0], obj[1], 0]) {
-                                let mut xyz = [
-                                    f32::from_bits(pos[0] as u32),
-                                    f32::from_bits((pos[0] >> 32) as u32),
-                                    f32::from_bits(pos[1] as u32),
-                                ];
-                                if axis < 3 {
-                                    xyz[axis] += 0.25 * sign;
-                                }
-                                let xy = u64::from(xyz[0].to_bits())
-                                    | (u64::from(xyz[1].to_bits()) << 32);
-                                let _ = self.native(
-                                    SET_ENTITY_COORDS,
-                                    &[obj[0], obj[1], xy, u64::from(xyz[2].to_bits()), 0, 0, 0, 1],
-                                );
-                            }
-                        }
-                    }
-                    crate::spooner::Request::Turn { sign } => {
-                        let obj = SPOONED_OBJECTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .last()
-                            .map(|(o, _)| *o);
-                        if let Some(obj) = obj {
-                            if let Ok(rot) = self.native(GET_ENTITY_ROTATION, &[obj[0], obj[1], 2]) {
-                                let mut xyz = [
-                                    f32::from_bits(rot[0] as u32),
-                                    f32::from_bits((rot[0] >> 32) as u32),
-                                    f32::from_bits(rot[1] as u32),
-                                ];
-                                // The rotations are radians on this
-                                // build; the row is fifteen degrees.
-                                xyz[2] += 15.0f32.to_radians() * sign;
-                                let xy = u64::from(xyz[0].to_bits())
-                                    | (u64::from(xyz[1].to_bits()) << 32);
-                                let _ = self.native(
-                                    SET_ENTITY_ROTATION,
-                                    &[obj[0], obj[1], xy, u64::from(xyz[2].to_bits()), 2, 0],
-                                );
-                            }
-                        }
-                    }
-                    crate::spooner::Request::Freeze { on } => {
-                        let obj = SPOONED_OBJECTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .last()
-                            .map(|(o, _)| *o);
-                        if let Some(obj) = obj {
-                            let _ = self.native(
-                                FREEZE_ENTITY_POSITION,
-                                &[obj[0], obj[1], u64::from(on as u32)],
-                            );
-                            let mut list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(last) = list.last_mut() {
-                                last.1 = on;
-                            }
-                            drop(list);
-                            self.spooner_publish();
-                        }
-                    }
-                    crate::spooner::Request::DeleteLast => {
-                        let obj = SPOONED_OBJECTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop()
-                            .map(|(o, _)| o);
-                        if let Some(obj) = obj {
-                            self.spooner_delete(obj);
-                            self.spooner_publish();
-                        }
-                    }
-                    crate::spooner::Request::ClearAll => {
-                        let all: Vec<[u64; 2]> = SPOONED_OBJECTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .drain(..)
-                            .map(|(o, _)| o)
-                            .collect();
-                        for obj in all {
-                            self.spooner_delete(obj);
-                        }
-                        self.spooner_publish();
-                    }
-                }
-            }
+            self.editor_tick(frame);
+            self.load_tick(frame);
             // What the world dropped on its own leaves the list, a few
             // times a second.
             if frame.is_multiple_of(120) {
                 let mut list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
                 let before = list.len();
-                list.retain(|(o, _)| {
+                list.retain(|p| {
+                    let o = p.obj;
                     self.native(DOES_ENTITY_EXIST, &[o[0], o[1]])
                         .map(|r| r[0] != 0)
                         .unwrap_or(false)
                 });
-                let shrunk = list.len() != before;
-                drop(list);
-                if shrunk {
-                    self.spooner_publish();
+                if list.len() != before {
+                    log("spooner: the world removed some placed objects");
                 }
             }
+        }
+    }
+
+        /// An object's place in the world.
+    unsafe fn spooner_pos(&self, obj: [u64; 2]) -> Option<[f32; 3]> {
+        // SAFETY: forwarded from the tick's contract.
+        let p = unsafe { self.native(GET_ENTITY_COORDS, &[obj[0], obj[1], 0]) }.ok()?;
+        let at = [p[0] as u32, (p[0] >> 32) as u32, p[1] as u32].map(f32::from_bits);
+        at.iter().all(|c| c.is_finite() && c.abs() < 1.0e7).then_some(at)
+    }
+
+    unsafe fn spooner_move_to(&self, obj: [u64; 2], at: [f32; 3]) {
+        if !valid_pos(at) {
+            return;
+        }
+        let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+        // SAFETY: forwarded from the tick's contract.
+        let _ = unsafe {
+            self.native(
+                SET_ENTITY_COORDS,
+                &[obj[0], obj[1], xy, u64::from(at[2].to_bits()), 0, 0, 0, 1],
+            )
+        };
+    }
+
+    /// Where the crosshair points: the first thing the ray meets, else
+    /// ten metres out.
+    unsafe fn editor_aim(&self) -> Option<[f32; 3]> {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            if let Some((hit, _)) = self.sbx_camera_hit(60.0) {
+                return Some(hit);
+            }
+            let (cam, dir) = self.sbx_cam()?;
+            Some([cam[0] + dir[0] * 10.0, cam[1] + dir[1] * 10.0, cam[2] + dir[2] * 10.0])
+        }
+    }
+
+    /// Lets the held object go: solid again, frozen as it was.
+    unsafe fn editor_drop(&self) {
+        let Some((obj, _)) = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let (frozen, collision) = SPOONED_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.obj == obj)
+            .map_or((false, true), |p| (p.frozen, p.collision));
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            let on = u64::from(collision);
+            let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], on, on, 0]);
+            let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], u64::from(frozen)]);
+        }
+    }
+
+    /// Changes the record of `obj`.
+    fn editor_edit(obj: [u64; 2], f: impl FnOnce(&mut Placed)) {
+        let mut list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = list.iter_mut().find(|p| p.obj == obj) {
+            f(p);
+        }
+    }
+
+    /// Brings a saved scene back, a few creations at a time.
+    unsafe fn load_tick(&self, frame: u64) {
+        if OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len() >= 4 {
+            return;
+        }
+        let next = LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        if let Some(spec) = next {
+            self.post_object_spawn_spec(spec, frame, 0);
+        }
+    }
+
+    fn save_scene(&self) {
+        let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rows: Vec<crate::spooner::SceneRow> = list
+            .iter()
+            // SAFETY: called from the editor's tick, inside the script thread.
+            .filter_map(|p| unsafe { self.spec_of(*p) })
+            .map(|s| crate::spooner::SceneRow {
+                key: s.key,
+                pos: s.pos,
+                rot: s.rot,
+                frozen: s.frozen,
+                collision: s.collision,
+            })
+            .collect();
+        let slot = crate::spooner::slot();
+        if rows.is_empty() {
+            crate::spooner::status("Nothing to save: the slot is left as it is.");
+            return;
+        }
+        match crate::spooner::write_scene(slot, &rows) {
+            Ok(()) => crate::spooner::note(format!(
+                "{} {}: {} {}",
+                crate::lang::tr("Scene slot"),
+                slot + 1,
+                rows.len(),
+                crate::lang::tr("objects saved")
+            )),
+            Err(e) => crate::spooner::note(format!("{}: {e}", crate::lang::tr("Scene not saved"))),
+        }
+    }
+
+    /// The editor mode, game side: the freecam, the keys, the held
+    /// object and what the HUD shows.
+    ///
+    /// # Safety
+    /// From the spooner's job, inside a script thread.
+    unsafe fn editor_tick(&self, frame: u64) {
+        use crate::spooner as sp;
+        let on = sp::editor_on();
+        if on != EDITOR_ENGAGED.load(Ordering::Relaxed) {
+            EDITOR_ENGAGED.store(on, Ordering::Relaxed);
+            if on {
+                let was = FREECAM_ON.swap(true, Ordering::Relaxed);
+                FREECAM_BEFORE.store(usize::from(was), Ordering::Relaxed);
+                sp::status("Editor on. H shows every control.");
+            } else {
+                // SAFETY: forwarded from this method's contract.
+                unsafe { self.editor_drop() };
+                FREECAM_ON.store(FREECAM_BEFORE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
+                EDITOR_HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                sp::publish_view(Self::placed_count(), None, false, None);
+            }
+        }
+        if !on {
+            return;
+        }
+        // The freecam turned itself off (no script threads): leave too.
+        if !FREECAM_ON.load(Ordering::Relaxed) {
+            sp::set_editor(false);
+            return;
+        }
+
+        let mut pressed = editor_keys();
+        let holding = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        pressed.extend(editor_pad_keys(holding));
+        if pressed.contains(&b'M') {
+            let free = !crate::knobs::editor_cursor();
+            crate::knobs::set_editor_cursor(free);
+        }
+        editor_mouse(&mut pressed);
+        let down = |vk: u8| pressed.contains(&vk);
+        // SAFETY: every native below runs inside the script thread the
+        // editor's job was posted to.
+        unsafe {
+            // ---- the library and the settings ----
+            if down(0x26) { sp::step_object(-1); }
+            if down(0x28) { sp::step_object(1); }
+            if down(0x21) { sp::step_object(-10); }
+            if down(0x22) { sp::step_object(10); }
+            if down(0x25) { sp::step_category(-1); }
+            if down(0x27) { sp::step_category(1); }
+            if down(b'B') { sp::toggle_favourite(); }
+            if down(0x24) { sp::show_favourites(); }
+            if down(b'H') { sp::toggle_help(); }
+            if down(b'P') { sp::cycle_step(); }
+            if down(b'V') { sp::cycle_axis(); }
+            if down(0x74) { sp::cycle_slot(); }
+
+            let held = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let count = Self::placed_count();
+
+            // ---- place / drop ----
+            if down(0x0D) {
+                if held {
+                    self.editor_drop();
+                    sp::status("Object put down.");
+                } else if count + OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).len()
+                    >= sp::MAX_OBJECTS
+                {
+                    sp::status("Too many objects: delete some first.");
+                } else if let (Some(key), Some(pos), Some((_, dir))) =
+                    (sp::current_key(), self.editor_aim(), self.sbx_cam())
+                {
+                    // Turned the way the camera looks: walls and
+                    // barriers land facing the builder.
+                    let yaw = (-dir[0]).atan2(dir[1]);
+                    let spec = ObjSpec {
+                        key,
+                        pos,
+                        rot: [0.0, 0.0, if yaw.is_finite() { yaw } else { 0.0 }],
+                        frozen: true,
+                        collision: true,
+                        record: true,
+                    };
+                    self.post_object_spawn_spec(spec, frame, 0);
+                    sp::status("Spawning...");
+                }
+            }
+            // ---- select ----
+            if down(0x09) && !held && count > 0 {
+                let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let selected = *SELECTED.lock().unwrap_or_else(|e| e.into_inner());
+                let next = selected
+                    .and_then(|s| list.iter().position(|p| p.obj == s))
+                    .map_or(0, |i| (i + 1) % list.len());
+                *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) =
+                    list.get(next).map(|p| p.obj);
+            }
+            if down(b'T') && !held {
+                if let Some((cam, dir)) = self.sbx_cam() {
+                    let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let best = list
+                        .iter()
+                        .filter_map(|p| {
+                            let at = self.spooner_pos(p.obj)?;
+                            let v = [at[0] - cam[0], at[1] - cam[1], at[2] - cam[2]];
+                            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.001);
+                            let cos = (v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2]) / len;
+                            (cos > 0.95).then_some((cos, p.obj))
+                        })
+                        .max_by(|a, b| a.0.total_cmp(&b.0));
+                    match best {
+                        Some((_, obj)) => {
+                            *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(obj);
+                        }
+                        None => sp::status("Nothing of yours under the crosshair."),
+                    }
+                }
+            }
+            // ---- edit the selection ----
+            if let Some(p) = Self::selected_record() {
+                let obj = p.obj;
+                let (metres, degrees) = sp::step();
+                if down(b'G') {
+                    if held {
+                        self.editor_drop();
+                    } else {
+                        self.undo_moved(obj);
+                        let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 0, 0, 0]);
+                        let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+                        *GRABBED.lock().unwrap_or_else(|e| e.into_inner()) = Some((obj, 0.0));
+                        sp::status("Holding: aim, then Enter to put down.");
+                    }
+                }
+                let turn = f32::from(i8::from(down(b'Q')) - i8::from(down(b'E')));
+                if turn != 0.0 {
+                    if let Some(mut rot) = self.spooner_rot(obj) {
+                        self.undo_moved(obj);
+                        rot[sp::axis()] += degrees.to_radians() * turn;
+                        self.spooner_set_rot(obj, rot);
+                        Self::editor_edit(obj, |p| p.rot = rot);
+                    }
+                }
+                let held_now = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                let lift = f32::from(i8::from(down(b'R')) - i8::from(down(b'F'))) * metres;
+                let ahead = f32::from(i8::from(down(b'I')) - i8::from(down(b'K'))) * metres;
+                let side = f32::from(i8::from(down(b'L')) - i8::from(down(b'J'))) * metres;
+                if held_now {
+                    if let Some((_, height)) =
+                        GRABBED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    {
+                        *height += lift;
+                    }
+                } else if lift != 0.0 || ahead != 0.0 || side != 0.0 {
+                    if let (Some(mut at), Some((_, dir))) = (self.spooner_pos(obj), self.sbx_cam()) {
+                        self.undo_moved(obj);
+                        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(0.001);
+                        let (fx, fy) = (dir[0] / len, dir[1] / len);
+                        at[0] += fx * ahead + fy * side;
+                        at[1] += fy * ahead - fx * side;
+                        at[2] += lift;
+                        self.spooner_move_to(obj, at);
+                    }
+                }
+                if down(b'N') && !held_now {
+                    match self.spooner_pos(obj).and_then(|at| Some((at, self.ground_under(at)?))) {
+                        Some((at, z)) => {
+                            self.undo_moved(obj);
+                            self.spooner_move_to(obj, [at[0], at[1], z]);
+                            sp::status("Set on the ground.");
+                        }
+                        None => sp::status("No ground found under it."),
+                    }
+                }
+                if down(b'X') && !held_now {
+                    let frozen = !p.frozen;
+                    // Without collision a free object falls for ever.
+                    if !frozen && !p.collision {
+                        sp::status("Turn collision on (O) before unfreezing.");
+                    } else {
+                        let _ = self.native(
+                            FREEZE_ENTITY_POSITION,
+                            &[obj[0], obj[1], u64::from(frozen)],
+                        );
+                        Self::editor_edit(obj, |p| p.frozen = frozen);
+                    }
+                }
+                if down(b'O') && !held_now {
+                    let collision = !p.collision;
+                    if !collision {
+                        let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
+                        Self::editor_edit(obj, |p| p.frozen = true);
+                    }
+                    let on = u64::from(collision);
+                    let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], on, on, 0]);
+                    Self::editor_edit(obj, |p| p.collision = collision);
+                }
+                if down(b'C') && count < sp::MAX_OBJECTS {
+                    if let Some(mut spec) = self.spec_of(p) {
+                        spec.pos[0] += 0.5;
+                        spec.pos[1] += 0.5;
+                        self.post_object_spawn_spec(spec, frame, 0);
+                        sp::status("Duplicating...");
+                    }
+                }
+                if down(0x2E) && !key_is_down(0x10) {
+                    if let Some(spec) = self.spec_of(p) {
+                        push_undo(Undo::Deleted(spec));
+                    }
+                    GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    self.editor_remove(obj);
+                    sp::status("Deleted. U brings it back.");
+                }
+            }
+            // ---- everything at once ----
+            if down(0x2E) && key_is_down(0x10) && count > 0 {
+                static ARMED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+                if armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
+                    *armed = None;
+                    GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let all = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let specs: Vec<ObjSpec> = all.iter().filter_map(|p| self.spec_of(*p)).collect();
+                    LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    for p in all {
+                        self.editor_remove(p.obj);
+                    }
+                    push_undo(Undo::Cleared(specs));
+                    sp::status("Everything deleted. U brings it back.");
+                } else {
+                    *armed = Some(std::time::Instant::now());
+                    sp::status("Press Shift + Del again to delete everything.");
+                }
+            }
+            if down(b'U') {
+                self.editor_undo(frame);
+            }
+            // ---- scenes ----
+            if down(0x75) {
+                self.save_scene();
+            }
+            if down(0x76) {
+                match sp::read_scene(sp::slot()) {
+                    Ok(rows) => {
+                        sp::note(format!("{} ({})...", crate::lang::tr("Loading"), rows.len()));
+                        let room = sp::MAX_OBJECTS.saturating_sub(Self::placed_count());
+                        let mut queue = LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        queue.clear();
+                        queue.extend(rows.into_iter().take(room).map(|r| ObjSpec {
+                            key: r.key,
+                            pos: r.pos,
+                            rot: r.rot,
+                            frozen: r.frozen,
+                            collision: r.collision,
+                            record: false,
+                        }));
+                    }
+                    Err(_) => sp::status("Nothing saved in this slot."),
+                }
+            }
+            // ---- the held object follows the crosshair ----
+            let mut grabbed = *GRABBED.lock().unwrap_or_else(|e| e.into_inner());
+            // Deleted or cleared by the world while held: let go without
+            // touching the dead handle.
+            if let Some((obj, _)) = grabbed {
+                let listed = SPOONED_OBJECTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|p| p.obj == obj);
+                let there = listed
+                    && self
+                        .native(DOES_ENTITY_EXIST, &[obj[0], obj[1]])
+                        .is_ok_and(|r| r[0] != 0);
+                if !there {
+                    GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    grabbed = None;
+                }
+            }
+            if let Some((obj, height)) = grabbed {
+                if let Some(mut at) = self.editor_aim() {
+                    at[2] += height;
+                    self.spooner_move_to(obj, at);
+                }
+            }
+            if down(0x08) {
+                sp::set_editor(false);
+            }
+            // ---- what the HUD shows ----
+            let list = SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let selected = *SELECTED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gizmo = None;
+            let shown = selected
+                .and_then(|s| list.iter().position(|p| p.obj == s))
+                .and_then(|i| {
+                    let p = list[i];
+                    let pos = self.spooner_pos(p.obj)?;
+                    let rot = self.spooner_rot(p.obj).unwrap_or(p.rot);
+                    gizmo = self.gizmo_of(pos, rot);
+                    Some(sp::Selected {
+                        number: i + 1,
+                        key: p.key,
+                        pos,
+                        rot: rot.map(|r| r.to_degrees().rem_euclid(360.0)),
+                        frozen: p.frozen,
+                        collision: p.collision,
+                    })
+                });
+            let held = GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            sp::publish_view(list.len(), shown, held, gizmo);
+        }
+    }
+
+    fn placed_count() -> usize {
+        SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn selected_record() -> Option<Placed> {
+        let selected = (*SELECTED.lock().unwrap_or_else(|e| e.into_inner()))?;
+        SPOONED_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.obj == selected)
+            .copied()
+    }
+
+    /// An object's pitch, roll and yaw, radians.
+    unsafe fn spooner_rot(&self, obj: [u64; 2]) -> Option<[f32; 3]> {
+        // SAFETY: forwarded from the tick's contract.
+        let r = unsafe { self.native(GET_ENTITY_ROTATION, &[obj[0], obj[1], 2]) }.ok()?;
+        let rot = [r[0] as u32, (r[0] >> 32) as u32, r[1] as u32].map(f32::from_bits);
+        rot.iter().all(|c| c.is_finite() && c.abs() < 1.0e4).then_some(rot)
+    }
+
+    unsafe fn spooner_set_rot(&self, obj: [u64; 2], rot: [f32; 3]) {
+        if !rot.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let xy = u64::from(rot[0].to_bits()) | (u64::from(rot[1].to_bits()) << 32);
+        // SAFETY: forwarded from the tick's contract.
+        let _ = unsafe {
+            self.native(
+                SET_ENTITY_ROTATION,
+                &[obj[0], obj[1], xy, u64::from(rot[2].to_bits()), 2, 0],
+            )
+        };
+    }
+
+    /// The ground's height under `at`, when there is one close by.
+    unsafe fn ground_under(&self, at: [f32; 3]) -> Option<f32> {
+        let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+        let mut ground = Out([0u64; 2]);
+        let mut normal = Out([0u64; 2]);
+        // SAFETY: forwarded from the tick's contract; both out-params
+        // are aligned and outlive the call.
+        unsafe {
+            self.native(
+                GET_GROUND_Z_AND_NORMAL,
+                &[
+                    xy,
+                    u64::from((at[2] + 2.0).to_bits()),
+                    std::ptr::from_mut(&mut ground).cast::<u8>() as usize as u64,
+                    std::ptr::from_mut(&mut normal).cast::<u8>() as usize as u64,
+                ],
+            )
+        }
+        .ok()?;
+        let z = f32::from_bits(std::hint::black_box(&ground)[0] as u32);
+        (z.is_finite() && z != 0.0 && (z - at[2]).abs() < 100.0).then_some(z)
+    }
+
+    /// The selection's axes as the picture shows them.
+    fn gizmo_of(&self, at: [f32; 3], rot: [f32; 3]) -> Option<crate::spooner::Gizmo> {
+        let cb = mem::read_vec(self.base + ESP_CAMERA_RVA, 0x54)?;
+        let fov = f32::from_le_bytes(cb[0x50..0x54].try_into().ok()?);
+        if !(1.0..170.0).contains(&fov) {
+            return None;
+        }
+        let size = mem::read_vec(self.base + ESP_RENDER_SIZE_RVA, 8)?;
+        let w = i32::from_le_bytes(size[0..4].try_into().ok()?);
+        let h = i32::from_le_bytes(size[4..8].try_into().ok()?);
+        let aspect = if w > 0 && h > 0 { w as f32 / h as f32 } else { 16.0 / 9.0 };
+        let (right, fwd, up) = (f3(&cb, 0), f3(&cb, 0x10), f3(&cb, 0x20));
+        let eye = unpack_pos(&cb, 0x30);
+        let t = (fov.to_radians() / 2.0).tan();
+        let project = |p: [f32; 3]| -> Option<[f32; 2]> {
+            let d = sub3(p, eye);
+            let depth = dot3(d, fwd);
+            (depth > 0.1).then(|| {
+                [
+                    0.5 + 0.5 * dot3(d, right) / (depth * t * aspect),
+                    0.5 - 0.5 * dot3(d, up) / (depth * t),
+                ]
+            })
+        };
+        // As long on screen near or far.
+        let d = sub3(at, eye);
+        let reach = (dot3(d, d).sqrt() * 0.1).clamp(0.25, 4.0);
+        // The title's order: yaw, then pitch, then roll.
+        let (sp, cp) = rot[0].sin_cos();
+        let (sr, cr) = rot[1].sin_cos();
+        let (sy, cy) = rot[2].sin_cos();
+        let x = [cy * cr - sy * sp * sr, sy * cr + cy * sp * sr, -cp * sr];
+        let y = [-sy * cp, cy * cp, sp];
+        let z = [cy * sr + sy * sp * cr, sy * sr - cy * sp * cr, cp * cr];
+        let end = |a: [f32; 3]| {
+            project([at[0] + a[0] * reach, at[1] + a[1] * reach, at[2] + a[2] * reach])
+        };
+        Some([project(at)?, end(x)?, end(y)?, end(z)?])
+    }
+
+    /// Everything needed to make `p` again where it stands.
+    unsafe fn spec_of(&self, p: Placed) -> Option<ObjSpec> {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe {
+            Some(ObjSpec {
+                key: p.key,
+                pos: self.spooner_pos(p.obj)?,
+                rot: self.spooner_rot(p.obj).unwrap_or(p.rot),
+                frozen: p.frozen,
+                collision: p.collision,
+                record: false,
+            })
+        }
+    }
+
+    /// Where `obj` stands now, noted for the undo before it changes.
+    unsafe fn undo_moved(&self, obj: [u64; 2]) {
+        // SAFETY: forwarded from the tick's contract.
+        let at = unsafe { self.spooner_pos(obj) };
+        // SAFETY: as above.
+        let rot = unsafe { self.spooner_rot(obj) };
+        if let (Some(pos), Some(rot)) = (at, rot) {
+            push_undo(Undo::Moved { obj, pos, rot });
+        }
+    }
+
+    /// Deletes a placed object and forgets it.
+    unsafe fn editor_remove(&self, obj: [u64; 2]) {
+        // SAFETY: forwarded from the tick's contract.
+        unsafe { self.spooner_delete(obj) };
+        SPOONED_OBJECTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| p.obj != obj);
+    }
+
+    /// Takes the last change back.
+    unsafe fn editor_undo(&self, frame: u64) {
+        use crate::spooner as sp;
+        loop {
+            let Some((step, _)) = UNDO.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                sp::status("Nothing to undo.");
+                return;
+            };
+            let alive = |obj: [u64; 2]| {
+                SPOONED_OBJECTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|p| p.obj == obj)
+            };
+            // SAFETY: forwarded from the tick's contract.
+            unsafe {
+                match step {
+                    Undo::Placed(obj) if alive(obj) => {
+                        GRABBED.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        self.editor_remove(obj);
+                        sp::status("Undone: object removed.");
+                    }
+                    Undo::Moved { obj, pos, rot } if alive(obj) => {
+                        self.editor_drop();
+                        self.spooner_move_to(obj, pos);
+                        self.spooner_set_rot(obj, rot);
+                        Self::editor_edit(obj, |p| p.rot = rot);
+                        sp::status("Undone.");
+                    }
+                    Undo::Deleted(spec) => {
+                        self.post_object_spawn_spec(spec, frame, 0);
+                        sp::status("Undone: bringing it back...");
+                    }
+                    Undo::Cleared(specs) => {
+                        sp::note(format!("{} ({})", crate::lang::tr("Undone: bringing it back..."), specs.len()));
+                        LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).extend(specs);
+                    }
+                    // Its object is gone: the step before it, then.
+                    _ => continue,
+                }
+            }
+            return;
         }
     }
 
@@ -11165,7 +11420,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if !there {
                 return;
             }
-            let mut gone = obj;
+            let mut gone = Out(obj);
             let _ = self.native(
                 DELETE_ENTITY_NATIVE,
                 &[std::ptr::from_mut(&mut gone).cast::<u8>() as usize as u64],
@@ -11272,20 +11527,21 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                 }
             }
-            // ---- the paint catalog, a few hundred probes a frame ----
-            // Only once the mod shop has been opened: by itself at the
-            // trainer's wake the probe hammered the title's natives in
-            // the game's fragile first minute — the crash the sessions
-            // showed right after "candidates to probe".
-            if frame.is_multiple_of(2) && crate::vehshop::OPENED.load(Ordering::Relaxed) {
-                self.vshop_paint_tick();
-            }
-            // ---- the paint asks ----
-            if crate::vehshop::PAINT_RESTORE_ASKED.swap(false, Ordering::Relaxed) {
-                self.vshop_paint_restore(frame);
-            }
-            if crate::vehshop::PAINT_ASKED.swap(false, Ordering::Relaxed) {
-                self.vshop_paint_apply(frame);
+            // ---- the car the player is in, while the shop shows ----
+            if crate::vehshop::VIEWING.load(Ordering::Relaxed) && frame.is_multiple_of(30) {
+                let veh = self.vshop_vehicle();
+                let changed = {
+                    let shared =
+                        crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                    match veh {
+                        Some(v) => v != shared.vehicle,
+                        None => shared.vehicle != [0, 0],
+                    }
+                };
+                if changed {
+                    VSHOP_INSPECTED_AT.store(frame, Ordering::Relaxed);
+                    self.vshop_inspect();
+                }
             }
             // ---- the menu's requests ----
             for req in crate::vehshop::take_requests() {
@@ -11311,6 +11567,174 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     crate::vehshop::Request::ApplyPreset { preset } => {
                         self.vshop_apply_preset(preset, frame);
                     }
+                    crate::vehshop::Request::RandomLook => {
+                        self.vshop_random_look(frame);
+                    }
+                    crate::vehshop::Request::ApplyBuild { n } => {
+                        for (slot, item) in crate::vehshop::read_build(n) {
+                            self.vshop_fit(slot, item, frame);
+                        }
+                    }
+                    crate::vehshop::Request::Paint { channel, colour } => {
+                        PAINT_WANTED.lock().unwrap_or_else(|e| e.into_inner())[channel.min(1)] =
+                            Some(colour);
+                    }
+                    crate::vehshop::Request::PaintRestore => {
+                        *PAINT_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+                        self.vshop_paint_restore(frame);
+                    }
+                }
+            }
+            self.vshop_paint_tick(frame);
+        }
+    }
+
+    /// A colour asked for: the paints are read first (once a session, a
+    /// few an update), then the nearest one goes on.
+    ///
+    /// # Safety
+    /// On the title's thread, from `vshop_tick`.
+    unsafe fn vshop_paint_tick(&self, frame: u64) {
+        let wanted = *PAINT_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if wanted == [None, None] {
+            return;
+        }
+        let slots = [
+            crate::game::vehmods::SLOT_PRIMARY,
+            crate::game::vehmods::SLOT_SECONDARY,
+            PAINT_SECONDARY_ALT,
+        ];
+        let mut paints = PAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !paints.listed {
+            // SAFETY: forwarded; a memory walk of the game's own catalog.
+            let catalog = unsafe { self.vshop_catalog() };
+            for slot in slots {
+                let items: Vec<u32> = catalog.iter().filter(|c| c.slot == slot).map(|c| c.hash).collect();
+                let step = items.len().div_ceil(PAINTS_PER_SLOT).max(1);
+                paints.todo.extend(items.into_iter().step_by(step).map(|item| (slot, item)));
+            }
+            if paints.todo.is_empty() {
+                *PAINT_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+                log("mod shop: no paint item in the game's catalog: no colour to put on");
+                return;
+            }
+            paints.listed = true;
+        }
+        if !paints.todo.is_empty() {
+            drop(paints);
+            // The colour reader is asked from a script thread, as
+            // Kerosene does, and only a few paints at a time.
+            static QUEUED_AT: AtomicU64 = AtomicU64::new(0);
+            let since = QUEUED_AT.load(Ordering::Relaxed);
+            if scriptthread::open() && (since == 0 || frame.wrapping_sub(since) >= 600) {
+                QUEUED_AT.store(frame.max(1), Ordering::Relaxed);
+                scriptthread::post(scriptthread::Want::Script, move |_| {
+                    QUEUED_AT.store(0, Ordering::Relaxed);
+                    if let Some(game) = GAME.get() {
+                        // SAFETY: inside a script thread.
+                        unsafe { game.vshop_paint_probe() };
+                    }
+                });
+            }
+            return;
+        }
+        let picks: Vec<(u32, u32)> = wanted
+            .iter()
+            .enumerate()
+            .filter_map(|(channel, colour)| {
+                let rgb = crate::vehshop::COLOURS.get((*colour)?)?.1;
+                let distance = |other: [u8; 3]| -> i32 {
+                    rgb.iter()
+                        .zip(other)
+                        .map(|(a, b)| (i32::from(*a) - i32::from(b)).pow(2))
+                        .sum()
+                };
+                let in_slots: &[u32] = if channel == 0 { &slots[..1] } else { &slots[1..] };
+                in_slots.iter().find_map(|&slot| {
+                    paints
+                        .found
+                        .iter()
+                        .filter(|p| p.0 == slot)
+                        .min_by_key(|p| distance(p.2))
+                        .map(|p| (slot, p.1))
+                })
+            })
+            .collect();
+        drop(paints);
+        *PAINT_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+        if picks.is_empty() {
+            log("mod shop: the game answered no paint colour");
+        }
+        for (slot, item) in picks {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { self.vshop_fit(slot, item, frame) };
+        }
+    }
+
+    /// The next few paints' colours.
+    ///
+    /// # Safety
+    /// Inside a script thread.
+    unsafe fn vshop_paint_probe(&self) {
+        if quit_requested() {
+            return;
+        }
+        let batch: Vec<(u32, u32)> = {
+            let mut paints = PAINTS.lock().unwrap_or_else(|e| e.into_inner());
+            let n = paints.todo.len().min(4);
+            paints.todo.drain(..n).collect()
+        };
+        for (slot, item) in batch {
+            let mut rgb = [Out([0u64; 1]), Out([0u64; 1]), Out([0u64; 1])];
+            let [r, g, b] = &mut rgb;
+            // SAFETY: the three answers live until the call returns.
+            let ok = unsafe {
+                self.native(
+                    PAINT_COLOUR_OF,
+                    &[
+                        u64::from(item),
+                        r.as_mut_ptr() as u64,
+                        g.as_mut_ptr() as u64,
+                        b.as_mut_ptr() as u64,
+                    ],
+                )
+            };
+            if ok.is_ok_and(|o| o[0] & 0xFF != 0) {
+                let colour = [&rgb[0], &rgb[1], &rgb[2]].map(|v| (v[0] as u32 as i32).clamp(0, 255) as u8);
+                PAINTS.lock().unwrap_or_else(|e| e.into_inner()).found.push((slot, item, colour));
+            }
+        }
+    }
+
+    /// The paint slots back to what the car wore before the shop.
+    ///
+    /// # Safety
+    /// On the title's thread, from `vshop_tick`.
+    unsafe fn vshop_paint_restore(&self, frame: u64) {
+        // SAFETY: forwarded from this function's contract.
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            return;
+        };
+        if *VSHOP_STOCK_CAR.lock().unwrap_or_else(|e| e.into_inner()) != veh {
+            return;
+        }
+        let worn = VSHOP_STOCK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (slot, item) in worn {
+            if ![
+                crate::game::vehmods::SLOT_PRIMARY,
+                crate::game::vehmods::SLOT_SECONDARY,
+                PAINT_SECONDARY_ALT,
+            ]
+            .contains(&slot)
+            {
+                continue;
+            }
+            // SAFETY: as above.
+            unsafe {
+                if item == 0 {
+                    self.vshop_remove(slot, frame);
+                } else {
+                    self.vshop_fit(slot, item, frame);
                 }
             }
         }
@@ -11347,19 +11771,27 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// lists, the parts each accepts, what each wears.
     #[allow(unused_unsafe)]
     unsafe fn vshop_inspect(&self) {
-        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+        let nothing = |vehicle: [u64; 2], why: &'static str| {
             let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            *shared = crate::vehshop::CarState::default();
+            let changed = shared.readable || shared.why != why;
+            *shared = crate::vehshop::CarState { vehicle, why, ..Default::default() };
+            if changed {
+                crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
+                if !why.is_empty() {
+                    log(&format!("mod shop: {why}"));
+                }
+            }
+        };
+        let Some(veh) = (unsafe { self.vshop_vehicle() }) else {
+            nothing([0, 0], "");
             return;
         };
         let Some(info) = (unsafe { self.vshop_info(veh) }) else {
-            let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            *shared = crate::vehshop::CarState::default();
+            nothing(veh, "This game build does not let the shop read vehicles.");
             return;
         };
         if info.ecs == 0 || info.comp_c1e == 0 {
-            let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            *shared = crate::vehshop::CarState::default();
+            nothing(veh, "This vehicle has no parts to change.");
             return;
         }
         // SAFETY: as above.
@@ -11415,7 +11847,31 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
             }
         }
+        // Every part of the game's, slot by slot; the paint slots join
+        // even where the car does not list them.
+        let mut slots = slots;
+        // SAFETY: forwarded from this method's contract.
+        let catalog = unsafe { self.vshop_by_slot() };
+        for paint in [
+            crate::game::vehmods::SLOT_PRIMARY,
+            crate::game::vehmods::SLOT_SECONDARY,
+            crate::game::vehmods::SLOT_THIRD,
+        ] {
+            if !slots.contains(&paint) && catalog.contains_key(&paint) {
+                slots.push(paint);
+                parts.push(Vec::new());
+                let item = unsafe { crate::game::vehmods::slot(self.base, &info, paint) };
+                fitted.push(item);
+            }
+        }
+        let every: Vec<Vec<u32>> = slots
+            .iter()
+            .map(|s| catalog.get(s).cloned().unwrap_or_default())
+            .collect();
+        log(&format!("mod shop: {} slots read", slots.len()));
         let mut shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.why = "";
+        shared.every = every;
         shared.vehicle = veh;
         shared.readable = true;
         shared.kit = crate::game::vehmods::kit(&info);
@@ -11424,6 +11880,69 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         shared.parts = parts;
         shared.fitted = fitted;
         crate::vehshop::DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    /// The catalog's named parts by slot, sorted by name; built once.
+    unsafe fn vshop_by_slot(&self) -> std::sync::Arc<std::collections::HashMap<u32, Vec<u32>>> {
+        static BY_SLOT: Mutex<Option<std::sync::Arc<std::collections::HashMap<u32, Vec<u32>>>>> = Mutex::new(None);
+        let mut cached = BY_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = cached.as_ref() {
+            return map.clone();
+        }
+        /// More than this and left/right is no way through a list.
+        const MOST: usize = 600;
+        let mut named =
+            std::collections::HashMap::<u32, Vec<(&'static str, u32)>>::new();
+        // SAFETY: forwarded; a memory walk of the game's own catalog.
+        for c in unsafe { self.vshop_catalog() } {
+            if c.slot != 0
+                && let Some(name) = crate::vehshop::part_name(c.hash)
+            {
+                named.entry(c.slot).or_default().push((name, c.hash));
+            }
+        }
+        let map: std::collections::HashMap<u32, Vec<u32>> = named
+            .into_iter()
+            .map(|(slot, mut list)| {
+                list.sort_unstable();
+                list.truncate(MOST);
+                (slot, list.into_iter().map(|(_, h)| h).collect())
+            })
+            .collect();
+        let map = std::sync::Arc::new(map);
+        // An empty walk is tried again at the next car.
+        if !map.is_empty() {
+            *cached = Some(map.clone());
+        }
+        map
+    }
+
+    /// A random part in every looks slot the car lists.
+    unsafe fn vshop_random_look(&self, frame: u64) {
+        let picks: Vec<(u32, u32)> = {
+            let shared = crate::vehshop::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seed = frame.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            shared
+                .slots
+                .iter()
+                .zip(shared.parts.iter())
+                .filter(|(slot, parts)| {
+                    // Wheels, paint, body, lights: the looks groups.
+                    crate::vehshop::slot_info(**slot).is_some_and(|(g, _)| (1..=4).contains(&g))
+                        && !parts.is_empty()
+                })
+                .map(|(&slot, parts)| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (slot, parts[(seed % parts.len() as u64) as usize])
+                })
+                .collect()
+        };
+        for (slot, item) in picks {
+            // SAFETY: forwarded from this method's contract.
+            unsafe { self.vshop_fit(slot, item, frame) };
+        }
     }
 
     /// Remembers what a slot wears before the shop changes it — once a
@@ -11840,6 +12359,69 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
+    /// Explosive / incendiary rounds (chiev-vi's way): while you shoot,
+    /// an explosion or a fire where the camera's line hits, else on what
+    /// you aim at. Nothing lands within four metres of you.
+    unsafe fn shot_rounds_tick(&self, frame: u64, explosive: bool, fire: bool) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: forwarded from this function's contract.
+        let Some((me, mine)) = (unsafe { self.sbx_me() }) else {
+            return;
+        };
+        // SAFETY: as above; the ped's reference.
+        let shooting = unsafe { self.native(IS_PED_SHOOTING, &[me[0], me[1]]) }
+            .is_ok_and(|r| r[0] & 0xFF != 0);
+        if !shooting || frame < LAST.load(Ordering::Relaxed) + 4 {
+            return;
+        }
+        LAST.store(frame, Ordering::Relaxed);
+        // SAFETY: as above.
+        let at = match unsafe { self.sbx_camera_hit(300.0) } {
+            Some((at, _)) => at,
+            None => {
+                let mut aimed = Out([0u64; 2]);
+                // SAFETY: as above; the buffer lives through both calls.
+                let found = unsafe {
+                    self.native(GET_PLAYER_INDEX, &[]).is_ok_and(|p| {
+                        self.native(GET_ENTITY_FREE_AIMING_AT, &[p[0], aimed.as_mut_ptr() as u64])
+                            .is_ok_and(|r| r[0] & 0xFF != 0)
+                    })
+                };
+                if !found || aimed[0] == 0 {
+                    return;
+                }
+                // SAFETY: as above.
+                let Ok(c) = (unsafe { self.native(GET_ENTITY_COORDS, &[aimed[0], aimed[1], 0]) }) else {
+                    return;
+                };
+                [
+                    f32::from_bits(c[0] as u32),
+                    f32::from_bits((c[0] >> 32) as u32),
+                    f32::from_bits(c[1] as u32),
+                ]
+            }
+        };
+        let d = sub3(at, mine);
+        if !valid_pos(at) || dot3(d, d) < 4.0 * 4.0 {
+            return;
+        }
+        let xy = u64::from(at[0].to_bits()) | (u64::from(at[1].to_bits()) << 32);
+        let z = u64::from(at[2].to_bits());
+        let one = u64::from(1.0f32.to_bits());
+        if explosive {
+            // SAFETY: as above; type 2, audible, visible, half a shake.
+            let _ = unsafe {
+                self.native(ADD_EXPLOSION, &[xy, z, 2, one, 1, 0, u64::from(0.5f32.to_bits())])
+            };
+        }
+        if fire {
+            // SAFETY: as above; the fire trail's call, the same six cells.
+            let _ = unsafe {
+                self.native(START_SCRIPT_FIRE, &[xy, z, u64::from(25.0f32.to_bits()), 0, one, 0])
+            };
+        }
+    }
+
     /// The guns (Kerosene's gunTick): a shot while a mode is on hits
     /// what the camera's line hits — the entity version of wherever
     /// you point. Cooldown a quarter second.
@@ -11875,9 +12457,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
                 *downed = keep;
             }
-            if !frame.is_multiple_of(5) {
-                return;
-            }
+            // Every frame: IS_PED_SHOOTING is only true on the shot's own
+            // frame, and most shots fell between two looks.
             static LAST_SHOT_FRAME: AtomicU64 = AtomicU64::new(0);
             let mode = SBX_GUN.load(Ordering::Relaxed);
             let Some((me, _)) = self.sbx_me() else {
@@ -11922,7 +12503,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if ent[0] == 0 && mode != 5 && mode != 8 {
                 let aimed = unsafe {
                     let player = self.native(GET_PLAYER_INDEX, &[]).ok();
-                    let mut buf = [0u64; 2];
+                    let mut buf = Out([0u64; 2]);
                     let ok = player.is_some_and(|player| {
                         self.native(
                             GET_ENTITY_FREE_AIMING_AT,
@@ -11930,7 +12511,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                         )
                         .is_ok_and(|r| r[0] != 0)
                     });
-                    if ok && buf[0] != 0 { Some(buf) } else { None }
+                    if ok && buf[0] != 0 { Some(buf.0) } else { None }
                 };
                 if let Some(found) = aimed {
                     ent = found;
@@ -12054,7 +12635,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     // is made the script's so the call accepts it.
                     // SAFETY: as above.
                     let _ = unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[ent[0], ent[1], 1, 1]) };
-                    let mut e = ent;
+                    let mut e = Out(ent);
                     let _ = unsafe {
                         self.native(
                             DELETE_ENTITY_NATIVE,
@@ -12314,8 +12895,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             // The floor under you — the spawn snap's own query, asked
             // for from high above so the height never looks under the
             // map.
-            let mut ground = [0u64; 2];
-            let mut normal = [0u64; 2];
+            let mut ground = Out([0u64; 2]);
+            let mut normal = Out([0u64; 2]);
             let hit = self.native(
                 GET_GROUND_Z_AND_NORMAL,
                 &[
@@ -12435,10 +13016,18 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         let center = [hx, hy, hz];
         for (e, pos, dist) in unsafe { self.sbx_scan(center, 25.0, true, true) } {
             if dist < 1.6 {
-                // Swallowed: the core deletes what reaches it.
+                // Swallowed: the core deletes what reaches it — never the
+                // game's own story ones (Kerosene's rule): a mission's
+                // ped or car, the other lead, stays at the core.
+                // SAFETY: as above.
+                if unsafe { self.native(IS_ENTITY_A_MISSION_ENTITY, &[e[0], e[1]]) }
+                    .is_ok_and(|r| r[0] & 0xFF != 0)
+                {
+                    continue;
+                }
                 // SAFETY: as above.
                 let _ = unsafe { self.native(SET_ENTITY_AS_MISSION_ENTITY, &[e[0], e[1], 1, 1]) };
-                let mut ee = e;
+                let mut ee = Out(e);
                 let _ = unsafe { self.native(DELETE_ENTITY_NATIVE, &[ee.as_mut_ptr() as u64, 0]) };
                 continue;
             }
@@ -13375,8 +13964,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // Falling fast: the last few metres slow to the landing
                 // speed — the ground's height from the title's own query.
                 let [xb, yb, _] = at.map(f32::to_bits);
-                let mut ground = [0u64; 2];
-                let mut normal = [0u64; 2];
+                let mut ground = Out([0u64; 2]);
+                let mut normal = Out([0u64; 2]);
                 let args = [
                     u64::from(xb) | u64::from(yb) << 32,
                     3000.0f32.to_bits() as u64,
@@ -15527,6 +16116,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn bodyshape_tick(&self, frame: u64) {
+        if !BODY_SHAPING {
+            return;
+        }
         match SHAPE_OK.load(Ordering::Relaxed) {
             1 => {}
             0 => {
@@ -16262,7 +16854,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         if frame < pending.next_at {
             return;
         }
-        for (id, value) in pending.rows.drain(..pending.rows.len().min(2)) {
+        // One row at a time, spaced out: if one of them takes the game
+        // down, the crash guard knows which.
+        pending.next_at = frame + PINS_ROW_GAP;
+        for (id, value) in pending.rows.drain(..pending.rows.len().min(1)) {
+            if crate::crashguard::quarantined(&id) {
+                log(&format!("pins: {id} left off — the game closed right after it last time"));
+                continue;
+            }
             match apply(&id, value) {
                 Some(Ok(line)) => log(&format!(
                     "pins: {id} restored{}",
@@ -16317,6 +16916,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let snapshot: Vec<(String, Value)> = crate::pins::all()
                 .into_iter()
                 .filter(|(id, _)| crate::pins::locked(id) && !crate::pins::restore_denied(id))
+                .filter(|(id, _)| !crate::crashguard::quarantined(id))
                 .collect();
             if snapshot.is_empty() {
                 return;
@@ -16335,13 +16935,226 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
     }
 
+    /// The part of the work that needs a script behind its natives: the
+    /// sandbox toys and guns, the explosive rounds, the body shape.
+    ///
+    /// # Safety
+    /// From a job posted to a script thread.
+    unsafe fn script_side(&self, frame: u64) {
+        // SAFETY: forwarded from this function's contract.
+        timed!(REGION_JOBS, unsafe { self.sandbox_tick(frame) });
+        // Explosive and incendiary rounds: every frame, as a shot shows
+        // on its own frame only.
+        let rounds = FLAGS_ON
+            .try_lock()
+            .map(|on| (on.contains("weapons.explosive_ammo"), on.contains("weapons.fire_ammo")))
+            .unwrap_or_default();
+        if rounds.0 || rounds.1 {
+            // SAFETY: as above.
+            unsafe { self.shot_rounds_tick(frame, rounds.0, rounds.1) };
+        }
+        // SAFETY: as above.
+        timed!(REGION_JOBS, unsafe { self.bodyshape_tick(frame) });
+    }
+
+    /// Fast health regeneration (Kerosene's): the game's own recharge
+    /// multiplier does nothing, so the health is topped up by hand, twice
+    /// a second, a second and a half after the last hit.
+    ///
+    /// # Safety
+    /// On the title's thread, from `work`.
+    unsafe fn regen_tick(&self, frame: u64) {
+        static LAST_HEALTH: AtomicU32 = AtomicU32::new(0);
+        static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
+        // SAFETY (the natives below): the player's own reference.
+        let Ok(me) = (unsafe { self.native(PLAYER_PED_ID, &[]) }) else {
+            return;
+        };
+        if me[0] == 0 {
+            return;
+        }
+        let read = |hash: u64, args: &[u64]| {
+            unsafe { self.native(hash, args) }.ok().map(|r| r[0] as u32 as i32)
+        };
+        let Some(health) = read(GET_ENTITY_HEALTH, &[me[0], me[1]]) else {
+            return;
+        };
+        let Some(most) = read(GET_ENTITY_MAX_HEALTH, &[me[0], me[1], 0]) else {
+            return;
+        };
+        let last = LAST_HEALTH.swap(health.max(0) as u32, Ordering::Relaxed) as i32;
+        if health < last {
+            HOLD_UNTIL.store(frame + 90, Ordering::Relaxed);
+        }
+        if health <= 0
+            || most <= 0
+            || health >= most
+            || frame < HOLD_UNTIL.load(Ordering::Relaxed)
+            || read(IS_PED_DEAD_OR_DYING, &[me[0], me[1], 1]).is_some_and(|d| d & 0xFF != 0)
+        {
+            return;
+        }
+        let next = most.min(health + (most / 25).max(1));
+        // SET_ENTITY_HEALTH: the entity, the health, no killer, two flags.
+        let _ = unsafe { self.native(SET_ENTITY_HEALTH, &[me[0], me[1], next as u64, 0, 0, 0, 0]) };
+        LAST_HEALTH.store(next as u32, Ordering::Relaxed);
+    }
+
+    /// CptnMath's verification of the letterbox switch, once: the kill
+    /// switch's write in the title's own letterbox-off routine proves both
+    /// addresses.
+    fn no_bars_ok(&self) -> bool {
+        static OK: OnceLock<bool> = OnceLock::new();
+        *OK.get_or_init(|| {
+            let mut code = [0u8; 8];
+            mem::read(self.base + LETTERBOX_OFF, &mut code)
+                && code[..2] == [0xC6, 0x05]
+                && code[6..] == [1, 0xC3]
+                && (LETTERBOX_OFF + 7).wrapping_add_signed(i32::from_le_bytes([
+                    code[2], code[3], code[4], code[5],
+                ]) as isize)
+                    == LETTERBOX_KILL
+        })
+    }
+
+    /// The trainer is leaving: what the kept-up switches changed in the
+    /// world is given back, as no keeper runs after this. The saved
+    /// settings are not touched.
+    ///
+    /// # Safety
+    /// On the title's thread, from the shutdown's drain.
+    unsafe fn restore_kept(&self, frame: u64) {
+        let one = 1.0f32.to_bits() as usize;
+        if NOCLIP.swap(false, Ordering::Relaxed) {
+            // SAFETY: forwarded from this function's contract.
+            let _ = unsafe { self.noclip_restore(frame) };
+        }
+        FLY_ON.store(false, Ordering::Relaxed);
+        if FLY_PINNED.load(Ordering::Relaxed) {
+            // SAFETY: as above; off, it gives gravity and ragdoll back.
+            unsafe { self.fly_tick(frame) };
+        }
+        FREECAM_ON.store(false, Ordering::Relaxed);
+        // The editor, disengaging, must not turn the flight back on.
+        FREECAM_BEFORE.store(0, Ordering::Relaxed);
+        // SAFETY: as above; off, it gives the body back.
+        unsafe { self.freecam_tick() };
+        if WORLD_GRAVITY.swap(0, Ordering::Relaxed) != 0 {
+            // SAFETY: as above; level 0 is the world's own.
+            let _ = unsafe { self.native(SET_GRAVITY_LEVEL, &[0]) };
+        }
+        if SEA_LEVEL.swap(0, Ordering::Relaxed) != 0 {
+            // SAFETY: as above; the captured heights go back.
+            let _ = unsafe { self.sea_write(SEA_LEVELS[0]) };
+        }
+        if FREEZE_TRAFFIC.swap(false, Ordering::Relaxed) {
+            FREEZE_LIFT_TRAFFIC.store(true, Ordering::Relaxed);
+        }
+        if FREEZE_PEDS.swap(false, Ordering::Relaxed) {
+            FREEZE_LIFT_PEDS.store(true, Ordering::Relaxed);
+        }
+        if FREEZE_LIFT_TRAFFIC.load(Ordering::Relaxed) || FREEZE_LIFT_PEDS.load(Ordering::Relaxed) {
+            // SAFETY: as above; one pass lifting everything in range.
+            unsafe { self.freeze_tick(frame) };
+        }
+        FAST_RUN.store(false, Ordering::Relaxed);
+        if let Some((at, old)) = RUN_HELD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Only while it still holds what we wrote there.
+            let mut now = [0u8; 4];
+            if mem::read(at, &mut now) && f32::from_le_bytes(now) == FAST_RUN_MULT {
+                mem::write(at, &old.clamp(0.0, 2.0).to_le_bytes());
+            }
+        }
+        if NO_BARS.swap(false, Ordering::Relaxed) && self.no_bars_ok() {
+            mem::write(self.base + LETTERBOX_KILL, &[0]);
+        }
+        HIDE_HUD.store(false, Ordering::Relaxed);
+        if WEATHER_KEEP.swap(false, Ordering::Relaxed) {
+            // SAFETY: as above; the weather moves again.
+            let _ = unsafe { self.native(SET_WEATHER_TYPE_FROZEN, &[0]) };
+        }
+        CLEAR_LOOP.store(false, Ordering::Relaxed);
+        RIOT_ON.store(false, Ordering::Relaxed);
+        BRAKE_POWER.store(0, Ordering::Relaxed);
+        let top = TOP_SPEED_KEPT.swap(one, Ordering::Relaxed) != one;
+        let boost = BOOST_KEPT.swap(one, Ordering::Relaxed) != one;
+        TOP_SPEED_MULT.store(one, Ordering::Relaxed);
+        BOOST_MULT.store(one, Ordering::Relaxed);
+        if top || boost {
+            // SAFETY: as above; the references are two slots each.
+            let car = unsafe { self.native(PLAYER_PED_ID, &[]) }
+                .ok()
+                .filter(|me| me[0] != 0)
+                .and_then(|me| unsafe { self.native(GET_VEHICLE_PED_IS_USING, &[me[0], me[1]]) }.ok())
+                .filter(|v| v[0] != 0);
+            if let Some(car) = car {
+                // SAFETY: as above; 1.0 is the game's own.
+                unsafe {
+                    if top {
+                        let _ = self.native(MODIFY_VEHICLE_TOP_SPEED, &[car[0], car[1], one as u64]);
+                    }
+                    if boost {
+                        let _ = self.native(SET_VEHICLE_CHEAT_POWER_INCREASE, &[car[0], car[1], one as u64]);
+                    }
+                }
+            }
+        }
+        // A scene still loading stops where it is.
+        LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::spooner::set_editor(false);
+        if scriptthread::open() {
+            RESTORE_PENDING.store(true, Ordering::Relaxed);
+            scriptthread::post(scriptthread::Want::Script, move |_| {
+                if let Some(game) = GAME.get() {
+                    // SAFETY: inside a script thread.
+                    unsafe { game.restore_script_side(frame) };
+                }
+                RESTORE_PENDING.store(false, Ordering::Relaxed);
+            });
+        }
+    }
+
+    /// The half of the restore the script threads own: the editor's camera
+    /// and held object, and what the sandbox toys left floating or frozen.
+    ///
+    /// # Safety
+    /// Inside a script thread.
+    unsafe fn restore_script_side(&self, frame: u64) {
+        // SAFETY: forwarded from this function's contract; with the editor
+        // off its own tick disengages.
+        unsafe { self.spooner_job(frame) };
+        SBX_INVERTER.store(false, Ordering::Relaxed);
+        SBX_LOWGRAV.store(false, Ordering::Relaxed);
+        let mut floating: Vec<(u64, u64)> = Vec::new();
+        floating.extend(
+            SBX_LIFTED.lock().unwrap_or_else(|e| e.into_inner()).drain(..).map(|(a, b, _)| (a, b)),
+        );
+        floating.extend(SBX_LOWGRAV_SET.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
+        floating.extend(
+            SBX_GUN_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).map(|(a, b, _)| (a, b)),
+        );
+        let held = std::mem::take(&mut *SBX_TK_HELD.lock().unwrap_or_else(|e| e.into_inner()));
+        if held.0 != 0 {
+            floating.push(held);
+        }
+        for (a, b) in floating {
+            // SAFETY: as above; the reference and a bool.
+            let _ = unsafe { self.native(SET_ENTITY_HAS_GRAVITY, &[a, b, 1]) };
+        }
+        let frozen: Vec<(u64, u64)> =
+            SBX_FROZEN_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for (a, b) in frozen {
+            // SAFETY: as above.
+            let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[a, b, 0]) };
+        }
+    }
+
     /// Our work on the title's thread: what was asked, then what is kept
     /// up.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn work(&self) {
-        let frame = FRAMES.load(Ordering::Relaxed);
+    unsafe fn work(&self, frame: u64) {
         // The shutdown's drain, ahead of everything else — even of the
         // trainer's switch: `quit` asked for every kept-up cheat to be
         // turned off through the title before the hook comes down, so
@@ -16398,6 +17211,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
             }
             unsafe { self.weapon_dmg_tick(frame) };
+            // SAFETY: as above; what no flag covers is given back.
+            unsafe { self.restore_kept(frame) };
             // Vehicle spawn cleanup is one-shot and only changes live state.
             *CLOCK_FREEZE.lock().unwrap_or_else(|e| e.into_inner()) = None;
             // A creation request still on its way gives its model back.
@@ -16453,17 +17268,17 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         timed!(REGION_MACHINES, unsafe { self.weather_tick(frame) });
         // SAFETY: as above; the freeze scans and the sea level writes.
         timed!(REGION_MACHINES, unsafe { self.freeze_tick(frame) });
-        // SAFETY: as above; the sandbox's toys on their own paces.
-        timed!(REGION_MACHINES, unsafe { self.sandbox_tick(frame) });
         // SAFETY: as above; the mod shop's requests and fit checks.
+        if frame.is_multiple_of(30) && FLAGS_ON.try_lock().is_ok_and(|on| on.contains("player.regen")) {
+            // SAFETY: forwarded from this function's contract.
+            timed!(REGION_KEEPERS, unsafe { self.regen_tick(frame) });
+        }
         timed!(REGION_MACHINES, unsafe { self.vshop_tick(frame) });
         timed!(REGION_MACHINES, unsafe { self.spooner_tick(frame) });
         // SAFETY: as above; the brake power's per-frame scaling.
         timed!(REGION_MACHINES, unsafe { self.brake_tick(frame) });
         // SAFETY: as above; the super jump's per-frame flight.
         timed!(REGION_MACHINES, unsafe { self.superjump_tick(frame) });
-        // SAFETY: as above; the body shape keeper.
-        timed!(REGION_MACHINES, unsafe { self.bodyshape_tick(frame) });
         // SAFETY: as above; the pinned rows' boot restore.
         timed!(REGION_PINS, unsafe { self.pins_tick(frame) });
         // The body-switch carry-over's pump: no grant in flight, a
@@ -16548,7 +17363,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if lock_cash > 0 || lock_bank >= 0 {
                 if lock_cash > 0
                     && CASH.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-                    && money::cash().is_some_and(|now| (now as i64) < lock_cash)
+                    && Wallet::checked(self.base, self.size as u32)
+                        .ok()
+                        // SAFETY: the getter takes nothing.
+                        .is_some_and(|w| unsafe { w.cash_balance() } < lock_cash)
                 {
                     // SAFETY: forwarded from this function's contract.
                     if let Err(why) = unsafe { self.perform(&Request::AddCashTo(lock_cash), frame) }
@@ -17008,20 +17826,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         });
 
         timed!(REGION_KEEPERS, if NO_BARS.load(Ordering::Relaxed) {
-            // CptnMath's verification, once: the kill switch's write in
-            // the title's own letterbox-off routine proves both RVAs.
-            static NO_BARS_OK: OnceLock<bool> = OnceLock::new();
-            let ok = *NO_BARS_OK.get_or_init(|| {
-                let mut code = [0u8; 8];
-                mem::read(self.base + LETTERBOX_OFF, &mut code)
-                    && code[..2] == [0xC6, 0x05]
-                    && code[6..] == [1, 0xC3]
-                    && (LETTERBOX_OFF + 7).wrapping_add_signed(i32::from_le_bytes([
-                        code[2], code[3], code[4], code[5],
-                    ]) as isize)
-                        == LETTERBOX_KILL
-            });
-            if ok {
+            if self.no_bars_ok() {
                 mem::write(self.base + LETTERBOX_KILL, &[1]);
             }
         });
@@ -17129,26 +17934,16 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         {
             MONEY.store(i64::from(out[0] as u32 as i32), Ordering::Relaxed);
         }
-        // The bank balance from the title's stat engine, read on this
-        // thread when the menu asks for `player.bank`'s value.
-        if BANK_SAMPLE.swap(false, Ordering::Relaxed)
-            && let Some(owner) = self.inventory()
-            && let Some(bank) = self.currency_balance(owner, 0x545AA73A)
-        {
-            // The title's own bank getter (0x00B7C910, disassembled)
-            // adds a second bucket — 0x3CC9BCDC — to the bank's: what
-            // the HUD shows is the sum, the write's math is done in
-            // those terms, and the menu reads the same sum so the
-            // figure never drifts by the second account's content.
-            let second = self.currency_balance(owner, 0x3CC9BCDC).unwrap_or(0);
-            BANK.store(bank + second, Ordering::Relaxed);
-        }
-        // Same for the cash on hand (hash 0x96F2DE61), for `player.cash`.
-        if CASH_SAMPLE.swap(false, Ordering::Relaxed)
-            && let Some(owner) = self.inventory()
-            && let Some(cash) = self.cash_balance(owner)
-        {
-            CASH_BAL.store(cash, Ordering::Relaxed);
+        // Cash and bank, for `player.cash` and `player.bank`: asked for
+        // by the menu, read by the title's own getters in a script thread.
+        let bank_asked = BANK_SAMPLE.swap(false, Ordering::Relaxed);
+        let cash_asked = CASH_SAMPLE.swap(false, Ordering::Relaxed);
+        if (bank_asked || cash_asked) && frame.is_multiple_of(5) {
+            self.sample_wallet();
+        } else {
+            // Not this frame: the ask stays for the next one.
+            BANK_SAMPLE.fetch_or(bank_asked, Ordering::Relaxed);
+            CASH_SAMPLE.fetch_or(cash_asked, Ordering::Relaxed);
         }
         });
         // Infinite fuel and nitro: the tank's fraction, its floor and the
@@ -17309,6 +18104,31 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             // then the condition above stays true and the calls would run
             // every update.
             FLAGS_AT.store(frame, Ordering::Relaxed);
+        }
+        // The kept-up flags whose native holds for one frame only: the
+        // slow keep above let them lapse almost at once (no police and
+        // no people did nothing).
+        if FLAGS_ANY.load(Ordering::Relaxed) {
+            let now: Vec<&'static str> = FLAGS_ON
+                .try_lock()
+                .map(|on| on.iter().copied().collect())
+                .unwrap_or_default();
+            for f in now.into_iter().filter_map(flag) {
+                let (hash, args) = f.on;
+                if hash == SUPPRESS_CRIME_THIS_FRAME {
+                    // SAFETY: forwarded from this function's contract.
+                    let _ = unsafe { self.native_on(f.target, hash, args) };
+                } else if hash == SET_PED_DENSITY_MULTIPLIER_THIS_FRAME {
+                    for hash in [
+                        SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                        SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                        SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                    ] {
+                        // SAFETY: as above; one float multiplier.
+                        let _ = unsafe { self.native_on(f.target, hash, args) };
+                    }
+                }
+            }
         }
         // Clear area's continuous mode: the sweep again twice a second.
         if CLEAR_LOOP.load(Ordering::Relaxed) && frame.is_multiple_of(30) {
@@ -17905,8 +18725,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     )
                 };
                 let [xb, yb, _] = [x, y, 0.0].map(f32::to_bits);
-                let mut ground = [0u64; 2];
-                let mut normal = [0u64; 2];
+                let mut ground = Out([0u64; 2]);
+                let mut normal = Out([0u64; 2]);
                 let args = [
                     u64::from(xb) | u64::from(yb) << 32,
                     3000.0f32.to_bits() as u64,
@@ -18009,7 +18829,12 @@ fn work_waits(frame: u64) -> bool {
     // Never waits for the menu's thread: a queue it holds now is looked at
     // next frame.
     let asked = QUEUE.try_lock().is_ok_and(|q| !q.is_empty());
+    // Once the world is there, every frame: each toy watches its own
+    // switch, and a gate that had to name them all left the ones it
+    // forgot (the fun guns among them) asleep unless something else
+    // happened to be on.
     asked
+        || WORLD_REACHED.load(Ordering::Relaxed)
         // The shutdown's drain must run even with nothing else pending.
         || FLAGS_DRAIN.load(Ordering::Relaxed)
         || SAMPLE.load(Ordering::Relaxed)
@@ -18034,6 +18859,12 @@ fn work_waits(frame: u64) -> bool {
         // Clear area's continuous sweep runs twice a second while on.
         || CLEAR_LOOP.load(Ordering::Relaxed)
         || (WORLD_ON.load(Ordering::Relaxed) && crate::is_open() && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
+        // The spooner: its requests, its creations in flight and its
+        // editor each need the loop up on their own.
+        || crate::spooner::editor_on()
+        || EDITOR_ENGAGED.load(Ordering::Relaxed)
+        || OBJ_SPAWN_JOBS.try_lock().is_ok_and(|j| !j.is_empty())
+        || !LOAD_QUEUE.try_lock().is_ok_and(|q| q.is_empty())
         // A spawn's clean-up is due, or the clock is frozen on its hour.
         || SPAWN_CLEAN.try_lock().is_ok_and(|c| !c.is_empty())
         || SPAWN_SETTLE.try_lock().is_ok_and(|c| !c.is_empty())
@@ -18220,6 +19051,7 @@ pub(super) extern "win64" fn frame_hook() {
     unsafe { (game.cheats_update)() };
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     cost_publish(frame);
+    crate::crashguard::tick();
     // The title's update step is its frame: the FPS panel counts it.
     if BROKEN.load(Ordering::Relaxed) || quit_requested() || !work_waits(frame) {
         return;
@@ -18278,23 +19110,60 @@ unsafe extern "win64" fn deferred(_ticket: *mut u32) {
         RAN_LATER.fetch_add(1, Ordering::Relaxed);
     }
     WORK_THREAD.store(thread_id(), Ordering::Relaxed);
+    let frame = FRAMES.load(Ordering::Relaxed);
+    // The trainer's work stays on the title's own thread, where it was
+    // written: a script thread calling the title's cheat dispatcher took
+    // the game down. Only what needs a script behind it goes to one
+    // (`script_side` and the posted jobs).
     // Timed for the details panel's Trainer row: this and the script
     // jobs are the whole of what the trainer costs the title's threads.
     let start = std::time::Instant::now();
-    // SAFETY: this is the deferred call, on the title's thread.
-    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| unsafe { game.work() })) {
+    run_work(game, frame);
+    cost_add(start.elapsed().as_nanos() as u64);
+    if !BROKEN.load(Ordering::Relaxed)
+        && crate::trainer_enabled()
+        && scriptthread::open()
+        && !SCRIPT_SIDE_POSTED.swap(true, Ordering::Relaxed)
+    {
+        scriptthread::post(Want::Home, move |_| {
+            SCRIPT_SIDE_POSTED.store(false, Ordering::Relaxed);
+            let _activity = HookActivity::enter();
+            if !quit_requested()
+                && !BROKEN.load(Ordering::Relaxed)
+                && let Some(game) = GAME.get()
+                && let Err(panic) =
+                    catch_unwind(AssertUnwindSafe(|| unsafe { game.script_side(frame) }))
+            {
+                BROKEN.store(true, Ordering::Relaxed);
+                log(&format!("script side panicked: {}", panic_text(&*panic)));
+            }
+        });
+    } else if frame.is_multiple_of(600) {
+        // A job no thread took was dropped after ten seconds: ask again.
+        SCRIPT_SIDE_POSTED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// One script-side job in the queue at a time.
+static SCRIPT_SIDE_POSTED: AtomicBool = AtomicBool::new(false);
+
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic".into())
+}
+
+fn run_work(game: &Game, frame: u64) {
+    // SAFETY: on the title's thread, from the deferred call.
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| unsafe { game.work(frame) })) {
         BROKEN.store(true, Ordering::Relaxed);
-        let why = panic
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic".into());
-        log(&format!("work panicked: {why}"));
+        log(&format!("work panicked: {}", panic_text(&*panic)));
         eprintln!(
             "CptnTrainer: game actions: the trainer's work in the title failed; nothing more is done there"
         );
     }
-    cost_add(start.elapsed().as_nanos() as u64);
 }
 
 fn ask(request: Request) {
@@ -18399,8 +19268,10 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "player.cash" | "player.bank" => Ok(()),
         // The body shape rows never gate on the feature check either:
         // the keeper's lock message answers the first actual use.
-        "player.bodyfat" | "player.bodymuscle" | "player.bodyreset" => Ok(()),
-        id if id.starts_with("player.bodyctl.") => Ok(()),
+        "player.bodyfat" | "player.bodymuscle" | "player.bodyreset" if BODY_SHAPING => Ok(()),
+        id if BODY_SHAPING && id.starts_with("player.bodyctl.") => Ok(()),
+        "player.bodyfat" | "player.bodymuscle" | "player.bodyreset" => Err(NO_BODY_SHAPING.into()),
+        id if id.starts_with("player.bodyctl.") => Err(NO_BODY_SHAPING.into()),
         // The Give Item money rows are technique probes: each reports
         // its own misses when pressed, so nothing greys out up front.
         id if id.starts_with("give.") => Ok(()),
@@ -18611,18 +19482,11 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 })
         }),
         "world.clear_area" | "world.clear_radius" | "world.clear_area_loop" => game.ready(&[], true).and_then(|()| {
-            // The table's own pass deletes out of the vehicle pool —
-            // CLEAR_AREA itself may not be registered, so it is only
-            // an extra: the item needs the ped's place and at least
-            // one way to remove an entity.
-            let base = [PLAYER_PED_ID, GET_ENTITY_COORDS]
+            [PLAYER_PED_ID, SET_ENTITY_AS_MISSION_ENTITY, DELETE_ENTITY_NATIVE]
                 .iter()
-                .all(|&hash| game.natives.find(hash).is_some());
-            let deleter = game.natives.find(CLEAR_AREA).is_some()
-                || DELETE_ENTITY
-                    .iter()
-                    .any(|&hash| game.natives.find(hash).is_some());
-            (base && deleter).then_some(()).ok_or_else(|| {
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| {
                 "Not in this executable: the title's natives for it were not found.".to_owned()
             })
         }),
@@ -19048,14 +19912,6 @@ fn available(id: &str) -> Option<Result<(), String>> {
     Some(answer)
 }
 
-/// Left/Right on a money item: the wallet's scan runs here so the
-/// arrows have a real value to move from — Enter still writes it.
-fn wake(id: &str) {
-    if matches!(id, "player.cash" | "player.bank") {
-        money::wake();
-    }
-}
-
 /// A deterministic pseudo-random pair in 0..1 from a frame and a
 /// seed — the sandbox's scatter, stable within the frame.
 fn sbx_random01(frame: u64, seed: u64) -> (f32, f32) {
@@ -19131,7 +19987,7 @@ fn value(id: &str) -> Option<Value> {
             if stat >= 0 {
                 Value::Number(stat as f64)
             } else {
-                Value::Number(f64::from(money::cash().unwrap_or(0)))
+                Value::Number(0.0)
             }
         }
         "player.bank" => {
@@ -19143,7 +19999,7 @@ fn value(id: &str) -> Option<Value> {
             if stat >= 0 {
                 Value::Number(stat as f64)
             } else {
-                Value::Number(f64::from(money::bank().unwrap_or(0)))
+                Value::Number(0.0)
             }
         }
         "player.bodyfat" | "player.bodymuscle" => {
@@ -19363,6 +20219,13 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         return Some(Err(TRAINER_OFF.into()));
     }
     let _game = GAME.get()?;
+    // Written down before anything is asked of the title, so a crash has a
+    // name at the next start. A quarantined row only gets here when the
+    // player asks for it: it gets its chance back.
+    if !matches!(value, Value::Bool(false) | Value::Index(0)) {
+        crate::crashguard::forgive(id);
+        crate::crashguard::arm(id);
+    }
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {
         ask(request);
         Ok(Some(line))
@@ -19413,7 +20276,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             // Top the wallet up to this total through the title's
             // reward path (the same sync "Current Cash" grants with,
             // but absolute: only the missing difference is granted).
-            money::wake();
             asked(
                 Request::AddCashTo(amount),
                 format!("Asked to sync the cash to {amount}."),
@@ -19426,9 +20288,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             if pin >= 0 && amount > pin {
                 LOCK_BANK.store(amount, Ordering::Relaxed);
             }
-            // Set through the inventory's own cash items (CptnMath's
-            // walk): the write is direct, validated and read back.
-            money::wake();
+            // Paid in through the title's own deposit transaction.
             asked(
                 Request::SetBank(amount),
                 format!("Asked to set the bank to {amount}."),
@@ -20209,7 +21069,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         }
         ("player.lock_cash", Value::Bool(on)) => {
             if on {
-                let now = money::cash().map(|c| c as i64).unwrap_or(0).max(1);
+                let now = CASH_BAL.load(Ordering::Relaxed).max(0);
                 LOCK_CASH.store(now, Ordering::Relaxed);
                 Ok(Some(format!("Cash locked at {now}: what you spend is paid back.")))
             } else {
@@ -20965,7 +21825,8 @@ pub(super) unsafe fn start(base: usize, info: &Image, sites: Sites, hooked: Resu
         available,
         value,
         apply,
-        wake,
+        // No money item scans memory any more.
+        wake: |_| {},
     });
     provide_player();
     if let Ok(text) = std::env::var("CPTNTRAINER_GAME_ACTIONS_RUN") {
@@ -21093,4 +21954,196 @@ mod character_slot_tests {
         assert_eq!(clean_name("  Safe\nName=ignored#  "), "SafeNameignored");
         assert_eq!(clean_name("\r\n"), "");
     }
+}
+
+/// Whether `vk` is down, from the key state or the keyboard hook.
+/// Forward and right (level) of a camera rotation, for the flights.
+fn flight_axes(rotation: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let f = rot_to_dir(rotation);
+    let level = (f[0] * f[0] + f[1] * f[1]).sqrt().max(1.0e-4);
+    (f, [f[1] / level, -f[0] / level, 0.0])
+}
+
+fn pads() -> std::sync::MutexGuard<'static, crate::poll::Pads> {
+    NOCLIP_PAD
+        .get_or_init(|| Mutex::new(crate::poll::Pads::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pad's part of a flight: forward, side, up and fast (L3 held).
+fn pad_flight() -> (f32, f32, f32, bool) {
+    let mut pads = pads();
+    let fast = pads.buttons() & crate::input::PAD_L3 != 0;
+    let (lx, ly, _, _, lt, rt) = pads.sticks().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+    (ly, lx, rt - lt, fast)
+}
+
+/// The pad as editor keys: what XInput button stands for which key.
+/// Held: (the fresh or repeating presses, the Back modifier).
+fn editor_pad_keys(held_object: bool) -> Vec<u8> {
+    static LAST: Mutex<(u16, Option<std::time::Instant>)> = Mutex::new((0, None));
+    let buttons = pads().buttons();
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = buttons & !last.0;
+    let repeat = last.1.is_some_and(|t| now >= t);
+    if fresh != 0 {
+        last.1 = Some(now + std::time::Duration::from_millis(320));
+    } else if repeat {
+        last.1 = Some(now + std::time::Duration::from_millis(90));
+    }
+    last.0 = buttons;
+    // Under the menu nothing acts, and what is held there stays spent.
+    if crate::is_open() {
+        return Vec::new();
+    }
+    pad_editor_map(fresh, if repeat { buttons } else { 0 }, buttons, held_object)
+}
+
+fn pad_editor_map(fresh: u16, repeating: u16, down: u16, held_object: bool) -> Vec<u8> {
+    const UP: u16 = 0x0001;
+    const DOWN: u16 = 0x0002;
+    const LEFT: u16 = 0x0004;
+    const RIGHT: u16 = 0x0008;
+    const START: u16 = 0x0010;
+    const BACK: u16 = 0x0020;
+    const L3: u16 = 0x0040;
+    const R3: u16 = 0x0080;
+    const LB: u16 = 0x0100;
+    const RB: u16 = 0x0200;
+    const A: u16 = 0x1000;
+    const B: u16 = 0x2000;
+    const X: u16 = 0x4000;
+    const Y: u16 = 0x8000;
+    let map: &[(u16, u8)] = if down & BACK != 0 {
+        &[
+            (A, 0x75),
+            (Y, 0x76),
+            (X, b'O'),
+            (START, b'B'),
+            (B, 0x08),
+            (UP, 0x21),
+            (DOWN, 0x22),
+            (LEFT, b'U'),
+            (RIGHT, b'P'),
+            (LB, b'N'),
+            (RB, 0x09),
+            (R3, b'V'),
+            (L3, b'H'),
+        ]
+    } else {
+        &[
+            (UP, 0x26),
+            (DOWN, 0x28),
+            (LEFT, 0x25),
+            (RIGHT, 0x27),
+            (A, 0x0D),
+            (B, 0x2E),
+            (X, b'T'),
+            (Y, b'G'),
+            (LB, b'Q'),
+            (RB, b'E'),
+            (R3, b'X'),
+            (START, b'C'),
+        ]
+    };
+    let again = UP | DOWN | LB | RB;
+    map.iter()
+        .filter(|&&(bit, _)| fresh & bit != 0 || repeating & again & bit != 0)
+        // RB + A opens the menu: it places nothing.
+        .filter(|&&(bit, _)| !(bit == A && down & RB != 0))
+        .map(|&(bit, vk)| match (held_object, vk) {
+            // A held object is raised and lowered by the D-pad.
+            (true, 0x26) if bit == UP => b'R',
+            (true, 0x28) if bit == DOWN => b'F',
+            _ => vk,
+        })
+        .collect()
+}
+
+fn key_is_down(vk: u8) -> bool {
+    // SAFETY: a Win32 call with no safety requirements.
+    let state = unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk))
+    };
+    state as u16 & 0x8000 != 0 || crate::knobs::ll_key(vk)
+}
+
+/// The free pointer: its clicks and wheel, added to the keys.
+fn editor_mouse(pressed: &mut Vec<u8>) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let button = |bit: u8, vk: u8| crate::knobs::ll_button(bit).unwrap_or_else(|| key_is_down(vk));
+    let now = u8::from(button(0, 0x01)) | u8::from(button(1, 0x02)) << 1;
+    let fresh = now & !HELD.swap(now, Ordering::Relaxed);
+    if !crate::knobs::editor_cursor() {
+        return;
+    }
+    let notches = crate::knobs::take_wheel();
+    if notches != 0 {
+        crate::spooner::step_object(-(notches as isize));
+    }
+    if fresh & 2 != 0 {
+        crate::knobs::set_editor_cursor(false);
+        return;
+    }
+    if fresh & 1 == 0 {
+        return;
+    }
+    let mut p = POINT { x: 0, y: 0 };
+    let Some((x0, y0, x1, y1)) = crate::knobs::game_rect() else {
+        return;
+    };
+    // SAFETY: a plain query into the local point.
+    if unsafe { GetCursorPos(&mut p) } == 0 || p.x < x0 || p.x >= x1 || p.y < y0 || p.y >= y1 {
+        return;
+    }
+    let scale = 1080.0 / (y1 - y0).max(1) as f32;
+    let (x, y) = ((p.x - x0) as f32 * scale, (p.y - y0) as f32 * scale);
+    if crate::spooner::click(x, y, (x1 - x0) as f32 * scale) == crate::spooner::Click::World {
+        pressed.push(0x0D);
+    }
+}
+
+/// The editor keys that act this tick: a fresh press, then a repeat
+/// while held. Nothing while the menu is open or the game is behind.
+fn editor_keys() -> Vec<u8> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut front = 0u32;
+    // SAFETY: plain window queries; a null window leaves `front` at zero.
+    let ours = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
+        front == GetCurrentProcessId()
+    };
+    let mut held = EDITOR_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let alt = key_is_down(0x12) || key_is_down(0xA4) || key_is_down(0xA5);
+    if !ours || alt || crate::is_open() {
+        held.clear();
+        return Vec::new();
+    }
+    let now = std::time::Instant::now();
+    let mut out = Vec::new();
+    for &vk in crate::spooner::EDITOR_KEYS {
+        let at = held.iter().position(|h| h.0 == vk);
+        // On ZQSD, Q flies left: A takes its place to turn.
+        let physical = if vk == b'Q' && crate::knobs::zqsd() { b'A' } else { vk };
+        match (key_is_down(physical), at) {
+            (true, None) => {
+                out.push(vk);
+                held.push((vk, now + std::time::Duration::from_millis(320)));
+            }
+            (true, Some(i)) if now >= held[i].1 && crate::spooner::repeats(vk) => {
+                out.push(vk);
+                held[i].1 = now + std::time::Duration::from_millis(70);
+            }
+            (false, Some(i)) => {
+                held.swap_remove(i);
+            }
+            _ => {}
+        }
+    }
+    out
 }

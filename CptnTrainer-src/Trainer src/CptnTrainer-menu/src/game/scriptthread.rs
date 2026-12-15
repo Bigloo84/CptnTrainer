@@ -53,9 +53,18 @@ pub(crate) enum Want {
     Thread(u32),
     /// Any thread of a script program that holds this type's record.
     OwnsType(u64),
+    /// A real script thread: one with a script block and its program.
+    Script,
     /// The first script thread that runs (CptnMath's toggles tick: any).
     Any,
+    /// One script thread kept from frame to frame, as a mod's own script
+    /// would be: the trainer's per-frame work. A new one is taken when
+    /// the kept one has not ticked for a tenth of a second.
+    Home,
 }
+
+/// The script thread id [`Want::Home`] keeps (0: none yet).
+static HOME: AtomicU64 = AtomicU64::new(0);
 
 type Job = (Want, Box<dyn FnOnce(&Ctx) + Send>, std::time::Instant);
 static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
@@ -172,7 +181,22 @@ fn tick_inner() {
                         let wanted = match job.0 {
                             Want::Thread(t) => t == id,
                             Want::OwnsType(hash) => owns_type(&ctx, hash),
+                            Want::Script => ctx.script_block().and_then(script_program).is_some(),
                             Want::Any => true,
+                            Want::Home => {
+                                let home = HOME.load(Ordering::Relaxed);
+                                let here = u64::from(id) + 1;
+                                if home == here {
+                                    true
+                                } else if (home == 0 || job.2.elapsed().as_millis() > 100)
+                                    && ctx.script_block().and_then(script_program).is_some()
+                                {
+                                    HOME.store(here, Ordering::Relaxed);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         };
                         if wanted {
                             mine.push(job);

@@ -527,7 +527,7 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // atomics and nothing more.
         let mut swallow = false;
         if !is_release
-            && knobs::pc_open()
+            && knobs::mouse_ours()
             && knobs::in_game_rect(mouse.pt.x, mouse.pt.y) == Some(true)
         {
             let point_is_title = {
@@ -695,7 +695,7 @@ unsafe fn arm_ll() -> bool {
 /// from the key state at each setting — nothing is swallowed then.
 unsafe fn sync_mouse_ll() {
     unsafe {
-        let want = cptn_trainer_menu::knobs::pc_open();
+        let want = cptn_trainer_menu::knobs::mouse_ours();
         let have = MOUSE_LL.load(Ordering::Relaxed) != 0;
         if want == have {
             return;
@@ -760,7 +760,7 @@ pub fn ll_watchdog() {
     let open = cptn_trainer_menu::is_open();
     let was_open = WAS_OPEN.swap(open, Ordering::Relaxed);
     static WAS_PC: AtomicBool = AtomicBool::new(false);
-    let pc = cptn_trainer_menu::knobs::pc_open();
+    let pc = cptn_trainer_menu::knobs::mouse_ours();
     if WAS_PC.swap(pc, Ordering::Relaxed) != pc {
         let tid = MOUSE_LL_TID.load(Ordering::Relaxed);
         // SAFETY: a plain post to the hook thread's queue.
@@ -983,7 +983,12 @@ fn menu_key_blocked(vk: i32) -> bool {
         return true;
     }
     if !cptn_trainer_menu::is_open() {
-        return false;
+        // The hook is system-wide: the editor keeps its keys only while
+        // the game is in front, and never an Alt chord (Alt+Tab).
+        let ll = cptn_trainer_menu::knobs::ll_key;
+        return cptn_trainer_menu::spooner::editor_blocks(vk)
+            && !(ll(0x12) || ll(0xA4) || ll(0xA5))
+            && foreground_is_here();
     }
     MASKED_VKS.contains(&vk) || (vk == 0x46 && ctrl_really_down())
 }
@@ -994,7 +999,7 @@ unsafe extern "system" fn gak_detour(vk: i32) -> i16 {
     let real: unsafe extern "system" fn(i32) -> i16 =
         std::mem::transmute(REAL_GAKS.load(Ordering::Relaxed));
     // The mouse's buttons belong to the New PC menu while it is open.
-    if MOUSE_VKS.contains(&vk) && cptn_trainer_menu::knobs::pc_open() {
+    if MOUSE_VKS.contains(&vk) && cptn_trainer_menu::knobs::mouse_ours() {
         return 0;
     }
     if !menu_key_blocked(vk) {
@@ -1088,7 +1093,17 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
     let result = real(index, state);
     if result == 0 && !state.is_null() {
         let buttons = (*state).Gamepad.wButtons;
-        if cptn_trainer_menu::is_open() {
+        if editor_owns_pad() {
+            // The editor flies with the pad: the title keeps only the
+            // right stick, its camera. What is held at the exit stays
+            // hidden until let go.
+            PAD_HOLD.store(buttons, Ordering::Relaxed);
+            (*state).Gamepad.wButtons = 0;
+            (*state).Gamepad.bLeftTrigger = 0;
+            (*state).Gamepad.bRightTrigger = 0;
+            (*state).Gamepad.sThumbLX = 0;
+            (*state).Gamepad.sThumbLY = 0;
+        } else if cptn_trainer_menu::is_open() {
             (*state).Gamepad.wButtons = buttons & !PAD_MASK;
             // Which menu buttons are down right now: at the close
             // these are the ones that must stay hidden.
@@ -1173,7 +1188,10 @@ fn xinput_to_gi(x: u16) -> u32 {
 /// path's exact rules, in GameInput's bit space.
 fn pad_visible(buttons: u32) -> u32 {
     let down = gi_to_xinput(buttons);
-    let hidden = if cptn_trainer_menu::is_open() {
+    let hidden = if editor_owns_pad() {
+        GI_HOLD.store(down, Ordering::Relaxed);
+        return 0;
+    } else if cptn_trainer_menu::is_open() {
         // Which menu buttons are down right now: at the close these
         // are the ones that must stay hidden.
         GI_HOLD.store(down & PAD_MASK, Ordering::Relaxed);
@@ -1187,6 +1205,11 @@ fn pad_visible(buttons: u32) -> u32 {
         hold
     };
     buttons & !xinput_to_gi(hidden)
+}
+
+/// The spooner editor flies with the pad while the menu is closed.
+fn editor_owns_pad() -> bool {
+    cptn_trainer_menu::spooner::editor_on() && !cptn_trainer_menu::is_open()
 }
 
 /// `IGameInputReading::GetGamepadState`: the reading's state, its menu
@@ -1205,6 +1228,13 @@ unsafe extern "system" fn pad_state_detour(this: *mut c_void, state: *mut u32) -
         if visible != buttons {
             PAD_HIDDEN.fetch_add(1, Ordering::Relaxed);
             state.write_unaligned(visible);
+        }
+        if editor_owns_pad() {
+            // After the buttons: the two triggers, then the left stick
+            // (the right stick, the camera, is left alone).
+            for i in 1..=4 {
+                state.add(i).write_unaligned(0);
+            }
         }
     }
     ok
@@ -1330,7 +1360,7 @@ fn ensure_pad_state() {
 #[inline(never)]
 unsafe extern "system" fn set_cursor_detour(x: i32, y: i32) -> i32 {
     let _activity = DetourActivity::enter();
-    if cptn_trainer_menu::knobs::pc_open() {
+    if cptn_trainer_menu::knobs::mouse_ours() {
         return 1;
     }
     let real: unsafe extern "system" fn(i32, i32) -> i32 =
@@ -1360,7 +1390,7 @@ unsafe extern "system" fn clip_cursor_detour(rect: *const c_void) -> i32 {
     let _activity = DetourActivity::enter();
     let real: unsafe extern "system" fn(*const c_void) -> i32 =
         std::mem::transmute(REAL_CLIP_CURSOR.load(Ordering::Relaxed));
-    if cptn_trainer_menu::knobs::pc_open() && !rect.is_null() {
+    if cptn_trainer_menu::knobs::mouse_ours() && !rect.is_null() {
         if foreground_is_here() {
             return real(std::ptr::null());
         }
@@ -1449,7 +1479,7 @@ unsafe fn hollow_packet(data: *mut u8, available: usize) {
             hollow_keyboard(data.add(RAW_HEADER));
         } else if kind == RIM_TYPEMOUSE
             && available >= RAW_HEADER + 20
-            && cptn_trainer_menu::knobs::pc_open()
+            && cptn_trainer_menu::knobs::mouse_ours()
         {
             hollow_mouse(data.add(RAW_HEADER));
         }

@@ -21,6 +21,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::lang::tr;
+
 use crate::model::{Id, Item, Kind, Page, Value};
 
 pub(crate) mod data {
@@ -169,6 +171,10 @@ pub struct CarState {
     /// The car's model key — the factory versions and the parts of
     /// its other versions are looked up by it.
     pub model: u64,
+    /// Every part of the game's catalog for each slot, slot-aligned.
+    pub every: Vec<Vec<u32>>,
+    /// Why the car does not read, when it does not ("" on foot).
+    pub why: &'static str,
 }
 
 /// What the menu thread asks the game thread to do.
@@ -187,6 +193,49 @@ pub enum Request {
     /// Turn the car into one of its factory versions: the preset's
     /// kit, parts and livery at once.
     ApplyPreset { preset: u32 },
+    /// A random part in every looks slot: body, wheels, paint, lights.
+    RandomLook,
+    /// Fit the parts saved in build `n`.
+    ApplyBuild { n: usize },
+    /// The game's own paint nearest to a colour of [`COLOURS`], on the
+    /// primary (channel 0) or the secondary (channel 1) paint.
+    Paint { channel: usize, colour: usize },
+    /// The paint the car wore before the shop touched it.
+    PaintRestore,
+}
+
+/// The colours the shop offers. The game has no free colour setter: its
+/// paints are items, and the nearest one goes on.
+pub const COLOURS: [(&str, [u8; 3]); 16] = [
+    ("Jet Black", [8, 8, 10]),
+    ("Graphite", [48, 52, 58]),
+    ("Metallic Silver", [165, 170, 178]),
+    ("Pure White", [240, 240, 240]),
+    ("Crimson Red", [200, 20, 20]),
+    ("Burgundy", [105, 12, 30]),
+    ("Blaze Orange", [245, 100, 15]),
+    ("Race Yellow", [245, 205, 25]),
+    ("Lime Green", [110, 225, 40]),
+    ("Racing Green", [15, 95, 40]),
+    ("Electric Cyan", [25, 205, 235]),
+    ("Ultra Blue", [20, 75, 225]),
+    ("Midnight Blue", [10, 25, 80]),
+    ("Royal Purple", [125, 35, 200]),
+    ("Hot Pink", [245, 55, 155]),
+    ("Gold", [200, 160, 60]),
+];
+
+/// The colour last asked for on each paint, for the row to show (0 none,
+/// else the colour's index plus one).
+static PAINT_SHOWN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+fn colour_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::iter::once("Unchanged")
+            .chain(COLOURS.iter().map(|(n, _)| *n))
+            .collect()
+    })
 }
 
 /// The shared state: written on the game thread, read on the menu
@@ -199,22 +248,67 @@ pub static SHARED: Mutex<CarState> = Mutex::new(CarState {
     fitted: Vec::new(),
     kit: 0,
     model: 0,
+    every: Vec::new(),
+    why: "",
 });
 
-/// The custom paint channels the menu edits — the game thread reads
-/// them when the ask lands. primary R G B, secondary R G B.
-pub static PAINT_CHANNELS: [AtomicU32; 6] = [
-    AtomicU32::new(200),
-    AtomicU32::new(20),
-    AtomicU32::new(20),
-    AtomicU32::new(12),
-    AtomicU32::new(12),
-    AtomicU32::new(14),
-];
-/// Set on every slider move and preset: the paint goes on live.
-pub static PAINT_ASKED: AtomicBool = AtomicBool::new(false);
-/// The restore ask.
-pub static PAINT_RESTORE_ASKED: AtomicBool = AtomicBool::new(false);
+/// The menu shows one of the shop's rows: the game thread follows the
+/// car the player is in only then.
+pub static VIEWING: AtomicBool = AtomicBool::new(false);
+
+/// How many build slots the shop keeps.
+pub const BUILDS: usize = 3;
+
+fn builds_file() -> std::path::PathBuf {
+    crate::settings::dir().join("CptnTrainer-Builds.txt")
+}
+
+/// `n slot:item slot:item …`, one line a build.
+fn parse_builds(text: &str) -> Vec<(usize, Vec<(u32, u32)>)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let n: usize = words.next()?.parse().ok()?;
+            let parts = words
+                .filter_map(|w| {
+                    let (slot, item) = w.split_once(':')?;
+                    Some((
+                        u32::from_str_radix(slot, 16).ok()?,
+                        u32::from_str_radix(item, 16).ok()?,
+                    ))
+                })
+                .collect();
+            Some((n, parts))
+        })
+        .collect()
+}
+
+/// The parts of build `n`, empty when nothing was saved there.
+pub fn read_build(n: usize) -> Vec<(u32, u32)> {
+    std::fs::read_to_string(builds_file())
+        .ok()
+        .and_then(|t| parse_builds(&t).into_iter().find(|(i, _)| *i == n))
+        .map(|(_, p)| p)
+        .unwrap_or_default()
+}
+
+fn write_build(n: usize, parts: &[(u32, u32)]) -> std::io::Result<()> {
+    let mut builds = std::fs::read_to_string(builds_file())
+        .map(|t| parse_builds(&t))
+        .unwrap_or_default();
+    builds.retain(|(i, _)| *i != n);
+    builds.push((n, parts.to_vec()));
+    builds.sort_by_key(|(i, _)| *i);
+    let text: String = builds
+        .iter()
+        .map(|(i, p)| {
+            let cells: String = p.iter().map(|(s, v)| format!(" {s:x}:{v:x}")).collect();
+            format!("{i}{cells}\n")
+        })
+        .collect();
+    std::fs::create_dir_all(crate::settings::dir())?;
+    std::fs::write(builds_file(), text)
+}
 
 /// The request queue — bounded, oldest dropped, the trainer's way.
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
@@ -270,314 +364,305 @@ fn intern(text: &str) -> &'static str {
     leaked
 }
 
-/// The mod shop's pages, following `first` pages already in the menu —
-/// the mods' own contract. Rebuilt whenever the menu asks: the car is
-/// re-inspected at most once a second by the game thread, and an
-/// Set the first time the mod shop's pages are built: the paint
-/// catalog's probe waits for it — a thousand native probes must not
-/// fire by themselves at the trainer's wake, in the game's fragile
-/// first minute. The probe is for these pages; it starts with them.
-pub static OPENED: AtomicBool = AtomicBool::new(false);
+/// The names of a choice row, leaked once per distinct list.
+fn choice_names(parts: &[u32]) -> &'static [&'static str] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static SEEN: OnceLock<Mutex<HashMap<Vec<u32>, &'static [&'static str]>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&names) = seen.get(parts) {
+        return names;
+    }
+    let mut names: Vec<&'static str> = vec!["Stock / nothing"];
+    for p in parts {
+        names.push(match part_name(*p) {
+            Some(n) => n,
+            None => intern(&format!("Part {p:08X}")),
+        });
+    }
+    let leaked: &'static [&'static str] = Box::leak(names.into_boxed_slice());
+    seen.insert(parts.to_vec(), leaked);
+    leaked
+}
 
-/// Inspect is asked every build so a fresh car shows.
+fn action(id: impl Into<Id>, label: &'static str, help: &'static str) -> Item {
+    Item::new(id.into(), label, help, Kind::Action)
+}
+
+/// The paint group leads: it is what is changed most.
+const GROUP_ORDER: [usize; 9] = [2, 0, 1, 3, 4, 5, 6, 7, 8];
+
+/// The mod shop's pages, following `first` pages already in the menu —
+/// the mods' own contract: the root, a page a group of slots, a page a
+/// slot, the factory versions, the saved builds.
 pub fn pages(first: usize) -> Vec<Page> {
-    OPENED.store(true, Ordering::Relaxed);
-    ask(Request::Inspect);
     let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut root_items = vec![
-        Item::new(
-            id_of(0, 0),
-            "Full Upgrade",
-            "The highest Stage or Level the game lists in every performance slot — engine, brakes, transmission, suspension, intake. The looks stay as they are.",
-            Kind::Action,
-        ),
-        Item::new(
-            id_of(0, 1),
-            "Back to Stock",
-            "Puts back everything the shop changed on this car, exactly as it was.",
-            Kind::Action,
-        ),
-        Item::new(
-            "vshop.paint.r1",
-            "Primary paint — red",
-            "The primary colour, matched live to the nearest of the game's own paints.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.g1",
-            "Primary paint — green",
-            "The primary colour's green channel.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.b1",
-            "Primary paint — blue",
-            "The primary colour's blue channel.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.r2",
-            "Secondary paint — red",
-            "The secondary colour, matched live to the nearest of the game's own paints.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.g2",
-            "Secondary paint — green",
-            "The secondary colour's green channel.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.b2",
-            "Secondary paint — blue",
-            "The secondary colour's blue channel.",
-            Kind::Number {
-                min: 0.0,
-                max: 255.0,
-                step: 1.0,
-                decimals: 0,
-                suffix: "",
-            },
-        ),
-        Item::new(
-            "vshop.paint.restore",
-            "Restore the car's paint",
-            "Puts back the paint the car wore the first time the shop touched it.",
-            Kind::Action,
-        ),
-    ];
     if !car.readable {
-        root_items.push(Item::new(
-            id_of(0, 2),
-            "Get in a vehicle first",
-            "The shop reads the vehicle you're in: its slots, the parts the game lists for them, what they wear.",
-            Kind::Action,
-        ));
+        let why = if car.why.is_empty() { "Get in a vehicle first" } else { car.why };
         return vec![Page {
             title: "Mod Shop",
-            items: root_items,
+            items: vec![
+                action(
+                    id_of(0, 2),
+                    why,
+                    "The shop reads the vehicle you're in: its slots, the parts the game lists for them, what they wear. It fills by itself once you sit in one.",
+                ),
+                action("vshop.refresh.0", "Re-read this car", "Reads the slots and parts again."),
+            ],
         }];
     }
-    // The slot pages, in the shop's group order: one item a slot on the
-    // root, each slot its page of parts.
-    let mut out = Vec::new();
-    let mut slot_pages: Vec<(u32, usize)> = Vec::new(); // (slot hash, page index)
-    // (group, table order, hash, index in the car's own arrays) — the
-    // display sorts by the first two; the reads index by the last, or
-    // the wrong slot's parts would show.
+    // (group, table order, slot, index in the car's own arrays)
     let mut ordered: Vec<(usize, usize, u32, usize)> = Vec::new();
     for (car_idx, &slot) in car.slots.iter().enumerate() {
         let (group, order) = match slot_info(slot) {
             Some((g, _)) => (g, data::SLOTS.iter().position(|(h, _, _)| *h == slot).unwrap_or(usize::MAX)),
             None => (data::SLOT_GROUPS.len() - 1, usize::MAX),
         };
-        ordered.push((group, order, slot, car_idx));
+        let listed = car.parts.get(car_idx).is_some_and(|p| !p.is_empty());
+        let every = car.every.get(car_idx).is_some_and(|p| !p.is_empty());
+        // A slot with nothing to put in it is not a row.
+        if listed || every {
+            ordered.push((group, order, slot, car_idx));
+        }
     }
-    ordered.sort();
-    let mut n = 0usize;
-    for (_, _, slot, car_idx) in ordered.iter().copied() {
-        let idx = car_idx;
-        let (_, name) = slot_info(slot).unwrap_or((0, "Unknown slot"));
-        let fitted = car.fitted.get(idx).copied().unwrap_or(0);
-        let wearing = if fitted != 0 {
-            part_name(fitted).unwrap_or("a part")
-        } else {
-            "nothing"
-        };
-        let group_name = slot_info(slot).map(|(g, _)| data::SLOT_GROUPS[g]).unwrap_or("Advanced");
-        let page_index = first + 1 + n;
-        root_items.push(Item::new(
-            intern(&format!("go.vshop.slot.{slot:x}")),
-            intern(&format!("{group_name} — {name}")),
-            intern(&format!("Wearing: {wearing}. Left and right fit the parts the game lists, live.")),
-            Kind::Submenu(page_index),
-        ));
-        slot_pages.push((slot, idx));
-        n += 1;
-    }
-    // Factory Versions: the presets of the model's kits — police,
-    // taxi, service and special versions the game builds from them.
+    ordered.sort_by_key(|&(g, o, s, _)| (GROUP_ORDER.iter().position(|&x| x == g), o, s));
+    let mut groups: Vec<usize> = ordered.iter().map(|&(g, ..)| g).collect();
+    groups.dedup();
+
+    let slot_base = first + 1 + groups.len();
+    let versions_at = slot_base + ordered.len();
+
     let mut version_rows: Vec<Item> = Vec::new();
-    let kits = kits_of(car.model);
-    for kit in kits {
+    for kit in kits_of(car.model) {
         for (n, &preset) in kit.presets.iter().enumerate() {
             let label = match preset_name(preset) {
                 Some(name) => intern(name),
                 None if kit.presets.len() == 1 => intern(kit.name),
                 None => intern(&format!("{} — version {}", kit.name, n + 1)),
             };
-            version_rows.push(Item::new(
+            version_rows.push(action(
                 intern(&format!("vshop.preset.{preset:x}")),
                 label,
                 "The car becomes this version at once — its mod kit, parts and livery, the way the game builds the police and service ones.",
-                Kind::Action,
             ));
         }
     }
-    let versions_page = if version_rows.is_empty() {
-        None
-    } else {
-        Some(first + 1 + n)
-    };
-    if let Some(page_index) = versions_page {
-        root_items.push(Item::new(
+    let builds_at = versions_at + usize::from(!version_rows.is_empty());
+    let colour_at = builds_at + 1;
+
+    let mut root = vec![
+        Item::new(
+            "go.vshop.colour",
+            "Paint Colour",
+            "Pick a colour for the body: the nearest of the game's own paints goes on.",
+            Kind::Submenu(colour_at),
+        ),
+        action(id_of(0, 0), "Full Upgrade", "The highest Stage or Level the game lists in every performance slot — engine, brakes, transmission, suspension, intake. The looks stay as they are."),
+        action(id_of(0, 3), "Random Look", "A random part in every paint, body, wheel and light slot. Back to Stock undoes it."),
+        action(id_of(0, 1), "Back to Stock", "Puts back everything the shop changed on this car, exactly as it was."),
+    ];
+    for (i, &g) in groups.iter().enumerate() {
+        let count = ordered.iter().filter(|&&(og, ..)| og == g).count();
+        root.push(Item::new(
+            intern(&format!("go.vshop.group.{g}")),
+            data::SLOT_GROUPS[g],
+            intern(&format!("{count} {}", tr("slots on this vehicle."))),
+            Kind::Submenu(first + 1 + i),
+        ));
+    }
+    if !version_rows.is_empty() {
+        root.push(Item::new(
             "go.vshop.versions",
             "Factory Versions",
             "Police, taxi, service and special versions of this vehicle — applied to the car you're in, the game's own presets.",
-            Kind::Submenu(page_index),
+            Kind::Submenu(versions_at),
         ));
     }
-    out.push(Page {
-        title: "Mod Shop",
-        items: root_items,
-    });
+    root.push(Item::new(
+        "go.vshop.builds",
+        "Saved Builds",
+        "Keep the parts this car wears, and put them back on any car later.",
+        Kind::Submenu(builds_at),
+    ));
+    root.push(action("vshop.refresh.0", "Re-read this car", "Reads the slots and parts again."));
 
-    // The slot pages: one choice row with the parts the game lists —
-    // index 0 is always "Stock / nothing", then the parts in the game's
-    // own order, named from the catalog.
-    for (slot, car_idx) in slot_pages {
-        let parts = car.parts.get(car_idx).cloned().unwrap_or_default();
-        let fitted = car.fitted.get(car_idx).copied().unwrap_or(0);
-        let mut names: Vec<&'static str> = vec!["Stock / nothing"];
-        for p in &parts {
-            names.push(intern(part_name(*p).unwrap_or(&format!("Part {p:08X}"))));
+    let mut out = vec![Page { title: "Mod Shop", items: root }];
+    let wearing = |idx: usize| -> &'static str {
+        match car.fitted.get(idx).copied().unwrap_or(0) {
+            0 => tr("nothing"),
+            item => part_name(item).unwrap_or("a part"),
         }
-        let leaked_names: &'static [&'static str] = Box::leak(names.into_boxed_slice());
-        let (_, slot_name) = slot_info(slot).unwrap_or((0, "Slot"));
-        let help = if fitted != 0 {
-            format!(
-                "{} — wearing: {}",
-                slot_name,
-                part_name(fitted).unwrap_or("a part")
+    };
+    for &g in &groups {
+        let items = ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.0 == g)
+            .map(|(n, &(_, _, slot, idx))| {
+                let (_, name) = slot_info(slot).unwrap_or((0, "Unknown slot"));
+                Item::new(
+                    intern(&format!("go.vshop.slot.{slot:x}")),
+                    name,
+                    intern(&format!("{}: {}", tr("Wearing"), wearing(idx))),
+                    Kind::Submenu(slot_base + n),
+                )
+            })
+            .collect();
+        out.push(Page { title: data::SLOT_GROUPS[g], items });
+    }
+    for &(_, _, slot, idx) in &ordered {
+        let (_, name) = slot_info(slot).unwrap_or((0, "Slot"));
+        let help = intern(&format!("{}: {}", tr("Wearing"), wearing(idx)));
+        let mut items = Vec::new();
+        if let Some(parts) = car.parts.get(idx).filter(|p| !p.is_empty()) {
+            items.push(Item::new(
+                intern(&format!("vshop.fit.{slot:x}")),
+                "Part",
+                help,
+                Kind::Choice(choice_names(parts)),
+            ));
+        }
+        if let Some(parts) = car.every.get(idx).filter(|p| !p.is_empty()) {
+            items.push(Item::new(
+                intern(&format!("vshop.any.{slot:x}")),
+                "Every part in the game",
+                "Every part the game has for this slot, from every vehicle. One made for another model may not show on this one.",
+                Kind::Choice(choice_names(parts)),
+            ));
+        }
+        items.push(action("vshop.refresh.0", "Re-read this car", "Reads the slots and parts again."));
+        out.push(Page { title: name, items });
+    }
+    if !version_rows.is_empty() {
+        out.push(Page { title: "Factory Versions", items: version_rows });
+    }
+    let mut builds = Vec::new();
+    for n in 1..=BUILDS {
+        let saved = read_build(n).len();
+        builds.push(action(
+            intern(&format!("vshop.build.apply.{n}")),
+            intern(&format!("{} {n}", tr("Apply build"))),
+            intern(&format!("{saved} {}", tr("parts saved here."))),
+        ));
+        builds.push(action(
+            intern(&format!("vshop.build.save.{n}")),
+            intern(&format!("{} {n}", tr("Save to build"))),
+            "Keeps every part this car wears now, paint included.",
+        ));
+    }
+    out.push(Page { title: "Saved Builds", items: builds });
+    let mut colour: Vec<Item> = [("vshop.colour.1", "Primary colour"), ("vshop.colour.2", "Secondary colour")]
+        .into_iter()
+        .map(|(id, label)| {
+            Item::new(
+                id,
+                label,
+                "Left/Right picks the colour. The first time, the shop reads the game's paints for a few seconds before it goes on.",
+                Kind::Choice(colour_names()),
             )
-        } else {
-            format!("{slot_name} — nothing fitted")
-        };
-        out.push(Page {
-            title: intern(slot_name),
-            items: vec![
-                Item::new(
-                    intern(&format!("vshop.fit.{slot:x}")),
-                    "Part",
-                    intern(&help),
-                    Kind::Choice(leaked_names),
-                ),
-                Item::new(
-                    intern(&format!("vshop.refresh.{slot:x}")),
-                    "Re-read this car",
-                    "The slots and parts are read again — after a game update of the car, or if something looks stale.",
-                    Kind::Action,
-                ),
-            ],
-        });
-    }
-    // The versions page is the last: the slot pages before it keep
-    // their first+1..first+n positions.
-    if versions_page.is_some() {
-        out.push(Page {
-            title: "Factory Versions",
-            items: version_rows,
-        });
-    }
+        })
+        .collect();
+    colour.push(action(
+        "vshop.colour.restore",
+        "Restore the car's paint",
+        "Puts back the paint the car wore before the shop touched it.",
+    ));
+    out.push(Page { title: "Paint Colour", items: colour });
     out
 }
 
 /// The value item `id` shows: the fitted part's index in its slot's
 /// list, 0 for stock or unknown.
 pub fn value(id: &str) -> Value {
-    if let Some(ch) = id.strip_prefix("vshop.paint.") {
-        let idx = match ch {
-            "r1" => 0,
-            "g1" => 1,
-            "b1" => 2,
-            "r2" => 3,
-            "g2" => 4,
-            "b2" => 5,
-            _ => return Value::None,
-        };
-        return Value::Number(f64::from(PAINT_CHANNELS[idx].load(Ordering::Relaxed)));
+    if let Some(n) = id.strip_prefix("vshop.colour.") {
+        let channel = usize::from(n == "2");
+        return Value::Index(PAINT_SHOWN[channel].load(Ordering::Relaxed) as usize);
     }
-    if let Some(slot) = id.strip_prefix("vshop.fit.") {
-        let Ok(hash) = u32::from_str_radix(slot, 16) else {
-            return Value::None;
-        };
-        let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(idx) = car.slots.iter().position(|s| *s == hash) else {
-            return Value::Index(0);
-        };
-        let fitted = car.fitted.get(idx).copied().unwrap_or(0);
-        if fitted == 0 {
-            return Value::Index(0);
-        }
-        let pos = car
-            .parts
-            .get(idx)
-            .map(|parts| parts.iter().position(|p| *p == fitted))
-            .unwrap_or(None);
-        return Value::Index(pos.map(|p| p + 1).unwrap_or(0));
-    }
-    Value::None
+    let (slot, every) = match (id.strip_prefix("vshop.fit."), id.strip_prefix("vshop.any.")) {
+        (Some(s), _) => (s, false),
+        (_, Some(s)) => (s, true),
+        _ => return Value::None,
+    };
+    let Ok(hash) = u32::from_str_radix(slot, 16) else {
+        return Value::None;
+    };
+    let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(idx) = car.slots.iter().position(|s| *s == hash) else {
+        return Value::Index(0);
+    };
+    let fitted = car.fitted.get(idx).copied().unwrap_or(0);
+    let lists = if every { &car.every } else { &car.parts };
+    let pos = lists
+        .get(idx)
+        .and_then(|parts| parts.iter().position(|p| *p == fitted));
+    Value::Index(pos.map(|p| p + 1).unwrap_or(0))
 }
 
 /// The menu set item `id`.
 pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
-    if let Some(ch) = id.strip_prefix("vshop.paint.") {
-        if ch == "restore" {
-            PAINT_RESTORE_ASKED.store(true, Ordering::Relaxed);
-            return Ok(Some("The car's own paint goes back on.".into()));
+    if id == "vshop.colour.restore" {
+        for shown in &PAINT_SHOWN {
+            shown.store(0, Ordering::Relaxed);
         }
-        let idx = match ch {
-            "r1" => 0,
-            "g1" => 1,
-            "b1" => 2,
-            "r2" => 3,
-            "g2" => 4,
-            "b2" => 5,
-            _ => return Err("Not a paint row.".into()),
+        ask(Request::PaintRestore);
+        return Ok(Some("The car's own paint is going back on.".into()));
+    }
+    if let Some(n) = id.strip_prefix("vshop.colour.") {
+        let channel = usize::from(n == "2");
+        let Value::Index(i) = value else {
+            return Err("Not a colour choice.".into());
         };
-        let Value::Number(v) = value else {
-            return Err("Not a channel value.".into());
-        };
-        PAINT_CHANNELS[idx].store(v.clamp(0.0, 255.0) as u32, Ordering::Relaxed);
-        PAINT_ASKED.store(true, Ordering::Relaxed);
-        return Ok(None);
+        PAINT_SHOWN[channel].store(i as u32, Ordering::Relaxed);
+        if i == 0 {
+            return Ok(None);
+        }
+        let colour = i - 1;
+        if colour >= COLOURS.len() {
+            return Err("No such colour.".into());
+        }
+        ask(Request::Paint { channel, colour });
+        return Ok(Some("The colour is going on.".into()));
     }
     if let Some(hash) = id.strip_prefix("vshop.preset.") {
         let preset = u32::from_str_radix(hash, 16).map_err(|_| "Not a preset.".to_string())?;
         ask(Request::ApplyPreset { preset });
         return Ok(Some("The version goes on — the car re-reads itself a moment later.".into()));
     }
-    if let Some(slot) = id.strip_prefix("vshop.fit.") {
+    if let Some(n) = id.strip_prefix("vshop.build.save.") {
+        let n: usize = n.parse().map_err(|_| "Not a build.".to_string())?;
+        let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if !car.readable {
+            return Err("Get in a vehicle first".into());
+        }
+        let parts: Vec<(u32, u32)> = car
+            .slots
+            .iter()
+            .zip(car.fitted.iter())
+            .filter(|(_, item)| **item != 0)
+            .map(|(s, i)| (*s, *i))
+            .collect();
+        drop(car);
+        write_build(n, &parts).map_err(|e| format!("{e}"))?;
+        DIRTY.store(true, Ordering::Relaxed);
+        return Ok(Some(format!("{} {n}: {}", tr("Saved to build"), parts.len())));
+    }
+    if let Some(n) = id.strip_prefix("vshop.build.apply.") {
+        let n: usize = n.parse().map_err(|_| "Not a build.".to_string())?;
+        if read_build(n).is_empty() {
+            return Err("Nothing saved in this build yet.".into());
+        }
+        ask(Request::ApplyBuild { n });
+        return Ok(Some("The saved parts are going on.".into()));
+    }
+    let row = match (id.strip_prefix("vshop.fit."), id.strip_prefix("vshop.any.")) {
+        (Some(s), _) => Some((s, false)),
+        (_, Some(s)) => Some((s, true)),
+        _ => None,
+    };
+    if let Some((slot, every)) = row {
         let hash = u32::from_str_radix(slot, 16).map_err(|_| "Not a slot.".to_string())?;
         let Value::Index(i) = value else {
             return Err("Not a part choice.".into());
@@ -588,8 +673,8 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
         }
         let car = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let idx = car.slots.iter().position(|s| *s == hash).ok_or("The car changed.")?;
-        let item = car
-            .parts
+        let lists = if every { &car.every } else { &car.parts };
+        let item = lists
             .get(idx)
             .and_then(|parts| parts.get(i - 1))
             .copied()
@@ -597,9 +682,9 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
         drop(car);
         ask(Request::Fit { slot: hash, item });
         let name = part_name(item).unwrap_or("the part");
-        return Ok(Some(format!("Fitting {name}…")));
+        return Ok(Some(format!("{} {name}…", tr("Fitting"))));
     }
-    if id.strip_prefix("vshop.refresh.").is_some() {
+    if id.starts_with("vshop.refresh.") {
         ask(Request::Inspect);
         return Ok(Some("Re-reading the car.".into()));
     }
@@ -612,6 +697,11 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
             ask(Request::BackToStock);
             Ok(Some("Back to stock asked.".into()))
         }
+        Some((0, 2)) => Ok(Some("Sit in a vehicle: the shop fills by itself.".into())),
+        Some((0, 3)) => {
+            ask(Request::RandomLook);
+            Ok(Some("A new look is going on.".into()))
+        }
         _ => Err("Not a mod shop row.".into()),
     }
 }
@@ -623,6 +713,12 @@ pub fn apply(id: &str, value: Value) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_builds_read_back() {
+        let builds = parse_builds("2 ab:cd 1:2\nnonsense\n1\n");
+        assert_eq!(builds, vec![(2, vec![(0xab, 0xcd), (1, 2)]), (1, Vec::new())]);
+    }
 
     #[test]
     fn the_model_keys_are_the_games_own() {

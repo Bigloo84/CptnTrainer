@@ -72,6 +72,8 @@ use windows_sys::Win32::System::Console::{
 mod lang;
 mod logs;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod gui;
 
 /// The crash file's path, wide and NUL-ended, built once at startup.
@@ -1472,6 +1474,35 @@ fn pe_export_names(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// Takes our dll out of its place. A dll the game still holds cannot be
+/// deleted, but it can be renamed: the next start no longer loads it, and
+/// the renamed copy is deleted by a later install or uninstall.
+fn take_out(path: &Path) -> std::io::Result<()> {
+    if std::fs::remove_file(path).is_ok() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".{stamp}{ASIDE}"));
+    std::fs::rename(path, aside)
+}
+
+const ASIDE: &str = ".cptn-old";
+
+/// Deletes the copies [`take_out`] left, once nothing holds them.
+fn sweep_aside(dir: &Path) {
+    for folder in [dir.to_path_buf(), dir.join(MODS_DIR)] {
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(ASIDE) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Drops the trainer beside the exe as a proxy dll of `name`
 /// (`winmm.dll`, `version.dll`): a fresh copy where nothing is, an
 /// update over a copy of ours, nothing at all over a foreign mod's —
@@ -1485,11 +1516,29 @@ fn drop_proxy(dir: &Path, trainer_src: &Path, name: &str) -> String {
         );
     }
     let existed = proxy.is_file();
+    if existed {
+        // A dll the game still holds cannot be overwritten: move it aside.
+        let _ = take_out(&proxy);
+    }
     match std::fs::copy(trainer_src, &proxy) {
         Ok(_) if existed => format!("install: {name} proxy updated"),
         Ok(_) => format!("install: {name} proxy placed beside the exe"),
         Err(e) => format!("install: {name} proxy could not be placed: {e}"),
     }
+}
+
+/// Whether what is installed in `dir` differs from the trainer this
+/// injector carries (a dll beside the exe wins, as for an install).
+fn install_outdated(dir: &Path) -> bool {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::read(exe.parent()?.join(TRAINER_NAME)).ok());
+    let carried = fnv(beside.as_deref().unwrap_or(EMBEDDED_DLL));
+    let mods = dir.join(MODS_DIR).join(TRAINER_NAME);
+    [mods, dir.join("winmm.dll"), dir.join("version.dll")]
+        .iter()
+        .filter(|p| p.is_file() && is_our_dll(p))
+        .any(|p| std::fs::read(p).is_ok_and(|bytes| fnv(&bytes) != carried))
 }
 
 fn install_in(dir: &Path) -> Result<String, String> {
@@ -1513,6 +1562,10 @@ fn install_in(dir: &Path) -> Result<String, String> {
         return Err(format!(
             "a {TRAINER_NAME} that is not the trainer's is already in the mods folder — nothing was overwritten; move it aside first"
         ));
+    }
+    sweep_aside(dir);
+    if target.is_file() {
+        let _ = take_out(&target);
     }
     if let Err(e) = std::fs::copy(&trainer_src, &target) {
         return Err(format!("cannot copy {TRAINER_NAME}: {e}"));
@@ -1558,19 +1611,21 @@ fn uninstall() -> Result<String, String> {
         return Err(crate::lang::tr().nothing_installed.to_string());
     }
     let mut gone = false;
+    let mut stuck = false;
     for dir in &dirs {
         let trainer_path = dir.join(MODS_DIR).join(TRAINER_NAME);
         // The mods copy only leaves when it is provably the trainer's —
         // a foreign file under the same name is nobody's to delete.
         if trainer_path.is_file() {
             if is_our_dll(&trainer_path) {
-                match std::fs::remove_file(&trainer_path) {
+                match take_out(&trainer_path) {
                     Ok(()) => gone = true,
                     Err(e) => log_line(&format!(
                         "uninstall: {}: cannot remove {TRAINER_NAME}: {e}",
                         dir.display()
                     )),
                 }
+                stuck |= trainer_path.is_file();
             } else {
                 log_line(&format!(
                     "uninstall: {}: {TRAINER_NAME} is not the trainer's — left in place",
@@ -1590,17 +1645,26 @@ fn uninstall() -> Result<String, String> {
                 ));
                 continue;
             }
-            match std::fs::remove_file(&proxy) {
+            match take_out(&proxy) {
                 Ok(()) => {
                     log_line(&format!("uninstall: {}: {name} proxy removed", dir.display()));
                     gone = true;
                 }
-                Err(e) => log_line(&format!(
-                    "uninstall: {}: {name} proxy could not be removed: {e}",
-                    dir.display()
-                )),
+                Err(e) => {
+                    stuck = true;
+                    log_line(&format!(
+                        "uninstall: {}: {name} proxy could not be removed: {e}",
+                        dir.display()
+                    ));
+                }
             }
         }
+        sweep_aside(dir);
+    }
+    // Something stayed: the folder is remembered so a second press can
+    // finish the job once the game is closed.
+    if stuck {
+        return Err(crate::lang::tr().close_game.to_string());
     }
     let _ = std::fs::remove_file(install_state_path());
     log_line(&format!(

@@ -740,6 +740,40 @@ pub fn pc_open() -> bool {
     work() & DRAW != 0 && pc_layout()
 }
 
+/// The editor's mouse pointer, set free to click in the library.
+static EDITOR_CURSOR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_editor_cursor(free: bool) {
+    EDITOR_CURSOR.store(free, Ordering::Relaxed);
+}
+
+/// Whether the editor's pointer is free right now (never under the menu).
+pub fn editor_cursor() -> bool {
+    EDITOR_CURSOR.load(Ordering::Relaxed)
+        && crate::spooner::editor_on()
+        && work() & DRAW == 0
+}
+
+/// Whether the mouse is the trainer's: the New PC menu is open, or the
+/// editor's pointer is free.
+pub fn mouse_ours() -> bool {
+    pc_open() || editor_cursor()
+}
+
+/// The keyboard is read as ZQSD when the menu's language is French.
+pub fn zqsd() -> bool {
+    matches!(crate::lang::current(), crate::lang::Lang::Fr)
+}
+
+/// The flight keys: forward, back, left, right.
+pub fn move_keys() -> [u8; 4] {
+    if zqsd() {
+        [b'Z', b'S', b'Q', b'D']
+    } else {
+        [b'W', b'S', b'A', b'D']
+    }
+}
+
 /// Nothing packed: no place known.
 const NO_POINT: u64 = u64::MAX;
 

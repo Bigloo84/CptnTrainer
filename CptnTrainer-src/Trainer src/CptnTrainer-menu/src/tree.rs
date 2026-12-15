@@ -435,33 +435,33 @@ fn car_class(name: &str) -> &'static str {
         ("tahoma", "SUVs"),
         ("futo", "SUVs"),
         ("mesa", "SUVs"),
-        // Ultra sportives first: the fastest names win over "sports".
-        ("osiris", "Ultra sportives"),
-        ("zentorno", "Ultra sportives"),
-        ("t20", "Ultra sportives"),
-        ("prototipo", "Ultra sportives"),
-        ("italirsx", "Ultra sportives"),
-        ("italigtb", "Ultra sportives"),
-        ("nero", "Ultra sportives"),
-        ("pariah", "Ultra sportives"),
-        ("reaper", "Ultra sportives"),
-        ("tyrus", "Ultra sportives"),
-        ("entity xf", "Ultra sportives"),
-        ("vacca", "Ultra sportives"),
-        ("infernus", "Ultra sportives"),
-        ("turismo", "Ultra sportives"),
-        ("sultan rs", "Ultra sportives"),
-        ("jester rr", "Ultra sportives"),
-        ("comet sr", "Ultra sportives"),
-        ("elegy rh8", "Ultra sportives"),
-        ("pfister", "Ultra sportives"),
-        ("emerus", "Ultra sportives"),
-        ("lazer", "Ultra sportives"),
-        ("thrax", "Ultra sportives"),
-        ("tigon", "Ultra sportives"),
-        ("visione", "Ultra sportives"),
-        ("ninef", "Ultra sportives"),
-        ("811", "Ultra sportives"),
+        // Supercars first: the fastest names win over "sports".
+        ("osiris", "Supercars"),
+        ("zentorno", "Supercars"),
+        ("t20", "Supercars"),
+        ("prototipo", "Supercars"),
+        ("italirsx", "Supercars"),
+        ("italigtb", "Supercars"),
+        ("nero", "Supercars"),
+        ("pariah", "Supercars"),
+        ("reaper", "Supercars"),
+        ("tyrus", "Supercars"),
+        ("entity xf", "Supercars"),
+        ("vacca", "Supercars"),
+        ("infernus", "Supercars"),
+        ("turismo", "Supercars"),
+        ("sultan rs", "Supercars"),
+        ("jester rr", "Supercars"),
+        ("comet sr", "Supercars"),
+        ("elegy rh8", "Supercars"),
+        ("pfister", "Supercars"),
+        ("emerus", "Supercars"),
+        ("lazer", "Supercars"),
+        ("thrax", "Supercars"),
+        ("tigon", "Supercars"),
+        ("visione", "Supercars"),
+        ("ninef", "Supercars"),
+        ("811", "Supercars"),
         // Muscle.
         ("hermes", "Muscle"),
         ("manana", "Muscle"),
@@ -954,9 +954,9 @@ pub fn pages() -> Vec<Page> {
                 "Everyone ignores the player: nobody flees, stares or reacts (the wanted level still works — Invisible covers that).",
             ),
             toggle(
-                "player.wip_regen",
-                "[WIP] Fast regen",
-                "Health recharge multiplier x10.",
+                "player.regen",
+                "Fast health regen",
+                "A moment and a half after the last hit, health climbs back: empty to full in about 13 seconds.",
             ),
             toggle(
                 "player.super_jump",
@@ -1136,9 +1136,21 @@ pub fn pages() -> Vec<Page> {
             ),
             page(
                 "go.vehicle_mods",
-                "Vehicle mods",
-                "Boost, fuel, nitro, seatbelt and the rest.",
+                "Performance",
+                "Top speed, engine and brake power, nitro, fuel, drift and tyres.",
                 VEHICLE_MODS,
+            ),
+            page(
+                "go.vehicle_stunts",
+                "Driving & stunts",
+                "Jumps, dashes, doors, seatbelt, keys and tracker.",
+                VEHICLE_CARE,
+            ),
+            page(
+                "go.vehicle_look",
+                "Look & physics",
+                "See-through, invisible, no collision, no gravity.",
+                VEHICLE_CONTROLS,
             ),
         ],
     };
@@ -1184,23 +1196,8 @@ pub fn pages() -> Vec<Page> {
         ],
     };
     pages[VEHICLE_MODS] = Page {
-        title: "Vehicle mods",
+        title: "Performance",
         items: vec![
-            action(
-                "vehicle.remove_tracker",
-                "Remove tracker",
-                "Strips the anti-theft tracker from the car you are in or next to — it is yours to keep or sell.",
-            ),
-            toggle(
-                "vehicle.nitro",
-                "Nitro",
-                "Installs the nitro mod on the vehicle and keeps it charged; every new vehicle gets it while on.",
-            ),
-            toggle(
-                "vehicle.seatbelt",
-                "Seatbelt",
-                "Never thrown through the windscreen.",
-            ),
             toggle(
                 "vehicle.top_speed",
                 "Unlock Top speed",
@@ -1212,15 +1209,21 @@ pub fn pages() -> Vec<Page> {
                 "The engine's power multiplier — stronger acceleration and pull, held every frame in every vehicle you drive.",
                 Kind::Choice(&BOOST_MULTS),
             ),
-            toggle(
-                "vehicle.no_key",
-                "No key needed",
-                "The vehicle you're in never asks for the Key Cloner: its engine starts at once — stolen or spawned, every vehicle you enter while on.",
+            Item::new(
+                "vehicle.brake_power",
+                "Brake power",
+                "The brakes bite harder — x2, x3 or instant: the car stops dead the moment you brake.",
+                Kind::Choice(&BRAKE_POWERS),
             ),
             toggle(
-                "vehicle.wip_tyres",
-                "Tyres never burst",
-                "The vehicle's tyres cannot burst.",
+                "vehicle.nitro",
+                "Nitro",
+                "Installs the nitro mod on the vehicle and keeps it charged; every new vehicle gets it while on.",
+            ),
+            toggle(
+                "vehicle.fuel",
+                "Infinite fuel",
+                "Fuel and nitro never run out.",
             ),
             toggle(
                 "vehicle.drift",
@@ -1233,26 +1236,32 @@ pub fn pages() -> Vec<Page> {
                 "Which of the game's five drift tyres is fitted — applied while Drift tyres is on, refitted when changed.",
                 Kind::Choice(&DRIFT_TIERS),
             ),
-            toggle(
-                "vehicle.fuel",
-                "Infinite fuel",
-                "Fuel and nitro never run out.",
-            ),
-            action(
-                "vehicle.bring_nearest",
-                "Bring nearest vehicle",
-                "The closest vehicle within 60 m is moved 3 m in front of you, on its wheels.",
-            ),
-            action(
-                "vehicle.doors",
-                "Doors open/shut",
-                "Any door open shuts them all, otherwise they all open — hood and trunk too.",
-            ),
             Item::new(
-                "vehicle.brake_power",
-                "Brake power",
-                "The brakes bite harder — x2, x3 or instant: the car stops dead the moment you brake.",
-                Kind::Choice(&BRAKE_POWERS),
+                "vehicle.steer_bias",
+                "Steering bias",
+                "The steering pulled to one side — negative leans left, positive right; applies to the current vehicle.",
+                Kind::Number {
+                    min: -1.0,
+                    max: 1.0,
+                    step: 0.1,
+                    decimals: 1,
+                    suffix: "",
+                },
+            ),
+            toggle(
+                "vehicle.wip_tyres",
+                "Tyres never burst",
+                "The vehicle's tyres cannot burst.",
+            ),
+        ],
+    };
+    pages[VEHICLE_CARE] = Page {
+        title: "Driving & stunts",
+        items: vec![
+            action(
+                "vehicle.launch",
+                "Launch forward",
+                "Pushes the vehicle to 30 m/s at once.",
             ),
             action(
                 "vehicle.dashfwd",
@@ -1269,6 +1278,51 @@ pub fn pages() -> Vec<Page> {
                 "Side jump",
                 "The vehicle hops sideways — a dodge, right of the way it faces.",
             ),
+            action(
+                "vehicle.stop_dead",
+                "Stop dead",
+                "The vehicle halts on the spot.",
+            ),
+            toggle(
+                "vehicle.burnout",
+                "Burnout",
+                "The vehicle spins its tyres in place, held while on.",
+            ),
+            action(
+                "vehicle.bring_nearest",
+                "Bring nearest vehicle",
+                "The closest vehicle within 60 m is moved 3 m in front of you, on its wheels.",
+            ),
+            action(
+                "vehicle.doors",
+                "Doors open/shut",
+                "Any door open shuts them all, otherwise they all open — hood and trunk too.",
+            ),
+            action(
+                "vehicle.break_doors",
+                "Break doors off",
+                "Tears every door off the current vehicle.",
+            ),
+            toggle(
+                "vehicle.seatbelt",
+                "Seatbelt",
+                "Never thrown through the windscreen.",
+            ),
+            toggle(
+                "vehicle.no_key",
+                "No key needed",
+                "The vehicle you're in never asks for the Key Cloner: its engine starts at once — stolen or spawned, every vehicle you enter while on.",
+            ),
+            action(
+                "vehicle.remove_tracker",
+                "Remove tracker",
+                "Strips the anti-theft tracker from the car you are in or next to — it is yours to keep or sell.",
+            ),
+        ],
+    };
+    pages[VEHICLE_CONTROLS] = Page {
+        title: "Look & physics",
+        items: vec![
             Item::new(
                 "vehicle.opacity",
                 "Opacity",
@@ -1281,42 +1335,15 @@ pub fn pages() -> Vec<Page> {
                     suffix: "%",
                 },
             ),
-            Item::new(
-                "vehicle.steer_bias",
-                "Steering bias",
-                "The steering pulled to one side — negative leans left, positive right; applies to the current vehicle.",
-                Kind::Number {
-                    min: -1.0,
-                    max: 1.0,
-                    step: 0.1,
-                    decimals: 1,
-                    suffix: "",
-                },
-            ),
-            action(
-                "vehicle.break_doors",
-                "Break doors off",
-                "Tears every door off the current vehicle.",
-            ),
-            action(
-                "vehicle.stop_dead",
-                "Stop dead",
-                "The vehicle halts on the spot.",
-            ),
             toggle(
-                "vehicle.burnout",
-                "Burnout",
-                "The vehicle spins its tyres in place, held while on.",
+                "vehicle.invisible",
+                "Invisible vehicle",
+                "The current vehicle cannot be seen.",
             ),
             toggle(
                 "vehicle.no_collision",
                 "No collision",
                 "The current vehicle passes through everything.",
-            ),
-            toggle(
-                "vehicle.invisible",
-                "Invisible vehicle",
-                "The current vehicle cannot be seen.",
             ),
             toggle(
                 "vehicle.gravity_off",
@@ -1712,7 +1739,7 @@ pub fn pages() -> Vec<Page> {
             ),
             page(
                 "go.spawn_car_super",
-                "Ultra sportives",
+                "Supercars",
                 "The fastest supercars.",
                 SPAWN_CAR_SUPER,
             ),
@@ -1740,7 +1767,7 @@ pub fn pages() -> Vec<Page> {
         (SPAWN_CAR_SUV, "SUVs"),
         (SPAWN_CAR_MUSCLE, "Muscle"),
         (SPAWN_CAR_RACE, "Race cars"),
-        (SPAWN_CAR_SUPER, "Ultra sportives"),
+        (SPAWN_CAR_SUPER, "Supercars"),
         (SPAWN_CAR_OFFROAD, "Off-road"),
         (SPAWN_CAR_CITY, "City cars"),
         (SPAWN_CAR_OTHER, "Other cars"),
@@ -1748,7 +1775,7 @@ pub fn pages() -> Vec<Page> {
         let prefix = match class {
             "SUVs" => "SUV",
             "Race cars" => "Race",
-            "Ultra sportives" => "Ultra",
+            "Supercars" => "Ultra",
             "City cars" => "City",
             "Other cars" => "Car",
             c => c,
@@ -1923,11 +1950,6 @@ pub fn pages() -> Vec<Page> {
                 "How far the ESP sees around the player.",
                 Kind::Choice(&ESP_RANGES),
             ),
-            toggle(
-                "world.clear_area_loop",
-                "Clear area continuously",
-                "Keeps the area around you empty: the sweep runs twice a second at the radius below.",
-            ),
             Item::new(
                 "world.clear_area",
                 "Clear area",
@@ -1939,6 +1961,11 @@ pub fn pages() -> Vec<Page> {
                     decimals: 0,
                     suffix: " m",
                 },
+            ),
+            toggle(
+                "world.clear_area_loop",
+                "Clear area continuously",
+                "Keeps the area around you empty: the sweep runs twice a second at the radius below.",
             ),
             toggle("world.no_peds", "No pedestrians", "Empty pavements."),
             toggle("world.no_traffic", "No traffic", "No ambient, random or parked vehicles."),
@@ -2462,22 +2489,6 @@ pub fn pages() -> Vec<Page> {
             items: rows.clone(),
         };
     }
-    // Retired slots, unreachable from any menu: the rows live in
-    // Vehicle mods now (the care ones are indestructible's job).
-    for (slot, id) in [
-        (VEHICLE_CARE, "go.vehicle_mods_care"),
-        (VEHICLE_CONTROLS, "go.vehicle_mods_controls"),
-    ] {
-        pages[slot] = Page {
-            title: "Moved",
-            items: vec![page(
-                id,
-                "Vehicle mods",
-                "Everything vehicle lives here now.",
-                VEHICLE_MODS,
-            )],
-        };
-    }
     pages[PEOPLE_MODEL_ROOT] = Page {
         title: "Model catalogue",
         items: vec![
@@ -2684,11 +2695,10 @@ pub fn pages() -> Vec<Page> {
                 "Pause game",
                 "The world's time stops entirely — everything freezes in place while the menu keeps working.",
             ),
-            toggle("world.moon_gravity", "Moon gravity", "Low gravity."),
-            action(
-                "vehicle.launch",
-                "Launch forward",
-                "Pushes the vehicle to 30 m/s at once.",
+            toggle(
+                "world.moon_gravity",
+                "Weightless player",
+                "Your character's own gravity switched off. For low gravity everywhere, use World gravity.",
             ),
             action(
                 "world.nuke",
@@ -3091,23 +3101,26 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
     // whatever index the vec is at, the slot pages after it — the
     // mods' own contract, the vshop namespace.
     let vshop_first = all.len();
-    all[VEHICLE].items.push(page(
+    // Right under "Spawn vehicle": it is what is opened most.
+    all[VEHICLE].items.insert(1, page(
         "go.vshop",
         "Mod Shop",
         "Every slot the vehicle you're in has, every part the game lists for it — fitted live with left and right. Full upgrade, back to stock.",
         vshop_first,
     ));
     all.extend(crate::vehshop::pages(vshop_first));
-    // The Spooner's pages follow the shop's: its root is whatever
-    // index the vec is at, the category pages after it.
-    let spooner_first = all.len();
-    all[MAIN].items.push(page(
-        "go.spooner",
-        "Spooner",
-        "Spawn objects by their names — furniture, crates, barriers, lights, signs — placed in front of you, then moved, turned, frozen and deleted.",
-        spooner_first,
-    ));
-    all.extend(crate::spooner::pages(spooner_first));
+    // The Editor Mode leads the World page: the one place objects are
+    // made from.
+    let label = if crate::spooner::editor_on() { "Editor Mode - turn off" } else { "Editor Mode" };
+    all[WORLD].items.insert(
+        0,
+        Item::new(
+            "spooner.editor",
+            label,
+            "Build your own scene: fly freely, pick from 4760 objects, place, move, turn, snap, copy, undo and save. Works with keyboard, mouse and gamepad.",
+            Kind::Action,
+        ),
+    );
     all
 }
 
@@ -3223,7 +3236,6 @@ impl Backend for CptnTrainer {
             "menu.opacity" => Value::Number(knobs::ui_look()[4] as f64),
             id if id.starts_with("mod.") => crate::mods::value(id),
             id if id.starts_with("vshop.") => crate::vehshop::value(id),
-            id if id.starts_with("spooner.") => crate::spooner::value(id),
             "world.speed" => Value::Number(knobs::clock::rate()),
             id if id.starts_with("go.")
                 || id == "misc.screenshot"
@@ -3352,7 +3364,7 @@ impl Backend for CptnTrainer {
                 return Ok(Some("Trainer actions off; removing the injection…".into()));
             }
             (id, value) if id.starts_with("vshop.") => return crate::vehshop::apply(id, value),
-            (id, value) if id.starts_with("spooner.") => return crate::spooner::apply(id, value),
+            ("spooner.editor", _) => return Ok(Some(crate::spooner::toggle_from_menu())),
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),
             (id, value) if !id.starts_with("go.") => return self.game.apply(id, value),
             _ => {}
@@ -3588,24 +3600,21 @@ mod tests {
             }],
         }]);
         // The Mod Shop appends one root page after everything static
-        // (no car to read — the tests never sit in one), the Spooner
-        // its twenty (a root and the nineteen categories).
-        assert_eq!(with_mods(pages(), false).len(), MODS + 21);
+        // (no car to read — the tests never sit in one).
+        assert_eq!(with_mods(pages(), false).len(), MODS + 1);
         let all = with_mods(pages(), true);
-        assert_eq!(all.len(), MODS + 23);
-        // The mods' link is on the main page, the spooner's after it;
-        // the shop's lives on the vehicle page.
-        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS + 3));
+        assert_eq!(all.len(), MODS + 3);
+        // The mods' link ends the main page; the shop's lives on the
+        // vehicle page.
+        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
         assert_eq!(all[MODS].title, "Mods");
         assert_eq!(all[MODS + 1].title, "Mine");
         assert_eq!(all[MODS + 2].title, "Mod Shop");
-        assert_eq!(all[MODS + 3].title, "Spooner");
         // Through the menu: Mods > Mine > Go reaches the mods' queue.
         let mut b = CptnTrainer::new(Box::new(NotYet));
         let mut m = Menu::new(all, 11);
         m.handle(Input::Toggle, &mut b);
-        m.handle(Input::Up, &mut b); // the Spooner, the last item
-        m.handle(Input::Up, &mut b); // Mods before it
+        m.handle(Input::Up, &mut b); // Mods, the last item
         m.handle(Input::Select, &mut b);
         assert_eq!(m.view(&b).caption, "MODS");
         m.handle(Input::Down, &mut b);

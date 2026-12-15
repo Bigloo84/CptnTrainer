@@ -36,7 +36,6 @@ mod actions;
 pub(crate) mod bodyshape;
 mod mem;
 mod metaped;
-pub(super) mod money;
 mod natives;
 mod pattern;
 mod pe;
@@ -50,7 +49,7 @@ pub(crate) use actions::{
     REGION_NAMES, SPEEDO_GEAR_DRIVE, WEATHER_LABELS, esp_marks, esp_state, extra_saves,
     flush_npc_shape, flush_npc_shape_final, kept_toggles, menu_visibility, noclip_on, renamable,
     rename_slot, WEATHER_EXTRA, WEATHER_GROUPS,
-    restore_extras, restore_pos_slots, set_esp, set_kept_toggles, set_speedo_colour,
+    drop_quarantined, restore_extras, restore_pos_slots, set_esp, set_kept_toggles, set_speedo_colour,
     set_speedo_mode, set_speedo_refresh, set_speedo_style, set_speedo_text_colour, set_speedo_units,
     slot_suffix, speedo, speedo_colour, speedo_mode, speedo_refresh, speedo_style,
     speedo_text_colour, speedo_units, trainer_cost, trainer_cost_regions, Speedo, weapon_catalog,
@@ -425,6 +424,13 @@ pub fn start() {
                     }
                     if let Some((base, info)) = title_image() {
                         MODULE_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+                        // Nothing of the title is rewritten until the
+                        // player says they are in game: no delay or frame
+                        // count is right on every computer.
+                        // SAFETY: `base`/`info` describe the mapped image.
+                        if !unsafe { wait_for_activation(base, &info) } {
+                            return;
+                        }
                         // SAFETY: `base` is the mapped image `info` was parsed
                         // from; `install` holds every other thread for its one
                         // patch to the title's code.
@@ -466,6 +472,90 @@ pub fn start() {
     }
     #[cfg(not(windows))]
     let _ = ();
+}
+
+static ACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long the same player ped must stand before the cheats wake on
+/// their own. A stability proof on the clock, not a frame count: any
+/// change of ped, or its absence, starts it over.
+#[cfg(windows)]
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The player's "now" (the menu row; F8 does the same), ahead of the
+/// automatic wake.
+pub(crate) fn request_activation() {
+    ACTIVATE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the game side is asleep, waiting for the player.
+pub(crate) fn waiting_activation() -> bool {
+    WAITING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// F8 down, with the game in front.
+#[cfg(windows)]
+fn activation_key() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut front = 0u32;
+    // SAFETY: plain window and key queries.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
+        front == GetCurrentProcessId()
+            && (GetAsyncKeyState(i32::from(VK_F8)) < 0 || crate::knobs::ll_key(VK_F8 as u8))
+    }
+}
+
+/// Sleeps until the player ped has stood unchanged for [`SETTLE`], or the
+/// player asks for the cheats with a ped there (memory reads only).
+/// `false` when the trainer is quitting.
+///
+/// # Safety
+/// `base` is the mapped image `info` describes.
+#[cfg(windows)]
+unsafe fn wait_for_activation(base: usize, info: &pe::Image) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: a read-only scan of the image's code.
+    let place = unsafe { sites::find(base, info) }.get(sites::Site::PlayerPed);
+    log("boot: asleep — nothing of the game is touched until the player ped holds still");
+    WAITING.store(true, Relaxed);
+    let mut was_down = true;
+    let mut seen: Option<(u64, std::time::Instant)> = None;
+    loop {
+        if actions::quit_requested() {
+            return false;
+        }
+        let down = activation_key();
+        let pressed = down && !was_down;
+        was_down = down;
+        let ped = place
+            .and_then(|at| mem::read_u64(base + at))
+            .filter(|&p| mem::plausible_ptr(p as usize));
+        seen = match (ped, seen) {
+            (Some(now), Some((before, since))) if now == before => Some((before, since)),
+            (Some(now), _) => Some((now, std::time::Instant::now())),
+            (None, _) => None,
+        };
+        let settled = seen.is_some_and(|(_, since)| since.elapsed() >= SETTLE);
+        let asked = ACTIVATE.swap(false, Relaxed) || pressed;
+        // Without a player-ped place there is nothing to watch: only the
+        // player's own request can wake the cheats.
+        if settled || (asked && (ped.is_some() || place.is_none())) {
+            WAITING.store(false, Relaxed);
+            log(if settled {
+                "boot: the player ped has settled — hooking now"
+            } else {
+                "boot: activation asked — hooking now"
+            });
+            return true;
+        }
+        if asked {
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
 }
 
 /// The injected build's way out for the game actions: the queue stops, the

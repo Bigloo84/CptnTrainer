@@ -45,6 +45,7 @@ pub mod knobs;
 pub mod lang;
 pub mod model;
 pub mod mods;
+pub mod crashguard;
 pub mod vehshop;
 pub mod spooner;
 pub mod overlay;
@@ -68,6 +69,7 @@ pub mod vehicles;
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, game_side_failed, is_open, preview, scale_for,
     set_height, set_output, set_trainer, start, system_fonts, trainer_enabled, world_reached,
+    request_activation, waiting_activation,
 };
 #[cfg(windows)]
 pub use app::game_side_start;
