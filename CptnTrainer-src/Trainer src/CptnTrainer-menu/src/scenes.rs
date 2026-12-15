@@ -509,6 +509,21 @@ mod tests {
     }
 
     #[test]
+    fn race_markers_keep_their_keys_in_a_scene() {
+        // Keys above the signed range, with collision off as markers are.
+        let rows: Vec<SceneRow> = [0xC0DE_5A70_0000_0001u64, 0xC0DE_5A70_0000_0002]
+            .into_iter()
+            .map(|key| SceneRow { key, pos: [1.5, -2.0, 30.25], rot: [0.0, 0.0, 1.57], frozen: true, collision: false })
+            .collect();
+        let back = parse_scene(&scene_text(&rows));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].key, 0xC0DE_5A70_0000_0001);
+        assert_eq!(back[1].key, 0xC0DE_5A70_0000_0002);
+        assert!(!back[0].collision && back[0].frozen);
+        assert_eq!(back[1].pos, [1.5, -2.0, 30.25]);
+    }
+
+    #[test]
     fn a_scene_comes_back_as_it_was_saved_and_old_files_still_load() {
         let r = rows(2);
         assert_eq!(parse_scene(&scene_text(&r)), r);

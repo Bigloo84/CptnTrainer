@@ -233,6 +233,10 @@ enum Request {
     Teleport {
         to: [f32; 3],
     },
+    /// The way the player (the vehicle they sit in) faces, in degrees.
+    Face {
+        degrees: f32,
+    },
     /// CptnMath's multi-slot positions: save the player into slot `i`
     /// (0-9), or jump back to it.
     SaveSlot(usize),
@@ -1310,6 +1314,14 @@ struct Drag {
     turned: f32,
     /// Which way a clockwise move turns the object.
     sign: f32,
+    /// The pointer's first reading of the drag was taken: until then
+    /// nothing moves.
+    armed: bool,
+    /// Where the pointer stood on the picture at that reading, and
+    /// whether it has left that place since: a press that does not move
+    /// the pointer leaves the object exactly where it was.
+    anchor: [f32; 2],
+    moved: bool,
 }
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 /// The right button is down: the pointer is the camera.
@@ -5378,6 +5390,18 @@ impl Game {
                     me[0],
                     me[1]
                 ))
+            }
+            Request::Face { degrees } => {
+                // SAFETY: forwarded from this function's contract.
+                let target = unsafe { self.noclip_target() }.ok_or("no player reference")?;
+                // The title's rotations are radians (degrees only once
+                // learned): the heading is given in the same unit.
+                let heading = if ROT_UNITS.load(Ordering::Relaxed) == 1 { degrees } else { degrees.to_radians() };
+                // SAFETY: as above; the heading is a float in the third slot.
+                let _ = unsafe {
+                    self.native(SET_ENTITY_HEADING, &[target[0], target[1], u64::from(heading.to_bits())])
+                };
+                Ok(format!("faced the player to {degrees:.0} degrees"))
             }
             Request::Teleport { to } => {
                 // The occupied vehicle when there is one, else the ped
@@ -10734,6 +10758,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
 
     fn post_object_spawn_spec(&self, spec: ObjSpec, frame: u64, kind: u8) {
         let ObjSpec { key, pos, .. } = spec;
+        // A race marker is made from the prop that stands for it.
+        let key = crate::race::model_of(key);
         if !valid_pos(pos) {
             log(&format!(
                 "create: an object spawn was dropped — the position is not finite or out of the world ({:.1}, {:.1}, {:.1})",
@@ -11035,6 +11061,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         static QUEUED_AT: AtomicU64 = AtomicU64::new(0);
         let pending = crate::spooner::editor_on()
             || EDITOR_ENGAGED.load(Ordering::Relaxed)
+            || crate::race::active()
             || !OBJ_SPAWN_JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || !LOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || (frame.is_multiple_of(120)
@@ -11069,6 +11096,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         unsafe {
             self.obj_spawn_poll(frame);
             self.editor_tick(frame);
+            self.race_tick();
             self.load_tick(frame);
             // What the world dropped on its own leaves the list, a few
             // times a second.
@@ -11369,6 +11397,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         if on != EDITOR_ENGAGED.load(Ordering::Relaxed) {
             EDITOR_ENGAGED.store(on, Ordering::Relaxed);
             if on {
+                // The race and the editor do not run together.
+                crate::race::stop();
                 let was = FREECAM_ON.swap(true, Ordering::Relaxed);
                 FREECAM_BEFORE.store(usize::from(was), Ordering::Relaxed);
                 centre_cursor();
@@ -11381,6 +11411,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 }
                 DRAG.lock().unwrap_or_else(|e| e.into_inner()).take();
                 sp::naming_cancel();
+                sp::field_cancel();
                 end_look();
                 crate::knobs::set_editor_cursor(false);
                 FREECAM_ON.store(FREECAM_BEFORE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
@@ -11443,6 +11474,20 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // SAFETY: forwarded from this method's contract.
                 unsafe { self.scene_act(act, frame) };
             }
+        }
+        // A value being typed takes every key too.
+        if sp::field_active() {
+            pressed.clear();
+            if looking {
+                sp::field_cancel();
+            } else {
+                Self::field_tick();
+            }
+        }
+        // A value typed goes on the selection.
+        if let Some((field, value)) = sp::take_field_apply() {
+            // SAFETY: forwarded from this method's contract.
+            unsafe { self.field_apply(field, value) };
         }
         let shift = key_is_down(0x10);
         // Ctrl turns Z, Y and D into the history and the copy; the single
@@ -11513,6 +11558,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             if down(b'E') { sp::set_tool(2); }
             if down(0x74) { sp::cycle_scene(); }
             if down(0x77) { sp::toggle_panel(); }
+            if down(0x78) { sp::toggle_race_panel(); }
             for (vk, by) in [(0x6B, 1.5f32), (0x6D, 1.0 / 1.5)] {
                 if down(vk) {
                     let now = f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
@@ -11640,29 +11686,10 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     }
                 }
                 if down(b'X') && !held_now {
-                    let frozen = !p.frozen;
-                    // Without collision a free object falls for ever.
-                    if !frozen && !p.collision {
-                        sp::status("Turn collision on (O) before unfreezing.");
-                    } else {
-                        push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
-                        let _ = self.native(
-                            FREEZE_ENTITY_POSITION,
-                            &[obj[0], obj[1], u64::from(frozen)],
-                        );
-                        Self::editor_edit(obj, |p| p.frozen = frozen);
-                    }
+                    self.toggle_frozen(p);
                 }
                 if down(b'O') && !held_now {
-                    let collision = !p.collision;
-                    push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
-                    if !collision {
-                        let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
-                        Self::editor_edit(obj, |p| p.frozen = true);
-                    }
-                    let on = u64::from(collision);
-                    let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], on, on, 0]);
-                    Self::editor_edit(obj, |p| p.collision = collision);
+                    self.toggle_collision(p);
                 }
                 if down(b'C') && !ghost {
                     self.editor_duplicate(frame);
@@ -11782,15 +11809,19 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             let speed = f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32)
                 * 4.0
                 * f32::from_bits(EDITOR_SPEED.load(Ordering::Relaxed));
+            let tags = crate::race::tags(&list.iter().map(|p| (p.uid, p.key)).collect::<Vec<_>>());
             let objects = list
                 .iter()
-                .map(|p| sp::HierRow {
+                .zip(&tags)
+                .map(|(p, &tag)| sp::HierRow {
                     uid: p.uid,
                     key: p.key,
                     selected: selected == Some(p.obj),
                     hidden: p.hidden,
+                    tag,
                 })
                 .collect();
+            let (markers, route) = self.race_markers(&list, &tags, cam.as_ref(), selected);
             sp::publish_view(sp::View {
                 count: list.len(),
                 selected: shown,
@@ -11805,8 +11836,78 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 pointer: pointer.as_ref().filter(|_| !looking).map(|p| [p.x, p.y]),
                 can_undo: !UNDO.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
                 can_redo: !REDO.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+                markers,
+                route,
             });
         }
+    }
+
+    /// The race markers of the scene: published as the course the race
+    /// reads, and seen from the camera for the HUD (a diamond and a label
+    /// on each, the ground radius of the checkpoints, the route).
+    ///
+    /// # Safety
+    /// From the editor's tick, inside a script thread.
+    unsafe fn race_markers(
+        &self,
+        list: &[Placed],
+        tags: &[u16],
+        cam: Option<&Cam>,
+        selected: Option<[u64; 2]>,
+    ) -> (Vec<crate::spooner::MarkerView>, Vec<[f32; 2]>) {
+        use crate::race;
+        let mut found: Vec<(Placed, u16, [f32; 3], f32)> = Vec::new();
+        for (p, &tag) in list.iter().zip(tags) {
+            if !race::is_marker(p.key) || found.len() >= 150 {
+                continue;
+            }
+            // SAFETY: forwarded from this method's contract.
+            let Some(pos) = (unsafe { self.spooner_pos(p.obj) }) else {
+                continue;
+            };
+            // SAFETY: as above.
+            let yaw = unsafe { self.spooner_rot(p.obj) }.unwrap_or(p.rot)[2].to_degrees().rem_euclid(360.0);
+            found.push((*p, tag, pos, yaw));
+        }
+        let markers: Vec<race::Marker> = found
+            .iter()
+            .map(|(p, _, pos, yaw)| race::Marker { uid: p.uid, key: p.key, pos: *pos, yaw: *yaw })
+            .collect();
+        let course = race::course_of(&markers);
+        let mut route = Vec::new();
+        let mut views = Vec::new();
+        if let Some(cam) = cam {
+            let gone = [f32::NAN, f32::NAN];
+            let stops: Vec<[f32; 2]> = course.route().into_iter().map(|at| cam.project(at).unwrap_or(gone)).collect();
+            // A route needs two stops.
+            if stops.len() > 1 {
+                route = stops;
+            }
+            let radius = race::radius();
+            for (p, tag, pos, _) in &found {
+                let kind = race::kind_of(p.key).unwrap_or_default();
+                let d = sub3(*pos, cam.eye);
+                let mut ring = Vec::new();
+                if matches!(kind, race::Kind::Checkpoint | race::Kind::Finish) {
+                    const STEPS: usize = 32;
+                    for i in 0..=STEPS {
+                        let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+                        let at = [pos[0] + radius * a.cos(), pos[1] + radius * a.sin(), pos[2]];
+                        ring.push(cam.project(at).unwrap_or(gone));
+                    }
+                }
+                views.push(crate::spooner::MarkerView {
+                    kind,
+                    tag: *tag,
+                    at: cam.project([pos[0], pos[1], pos[2] + 1.2]),
+                    ring,
+                    distance: dot3(d, d).sqrt(),
+                    selected: selected == Some(p.obj),
+                });
+            }
+        }
+        race::publish(course);
+        (views, route)
     }
 
     /// The picture's camera as the title renders it: where it stands,
@@ -11832,6 +11933,31 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         };
         let sane = |v: [f32; 3]| v.iter().all(|c| c.is_finite());
         (sane(cam.eye) && sane(cam.right) && sane(cam.fwd) && sane(cam.up)).then_some(cam)
+    }
+
+    /// The race's checkpoint on the game's picture: where it is on the
+    /// screen, its ground circle. The HUD draws it; the world's props
+    /// are not drawn from far away, this is.
+    fn race_tick(&self) {
+        use crate::race;
+        let Some((at, _, _)) = race::next_stop() else {
+            race::set_beacon(None);
+            return;
+        };
+        let Some(cam) = self.editor_cam() else {
+            race::set_beacon(None);
+            return;
+        };
+        let gone = [f32::NAN, f32::NAN];
+        let radius = race::radius();
+        const STEPS: usize = 32;
+        let ring = (0..=STEPS)
+            .map(|i| {
+                let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+                cam.project([at[0] + radius * a.cos(), at[1] + radius * a.sin(), at[2]]).unwrap_or(gone)
+            })
+            .collect();
+        race::set_beacon(Some(race::Beacon { at: cam.project([at[0], at[1], at[2] + 1.5]), ring }));
     }
 
     /// The selection, its place and its turn.
@@ -11936,6 +12062,130 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         best.map(|b| b.1)
     }
 
+    /// Frozen on or off for an object (X, or its switch in the inspector).
+    unsafe fn toggle_frozen(&self, p: Placed) {
+        let obj = p.obj;
+        let frozen = !p.frozen;
+        // Without collision a free object falls for ever.
+        if !frozen && !p.collision {
+            crate::spooner::status("Turn collision on (O) before unfreezing.");
+            return;
+        }
+        push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
+        // SAFETY: forwarded from the tick's contract.
+        let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], u64::from(frozen)]) };
+        Self::editor_edit(obj, |p| p.frozen = frozen);
+    }
+
+    /// Collision on or off for an object (O, or its switch). Without
+    /// collision it is frozen, or it would fall for ever.
+    unsafe fn toggle_collision(&self, p: Placed) {
+        let obj = p.obj;
+        let collision = !p.collision;
+        push_undo(Undo::Flags { uid: p.uid, frozen: p.frozen, collision: p.collision });
+        if !collision {
+            // SAFETY: forwarded from the tick's contract.
+            let _ = unsafe { self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]) };
+            Self::editor_edit(obj, |p| p.frozen = true);
+        }
+        let on = u64::from(collision);
+        // SAFETY: as above.
+        let _ = unsafe { self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], on, on, 0]) };
+        Self::editor_edit(obj, |p| p.collision = collision);
+    }
+
+    /// A switch of the inspector was clicked.
+    unsafe fn inspect_act(&self, flag: crate::spooner::Flag) {
+        use crate::spooner as sp;
+        if GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            sp::status("Put the object down first.");
+            return;
+        }
+        let Some(p) = Self::selected_record() else {
+            sp::status("Nothing selected.");
+            return;
+        };
+        // SAFETY: forwarded from this method's contract.
+        unsafe {
+            match flag {
+                sp::Flag::Frozen => self.toggle_frozen(p),
+                sp::Flag::Collision => self.toggle_collision(p),
+            }
+        }
+    }
+
+    /// A typed value goes on the selection: its place or one of its turns
+    /// (degrees), a step to undo.
+    unsafe fn field_apply(&self, field: usize, value: f32) {
+        use crate::spooner as sp;
+        if GRABBED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            sp::status("Put the object down first.");
+            return;
+        }
+        let Some(p) = Self::selected_record() else {
+            sp::status("Nothing selected.");
+            return;
+        };
+        // SAFETY: forwarded from this method's contract.
+        let (Some(pos), rot) = (unsafe { self.spooner_pos(p.obj) }, unsafe { self.spooner_rot(p.obj) }) else {
+            sp::status("The object cannot be read.");
+            return;
+        };
+        let rot = rot.unwrap_or(p.rot);
+        if field < 3 {
+            let mut at = pos;
+            at[field] = value;
+            if !valid_pos(at) {
+                sp::status("Out of range.");
+                return;
+            }
+            // SAFETY: as above.
+            unsafe {
+                self.undo_moved(p.obj);
+                self.spooner_move_to(p.obj, at);
+            }
+        } else {
+            let mut turned = rot;
+            turned[field - 3] = value.to_radians();
+            // SAFETY: as above.
+            unsafe {
+                self.undo_moved(p.obj);
+                self.spooner_set_rot(p.obj, turned);
+            }
+            Self::editor_edit(p.obj, |p| p.rot = turned);
+        }
+    }
+
+    /// The keys of a value being typed: digits, sign, point, Backspace,
+    /// Tab, Enter, Escape.
+    fn field_tick() {
+        use crate::spooner as sp;
+        static HELD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        for vk in (0x30..=0x39u8).chain(0x60..=0x69).chain([0x6D, 0x6E, 0xBC, 0xBD, 0xBE, 0x08, 0x09, 0x0D, 0x1B]) {
+            let down = key_is_down(vk);
+            let was = held.contains(&vk);
+            if down && !was {
+                held.push(vk);
+                match vk {
+                    0x0D => sp::field_commit(false),
+                    0x09 => sp::field_commit(true),
+                    0x1B => sp::field_cancel(),
+                    0x08 => sp::field_back(),
+                    0x6D | 0xBD => sp::field_type('-'),
+                    0x6E | 0xBC | 0xBE => sp::field_type('.'),
+                    0x60..=0x69 => sp::field_type(char::from(b'0' + (vk - 0x60))),
+                    _ => sp::field_type(char::from(vk)),
+                }
+                if !sp::field_active() {
+                    break;
+                }
+            } else if !down && was {
+                held.retain(|&k| k != vk);
+            }
+        }
+    }
+
     /// A left click on the picture: the library's rows pick a model, the
     /// world places the ghost, drags the handles or selects.
     unsafe fn editor_click(&self, frame: u64, p: &Pointer, cam: Option<&Cam>, shift: bool) {
@@ -11946,6 +12196,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             sp::Click::Hierarchy(act) => unsafe { self.hierarchy_act(act, frame) },
             // SAFETY: as above.
             sp::Click::Scene(act) => unsafe { self.scene_act(act, frame) },
+            sp::Click::Race(act) => race_act(act),
+            // SAFETY: forwarded from this method's contract.
+            sp::Click::Inspect(flag) => unsafe { self.inspect_act(flag) },
             // SAFETY: forwarded from this method's contract.
             sp::Click::Pick => unsafe { self.ghost_pick() },
             sp::Click::World => {
@@ -12009,6 +12262,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             last_angle: 0.0,
             turned: 0.0,
             sign: 1.0,
+            armed: false,
+            anchor: [p.x, p.y],
+            moved: false,
         };
         if tool == 1 && which == 3 {
             // The centre: the object follows the surfaces under the
@@ -12057,11 +12313,41 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
+        // The press only selects the handle: where the pointer stands on
+        // the next tick is the origin, so the object does not jump by what
+        // the camera or the pointer moved in between.
+        if !d.armed {
+            d.armed = true;
+            match d.kind {
+                DragKind::Axis(_) => {
+                    let dir = cam.ray(p.fx, p.fy);
+                    let Some(t0) = axis_param(cam.eye, dir, d.pos0, d.axis) else { return };
+                    d.t0 = t0;
+                }
+                DragKind::Ring(_) => d.last_angle = (p.y - d.centre[1]).atan2(p.x - d.centre[0]),
+                DragKind::Surface => {}
+            }
+            d.anchor = [p.x, p.y];
+            *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+            return;
+        }
+        if !d.moved {
+            // Still on the spot of the press (a pixel's play): no move.
+            if (p.x - d.anchor[0]).abs() < 2.0 && (p.y - d.anchor[1]).abs() < 2.0 {
+                return;
+            }
+            d.moved = true;
+            *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
+        }
         match d.kind {
             DragKind::Axis(_) => {
                 let dir = cam.ray(p.fx, p.fy);
                 let Some(t) = axis_param(cam.eye, dir, d.pos0, d.axis) else { return };
                 let mut delta = t - d.t0;
+                // Not a move yet: the object stays exactly where it is.
+                if delta.abs() < 1.0e-4 {
+                    return;
+                }
                 if ctrl && metres > 0.0 {
                     delta = (delta / metres).round() * metres;
                 }
@@ -12241,12 +12527,14 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         // SAFETY: forwarded from the tick's contract.
         unsafe {
             let rot = self.spooner_rot(obj).unwrap_or([0.0; 3]);
-            let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], 1, 1, 0]);
+            // A race marker is a sign, not a wall: nothing to bump into.
+            let solid = !crate::race::is_marker(key);
+            let _ = self.native(SET_ENTITY_COLLISION, &[obj[0], obj[1], u64::from(solid), u64::from(solid), 0]);
             let _ = self.native(FREEZE_ENTITY_POSITION, &[obj[0], obj[1], 1]);
             SPOONED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).push(Placed {
                 obj,
                 frozen: true,
-                collision: true,
+                collision: solid,
                 key,
                 rot,
                 uid,
@@ -23442,6 +23730,103 @@ fn pad_editor_map(fresh: u16, repeating: u16, down: u16, held_object: bool) -> V
             _ => vk,
         })
         .collect()
+}
+
+/// Sends the player to a race spot without waiting for the game: the
+/// teleport takes a few frames, and the HUD must not stop for them.
+pub fn race_go(spot: crate::race::Spot) {
+    std::thread::spawn(move || {
+        if let Err(e) = go_to_spot(spot) {
+            crate::spooner::note(e);
+        }
+    });
+}
+
+/// What a race asks of the game each frame: the way home after the finish
+/// and the way back to the last checkpoint (F10).
+pub fn race_poll() {
+    use std::sync::atomic::AtomicBool;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    if !crate::race::active() {
+        HELD.store(false, Ordering::Relaxed);
+        return;
+    }
+    if let Some(home) = crate::race::take_return() {
+        race_go(home);
+        crate::spooner::note(crate::lang::tr("Back on the spawn point.").to_owned());
+    }
+    // F10, on the press only, and only with the game in front.
+    let down = game_in_front() && !crate::is_open() && key_is_down(0x79);
+    if down && !HELD.swap(true, Ordering::Relaxed) {
+        if let Some(spot) = crate::race::respawn_spot() {
+            race_go(spot);
+        }
+    } else if !down {
+        HELD.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Puts the player on a race spot: up a metre (the ground is under it
+/// by then), facing the way the marker faces.
+fn go_to_spot(spot: crate::race::Spot) -> Result<(), String> {
+    let to = [spot.pos[0], spot.pos[1], spot.pos[2] + 1.0];
+    match warp(to, 3000) {
+        None => Err("The trainer cannot teleport now: Settings > Trainer actions.".to_owned()),
+        Some(Err(e)) => Err(e),
+        Some(Ok(_)) => {
+            ask(Request::Face { degrees: spot.yaw });
+            Ok(())
+        }
+    }
+}
+
+/// Starts the race on the scene's markers: the player goes to the spawn
+/// point (when there is one), the countdown runs.
+pub fn race_begin() -> Result<String, String> {
+    let spot = crate::race::start().map_err(|e| crate::lang::tr(e).to_owned())?;
+    if let Some(spot) = spot {
+        if let Err(e) = go_to_spot(spot) {
+            crate::race::stop();
+            return Err(e);
+        }
+    }
+    crate::spooner::DIRTY.store(true, Ordering::Relaxed);
+    Ok(crate::lang::tr("Race started: get ready.").to_owned())
+}
+
+/// The menu's race row: stops the race on, else starts one.
+pub fn race_toggle() -> Result<String, String> {
+    if crate::race::active() {
+        crate::race::stop();
+        return Ok(crate::lang::tr("Race stopped.").to_owned());
+    }
+    let said = race_begin()?;
+    // The race is played in the world, not in the editor.
+    crate::spooner::set_editor(false);
+    crate::spooner::close_menu_soon();
+    Ok(said)
+}
+
+/// What the race panel asks of the game.
+fn race_act(act: crate::spooner::RaceAct) {
+    use crate::spooner as sp;
+    match act {
+        sp::RaceAct::Start => match race_begin() {
+            Ok(said) => {
+                sp::note(said);
+                // The player is the camera again: the race is driven.
+                sp::set_editor(false);
+            }
+            Err(e) => sp::note(e),
+        },
+        sp::RaceAct::GoSpawn => match crate::race::course().spawn {
+            Some(spot) => match go_to_spot(spot) {
+                Ok(()) => sp::status("The player is on the spawn point."),
+                Err(e) => sp::note(e),
+            },
+            None => sp::status("Place a spawn point first."),
+        },
+    }
 }
 
 fn key_is_down(vk: u8) -> bool {

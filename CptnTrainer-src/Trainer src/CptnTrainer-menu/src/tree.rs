@@ -3121,6 +3121,17 @@ fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
             Kind::Action,
         ),
     );
+    // Right under it: a race on the markers of the scene.
+    let race_label = if crate::race::active() { "Race - stop" } else { "Race - start" };
+    all[WORLD].items.insert(
+        1,
+        Item::new(
+            "spooner.race",
+            race_label,
+            "Race the scene: place a Spawn / TP point, a start line, checkpoints and a finish line in the Editor Mode (Race page of the library), then start here or from its Race tab. You are put on the start line, a countdown runs, the checkpoints count in the order they were placed, then the finish line; there you go back to the spawn. F10 puts you back on the last checkpoint.",
+            Kind::Action,
+        ),
+    );
     all
 }
 
@@ -3365,6 +3376,7 @@ impl Backend for CptnTrainer {
             }
             (id, value) if id.starts_with("vshop.") => return crate::vehshop::apply(id, value),
             ("spooner.editor", _) => return Ok(Some(crate::spooner::toggle_from_menu())),
+            ("spooner.race", _) => return crate::game::race_toggle().map(Some),
             (id, value) if id.starts_with("mod.") => return crate::mods::apply(id, value),
             (id, value) if !id.starts_with("go.") => return self.game.apply(id, value),
             _ => {}

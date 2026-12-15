@@ -42,8 +42,8 @@ pub const EDITOR_KEYS: &[u8] = &[
     b'X', 0x6B, 0x6D, 0x74, 0x75, 0x76,
     // With Ctrl: duplicate, redo, undo, save.
     b'D', b'Y', b'Z', b'S',
-    // F8: the scenes panel.
-    0x77,
+    // F8: the scenes panel, F9: the race panel.
+    0x77, 0x78,
 ];
 /// The freecam's own keys, and the shifts and controls by side.
 const FLIGHT_KEYS: &[u8] = &[
@@ -76,6 +76,12 @@ pub fn set_editor(on: bool) {
     }
 }
 
+/// The menu closes at its next look: a row of it started something that
+/// is played in the world.
+pub fn close_menu_soon() {
+    CLOSE_MENU.store(true, Ordering::Relaxed);
+}
+
 /// Once, after the menu's row entered the editor.
 pub fn take_close_menu() -> bool {
     CLOSE_MENU.swap(false, Ordering::Relaxed)
@@ -100,12 +106,20 @@ pub fn editor_blocks(vk: i32) -> bool {
                 || FLIGHT_KEYS.contains(&v)
                 // A name being typed is nobody else's.
                 || (NAMING.load(Ordering::Relaxed) && is_text_key(v))
+                // Nor is a value of the selection.
+                || (FIELD.load(Ordering::Relaxed) && is_field_key(v))
         })
 }
 
 /// The keys a scene name is typed with, and Enter, Escape, Backspace.
 fn is_text_key(vk: u8) -> bool {
     matches!(vk, 0x08 | 0x0D | 0x1B | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x69 | 0x6D | 0xBD)
+}
+
+/// The keys a value is typed with: digits, the sign, the point (and the
+/// comma), Backspace, Tab, Enter, Escape.
+fn is_field_key(vk: u8) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x30..=0x39 | 0x60..=0x69 | 0x6D | 0x6E | 0xBC | 0xBD | 0xBE)
 }
 
 /// The move and turn steps: name, metres, degrees.
@@ -119,6 +133,8 @@ static AXIS: AtomicUsize = AtomicUsize::new(2);
 static HELP: AtomicBool = AtomicBool::new(false);
 /// A scene name is being typed.
 static NAMING: AtomicBool = AtomicBool::new(false);
+/// A value of the selection is being typed.
+static FIELD: AtomicBool = AtomicBool::new(false);
 
 pub fn step() -> (f32, f32) {
     let s = STEPS[STEP.load(Ordering::Relaxed) % STEPS.len()];
@@ -222,6 +238,27 @@ pub struct View {
     /// Whether the history has something to take back / bring again.
     pub can_undo: bool,
     pub can_redo: bool,
+    /// The race markers of the scene, on the picture.
+    pub markers: Vec<MarkerView>,
+    /// The route through them (the spawn point, then the checkpoints in
+    /// order), in picture fractions; NaN where a stretch is not shown.
+    pub route: Vec<[f32; 2]>,
+}
+
+/// A race marker on the picture.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarkerView {
+    /// What it is for.
+    pub kind: crate::race::Kind,
+    /// Its number among the markers of its kind (1 is the one in use for
+    /// a spawn, a start or a finish).
+    pub tag: u16,
+    /// Where it is on the picture, in fractions; none behind the camera.
+    pub at: Option<[f32; 2]>,
+    /// Its radius on the ground, one point per step; NaN where behind.
+    pub ring: Vec<[f32; 2]>,
+    pub distance: f32,
+    pub selected: bool,
 }
 
 /// One line of the hierarchy.
@@ -232,6 +269,8 @@ pub struct HierRow {
     pub key: u64,
     pub selected: bool,
     pub hidden: bool,
+    /// The number of a race marker among its kind, 0 for any other prop.
+    pub tag: u16,
 }
 
 /// What a click in the hierarchy asks of the game.
@@ -251,7 +290,9 @@ pub enum HierAct {
 /// The pages before the game's categories.
 const FAVOURITES: usize = 0;
 const RECENT: usize = 1;
-const FIXED_PAGES: usize = 2;
+/// The race markers: the spawn / TP point and the checkpoint.
+const RACE: usize = 2;
+const FIXED_PAGES: usize = 3;
 const RECENT_MAX: usize = 30;
 
 /// The editor's HUD state.
@@ -267,6 +308,19 @@ struct Editor {
     hier_first: usize,
     hier_seen: Option<u32>,
     hier_click: Option<(Instant, u32)>,
+    /// The value of the selection being typed, and the one to apply.
+    field: Option<FieldEdit>,
+    field_apply: Option<(usize, f32)>,
+}
+
+/// A value of the selection being typed: 0-2 its place (X, Y, Z), 3-5 its
+/// turn (pitch, roll, yaw).
+#[derive(Clone, Debug, PartialEq)]
+struct FieldEdit {
+    field: usize,
+    text: String,
+    /// Nothing typed yet: the first key replaces the value.
+    fresh: bool,
 }
 
 static EDITOR: Mutex<Editor> = Mutex::new(Editor {
@@ -288,11 +342,15 @@ static EDITOR: Mutex<Editor> = Mutex::new(Editor {
         pointer: None,
         can_undo: false,
         can_redo: false,
+        markers: Vec::new(),
+        route: Vec::new(),
     },
     status: None,
     hier_first: 0,
     hier_seen: None,
     hier_click: None,
+    field: None,
+    field_apply: None,
 });
 
 fn editor() -> std::sync::MutexGuard<'static, Editor> {
@@ -304,6 +362,9 @@ fn folder() -> Option<PathBuf> {
 }
 
 pub fn name_of(key: u64) -> &'static str {
+    if let Some(name) = crate::race::marker_name(key) {
+        return name;
+    }
     data::OBJECT_CATEGORIES
         .iter()
         .flat_map(|(_, o)| o.iter())
@@ -312,6 +373,9 @@ pub fn name_of(key: u64) -> &'static str {
 }
 
 fn category_of(key: u64) -> &'static str {
+    if crate::race::is_marker(key) {
+        return "Race";
+    }
     data::OBJECT_CATEGORIES
         .iter()
         .find(|(_, o)| o.iter().any(|(k, _)| *k == key))
@@ -335,6 +399,7 @@ fn page_name(page: usize) -> &'static str {
     match page {
         FAVOURITES => "Favourites",
         RECENT => "Recent",
+        RACE => "Race",
         _ => data::OBJECT_CATEGORIES.get(page - FIXED_PAGES).map_or("?", |(c, _)| c),
     }
 }
@@ -344,6 +409,7 @@ fn page_len(e: &mut Editor) -> usize {
     match e.page {
         FAVOURITES => favourites(e).len(),
         RECENT => e.recent.len(),
+        RACE => crate::race::MARKERS.len(),
         p => data::OBJECT_CATEGORIES.get(p - FIXED_PAGES).map_or(0, |(_, o)| o.len()),
     }
 }
@@ -352,6 +418,7 @@ fn page_key(e: &mut Editor, row: usize) -> Option<u64> {
     match e.page {
         FAVOURITES => favourites(e).get(row).copied(),
         RECENT => e.recent.get(row).copied(),
+        RACE => crate::race::MARKERS.get(row).map(|(k, _)| *k),
         p => data::OBJECT_CATEGORIES
             .get(p - FIXED_PAGES)
             .and_then(|(_, o)| o.get(row))
@@ -382,6 +449,9 @@ pub fn step_object(by: isize) {
         step_scene(by);
         return;
     }
+    if race_open() {
+        return;
+    }
     let mut e = editor();
     let len = page_len(&mut e);
     if len > 0 {
@@ -390,7 +460,7 @@ pub fn step_object(by: isize) {
 }
 
 pub fn step_category(by: isize) {
-    if panel_open() {
+    if panel_open() || race_open() {
         return;
     }
     let mut e = editor();
@@ -400,6 +470,7 @@ pub fn step_category(by: isize) {
 
 pub fn show_favourites() {
     set_panel(false);
+    set_race_panel(false);
     let mut e = editor();
     e.page = FAVOURITES;
     e.row = 0;
@@ -475,6 +546,15 @@ pub fn ghost_key() -> Option<u64> {
 pub use crate::scenes::SceneRow;
 
 // ---- the scenes: any number, named, saved, exported, imported ----
+
+/// What the race panel asks of the game: the player is moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaceAct {
+    /// Put the player on the spawn point and start the clock.
+    Start,
+    /// Put the player on the spawn point, nothing more.
+    GoSpawn,
+}
 
 /// What a click or a typed name asks of the game: what touches the
 /// world. The files' own work is done here.
@@ -595,6 +675,9 @@ pub fn set_panel(open: bool) {
         sc.refresh();
     }
     sc.open = open;
+    if open {
+        RACE_OPEN.store(false, Ordering::Relaxed);
+    }
     if !open {
         sc.naming = None;
         NAMING.store(false, Ordering::Relaxed);
@@ -603,6 +686,36 @@ pub fn set_panel(open: bool) {
 
 pub fn toggle_panel() {
     set_panel(!panel_open());
+}
+
+/// The race panel takes the place of the categories and the list too.
+static RACE_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn race_open() -> bool {
+    RACE_OPEN.load(Ordering::Relaxed)
+}
+
+pub fn set_race_panel(open: bool) {
+    if open {
+        set_panel(false);
+    }
+    RACE_OPEN.store(open, Ordering::Relaxed);
+}
+
+pub fn toggle_race_panel() {
+    set_race_panel(!race_open());
+}
+
+/// The tab `i` of the title block: 0 the library, 1 the scenes, 2 the race.
+fn set_tab(i: usize) {
+    match i {
+        1 => set_panel(true),
+        2 => set_race_panel(true),
+        _ => {
+            set_panel(false);
+            set_race_panel(false);
+        }
+    }
 }
 
 /// The scene being edited.
@@ -666,6 +779,97 @@ pub fn cycle_scene() {
     } else {
         note(format!("{name} — {count} {}", tr("objects saved")));
     }
+}
+
+// A value of the selection, typed.
+
+pub fn field_active() -> bool {
+    FIELD.load(Ordering::Relaxed)
+}
+
+/// What a field shows when it opens: the value as it stands.
+fn field_text(s: &Selected, field: usize) -> String {
+    let v = if field < 3 { s.pos[field] } else { s.rot[field - 3] };
+    let text = format!("{v:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-" || text == "-0" { "0".to_owned() } else { text.to_owned() }
+}
+
+fn field_start(e: &mut Editor, field: usize) {
+    let Some(s) = e.view.selected else { return };
+    e.field = Some(FieldEdit { field, text: field_text(&s, field), fresh: true });
+    FIELD.store(true, Ordering::Relaxed);
+}
+
+pub fn field_cancel() {
+    editor().field = None;
+    FIELD.store(false, Ordering::Relaxed);
+}
+
+/// A key typed into the value.
+pub fn field_type(c: char) {
+    let mut e = editor();
+    let Some(f) = e.field.as_mut() else { return };
+    if f.fresh {
+        f.text.clear();
+        f.fresh = false;
+    }
+    let c = if c == ',' { '.' } else { c };
+    let ok = match c {
+        '0'..='9' => true,
+        '-' => f.text.is_empty(),
+        '.' => !f.text.contains('.'),
+        _ => false,
+    };
+    if ok && f.text.chars().count() < 12 {
+        f.text.push(c);
+    }
+}
+
+pub fn field_back() {
+    let mut e = editor();
+    if let Some(f) = e.field.as_mut() {
+        if f.fresh {
+            f.text.clear();
+            f.fresh = false;
+        } else {
+            f.text.pop();
+        }
+    }
+}
+
+/// The text of a value as a number the game may be given.
+fn field_value(field: usize, text: &str) -> Option<f32> {
+    let v: f32 = text.trim().parse().ok().filter(|v: &f32| v.is_finite())?;
+    if field < 3 {
+        let limit = if field == 2 { 5000.0 } else { 30000.0 };
+        (v.abs() < limit).then_some(v)
+    } else {
+        Some(v.rem_euclid(360.0))
+    }
+}
+
+/// Enter (or Tab, which goes on to the next value): the value is taken.
+pub fn field_commit(next: bool) {
+    let mut e = editor();
+    let Some(f) = e.field.take() else { return };
+    FIELD.store(false, Ordering::Relaxed);
+    match field_value(f.field, &f.text) {
+        Some(v) => {
+            e.field_apply = Some((f.field, v));
+            if next {
+                field_start(&mut e, (f.field + 1) % 6);
+            }
+        }
+        None => {
+            e.status = Some((Instant::now(), tr("Not a number: the value is left as it was.").to_owned()));
+        }
+    }
+}
+
+/// The value to put on the selection, once.
+pub fn take_field_apply() -> Option<(usize, f32)> {
+    editor().field_apply.take()
 }
 
 // The typed name.
@@ -877,7 +1081,7 @@ fn set_selected_name(name: &str) {
 const TOP: f32 = 132.0;
 const CAT_X: f32 = 24.0;
 const CAT_W: f32 = 236.0;
-const CAT_ROW: f32 = 28.0;
+const CAT_ROW: f32 = 26.0;
 const LIST_X: f32 = 268.0;
 const LIST_W: f32 = 380.0;
 const LIST_ROW: f32 = 31.0;
@@ -904,10 +1108,10 @@ const SC_BTN_X: f32 = CAT_X + SC_LIST_W + 20.0;
 const SC_BTN_W: f32 = 118.0;
 const SC_BTN_H: f32 = 40.0;
 const SC_BTN_GAP: f32 = 8.0;
-/// The two tabs of the title block: library, scenes.
-const TAB_X: f32 = CAT_X + 380.0;
+/// The three tabs of the title block: library, scenes, race.
+const TAB_X: f32 = CAT_X + 250.0;
 const TAB_Y: f32 = 34.0;
-const TAB_W: f32 = 120.0;
+const TAB_W: f32 = 110.0;
 const TAB_H: f32 = 32.0;
 
 fn tab_hit(x: f32, y: f32) -> Option<usize> {
@@ -916,7 +1120,7 @@ fn tab_hit(x: f32, y: f32) -> Option<usize> {
     }
     let i = ((x - TAB_X) / (TAB_W + 8.0)).floor();
     let inside = (x - TAB_X) - i * (TAB_W + 8.0) < TAB_W;
-    (i >= 0.0 && i < 2.0 && inside).then_some(i as usize)
+    (i >= 0.0 && i < 3.0 && inside).then_some(i as usize)
 }
 
 fn sc_button_rect(i: usize) -> (f32, f32, f32, f32) {
@@ -927,6 +1131,85 @@ fn sc_button_rect(i: usize) -> (f32, f32, f32, f32) {
         SC_BTN_W,
         SC_BTN_H,
     )
+}
+
+/// The buttons of the race panel, in the grid of the scenes' ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RaceButton {
+    Start,
+    Stop,
+    GoSpawn,
+    ResetBest,
+    LapsDown,
+    LapsUp,
+    RadiusDown,
+    RadiusUp,
+}
+
+const RACE_BUTTONS: [(RaceButton, &str); 8] = [
+    (RaceButton::Start, "Start race"),
+    (RaceButton::Stop, "Stop"),
+    (RaceButton::GoSpawn, "Go to spawn"),
+    (RaceButton::ResetBest, "Reset best"),
+    (RaceButton::LapsDown, "Laps -"),
+    (RaceButton::LapsUp, "Laps +"),
+    (RaceButton::RadiusDown, "Radius -"),
+    (RaceButton::RadiusUp, "Radius +"),
+];
+
+/// Whether a race button does anything now.
+fn race_button_on(button: RaceButton) -> bool {
+    let course = crate::race::course();
+    match button {
+        RaceButton::Start => !course.stops().is_empty(),
+        RaceButton::Stop => crate::race::active(),
+        RaceButton::GoSpawn => course.spawn.is_some(),
+        RaceButton::ResetBest => crate::race::best().is_some(),
+        _ => true,
+    }
+}
+
+/// A click on the race panel (open): a button.
+fn race_click(x: f32, y: f32) -> Option<Click> {
+    if x < CAT_X || x >= CAT_X + SC_W || y < TOP || y >= TOP + PANEL_H {
+        return None;
+    }
+    for (i, (button, _)) in RACE_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = sc_button_rect(i);
+        if x < bx || x >= bx + bw || y < by || y >= by + bh || !race_button_on(button) {
+            continue;
+        }
+        return Some(match button {
+            RaceButton::Start => Click::Race(RaceAct::Start),
+            RaceButton::GoSpawn => Click::Race(RaceAct::GoSpawn),
+            RaceButton::Stop => {
+                crate::race::stop();
+                status("Race stopped.");
+                Click::Panel
+            }
+            RaceButton::ResetBest => {
+                crate::race::reset_best();
+                Click::Panel
+            }
+            RaceButton::LapsDown => {
+                crate::race::adjust_laps(-1);
+                Click::Panel
+            }
+            RaceButton::LapsUp => {
+                crate::race::adjust_laps(1);
+                Click::Panel
+            }
+            RaceButton::RadiusDown => {
+                crate::race::adjust_radius(-1);
+                Click::Panel
+            }
+            RaceButton::RadiusUp => {
+                crate::race::adjust_radius(1);
+                Click::Panel
+            }
+        });
+    }
+    Some(Click::Panel)
 }
 
 /// A click on the scenes panel (open): a line of the list, a button.
@@ -1053,6 +1336,13 @@ fn hierarchy_click(x: f32, y: f32, wide: f32) -> Option<HierAct> {
     Some(if twice { HierAct::Focus(uid) } else { HierAct::Select(uid) })
 }
 
+/// The switches of the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    Frozen,
+    Collision,
+}
+
 /// Where a click of the free pointer fell.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Click {
@@ -1062,15 +1352,68 @@ pub enum Click {
     Hierarchy(HierAct),
     /// A button of the scenes panel that touches the world.
     Scene(SceneAct),
+    /// A button of the race panel that touches the world.
+    Race(RaceAct),
+    /// A switch of the selection.
+    Inspect(Flag),
     /// A row of the list: its model is to be placed.
     Pick,
     /// Outside every panel: the world's.
     World,
 }
 
+/// Where the selection's values and switches are: a value (X, Y, Z, then
+/// pitch, roll, yaw) and a switch.
+const FIELD_ROWS: f32 = 28.0;
+
+/// The box of value `field` of the inspector at `rx`.
+fn field_rect(rx: f32, field: usize) -> (f32, f32, f32, f32) {
+    if field < 3 {
+        (rx + 14.0, TOP + 110.0 + field as f32 * FIELD_ROWS - 4.0, 170.0, 26.0)
+    } else {
+        let line = [1usize, 2, 0][field - 3];
+        (rx + 192.0, TOP + 110.0 + line as f32 * FIELD_ROWS - 4.0, 164.0, 26.0)
+    }
+}
+
+/// The box of a switch of the inspector at `rx`.
+fn flag_rect(rx: f32, flag: Flag) -> (f32, f32, f32, f32) {
+    let y = match flag {
+        Flag::Frozen => TOP + 208.0,
+        Flag::Collision => TOP + 236.0,
+    };
+    (rx + 14.0, y - 4.0, 196.0, 26.0)
+}
+
+/// A click on the inspector of the selection: a value opens to be typed,
+/// a switch is the game's. None when it is not on one of them.
+fn inspector_click(x: f32, y: f32, wide: f32) -> Option<Click> {
+    let rx = right_x(wide);
+    let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+    let mut e = editor();
+    e.view.selected?;
+    if let Some(field) = (0..6).find(|&f| inside(field_rect(rx, f))) {
+        if field >= 3 {
+            AXIS.store(field - 3, Ordering::Relaxed);
+        }
+        field_start(&mut e, field);
+        return Some(Click::Panel);
+    }
+    [Flag::Frozen, Flag::Collision].into_iter().find(|&f| inside(flag_rect(rx, f))).map(Click::Inspect)
+}
+
+/// Whether (`x`, `y`) is on one of the six values.
+fn field_hit(x: f32, y: f32, wide: f32) -> bool {
+    let rx = right_x(wide);
+    (0..6).any(|f| {
+        let r = field_rect(rx, f);
+        x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+    })
+}
+
 /// Whether (`x`, `y`) is over the object list.
 pub fn over_list(x: f32, y: f32) -> bool {
-    let from = if panel_open() { CAT_X } else { LIST_X };
+    let from = if panel_open() || race_open() { CAT_X } else { LIST_X };
     y >= TOP && y < TOP + PANEL_H && x >= from && x < LIST_X + LIST_W
 }
 
@@ -1095,11 +1438,18 @@ pub fn click(x: f32, y: f32, wide: f32) -> Click {
         }
         return Click::Panel;
     }
+    // A click anywhere but on a value leaves the one being typed.
+    if field_active() && !field_hit(x, y, wide) {
+        field_cancel();
+    }
     if over_hierarchy(x, y, wide) {
         return hierarchy_click(x, y, wide).map_or(Click::Panel, Click::Hierarchy);
     }
+    if let Some(click) = inspector_click(x, y, wide) {
+        return click;
+    }
     if let Some(tab) = tab_hit(x, y) {
-        set_panel(tab == 1);
+        set_tab(tab);
         return Click::Panel;
     }
     if panel_open()
@@ -1107,7 +1457,12 @@ pub fn click(x: f32, y: f32, wide: f32) -> Click {
     {
         return click;
     }
-    if y >= TOP && y < TOP + PANEL_H {
+    if race_open()
+        && let Some(click) = race_click(x, y)
+    {
+        return click;
+    }
+    if y >= TOP && y < TOP + PANEL_H && !race_open() {
         let line = y - TOP - HEAD;
         if x >= CAT_X && x < CAT_X + CAT_W {
             let i = (line.max(0.0) / CAT_ROW) as usize;
@@ -1225,6 +1580,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         let mut sc = scenes();
         (sc.open, sc.current())
     };
+    let race_panel = race_open();
     d.text(CAT_X + 20.0, 88.0, 17.0, PINK, format!("{} / {MAX_OBJECTS} {}", e.view.count, tr("objects")));
     d.text(CAT_X + 190.0, 88.0, 17.0, WHITE, format!("{}: {}", tr("Scene"), clip(&scene_name, 18)));
     d.text(CAT_X + 440.0, 88.0, 17.0, TEAL, format!("{}: {}", tr("Step"), tr(step_name)));
@@ -1236,9 +1592,13 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         pointer.is_some_and(|p| p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h)
     };
     // The two tabs of the title block.
-    for (i, label) in ["Library", "Scenes"].into_iter().enumerate() {
+    for (i, label) in ["Library", "Scenes", "Race"].into_iter().enumerate() {
         let x = TAB_X + i as f32 * (TAB_W + 8.0);
-        let lit = (i == 1) == scene_open;
+        let lit = match i {
+            1 => scene_open,
+            2 => race_panel,
+            _ => !scene_open && !race_panel,
+        };
         let back = if lit {
             ROW_LIT
         } else if near(x, TAB_Y, TAB_W, TAB_H) {
@@ -1283,6 +1643,8 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
 
     if scene_open {
         draw_scenes(&mut d, pointer);
+    } else if race_panel {
+        draw_race(&mut d, pointer);
     } else {
         // The categories.
         d.panel(CAT_X, TOP, CAT_W, PANEL_H);
@@ -1354,23 +1716,54 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
             if e.view.held {
                 d.text(x + INSPECT_W - 76.0, TOP + 16.0, 17.0, ORANGE, tr("HELD"));
             }
+            let blink = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|t| t.as_millis() % 1000 < 520);
+            // What the box shows: the value, or the text being typed.
+            let shown = |field: usize, value: String| match &e.field {
+                Some(f) if f.field == field => {
+                    let caret = if blink && !f.fresh { "|" } else { "" };
+                    (format!("{}{caret}", f.text), true)
+                }
+                _ => (value, false),
+            };
+            let boxed = |d: &mut Draw, field: usize, editing: bool| {
+                let (bx, by, bw, bh) = field_rect(rx, field);
+                if editing {
+                    d.rect(bx, by, bw, bh, [255, 255, 255, 46]);
+                    d.rect(bx, by + bh - 2.0, bw, 2.0, PINK);
+                } else if near(bx, by, bw, bh) {
+                    d.rect(bx, by, bw, bh, [255, 255, 255, 22]);
+                }
+            };
             for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
                 let y = TOP + 110.0 + i as f32 * 28.0;
+                let (text, editing) = shown(i, format!("{:.2}", s.pos[i]));
+                boxed(&mut d, i, editing);
                 d.text(x + 18.0, y, 17.0, AXIS_COLOURS[i], label);
-                d.text(x + 44.0, y, 17.0, WHITE, format!("{:.2}", s.pos[i]));
+                d.text(x + 44.0, y, 17.0, WHITE, text);
             }
             // Yaw first: the one that is turned most.
             for (line, i) in [2usize, 0, 1].into_iter().enumerate() {
                 let y = TOP + 110.0 + line as f32 * 28.0;
                 let active = i == axis();
-                if active {
+                let (text, editing) = shown(3 + i, format!("{:.1}°", s.rot[i]));
+                if active && !editing {
                     d.rect(x + 192.0, y - 4.0, 164.0, 26.0, ROW_LIT);
                 }
+                boxed(&mut d, 3 + i, editing);
                 d.text(x + 202.0, y, 17.0, if active { PINK } else { SOFT }, tr(AXES[i]));
-                d.text(x + 276.0, y, 17.0, WHITE, format!("{:.0}°", s.rot[i]));
+                d.text(x + 266.0, y, 17.0, WHITE, text);
             }
-            d.flag(x + 18.0, TOP + 208.0, "Frozen", s.frozen);
-            d.flag(x + 18.0, TOP + 236.0, "Collision", s.collision);
+            for (flag, label, on) in [(Flag::Frozen, "Frozen", s.frozen), (Flag::Collision, "Collision", s.collision)] {
+                let (fx, fy, fw, fh) = flag_rect(rx, flag);
+                if near(fx, fy, fw, fh) {
+                    d.rect(fx, fy, fw, fh, [255, 255, 255, 22]);
+                }
+                d.flag(x + 18.0, fy + 4.0, label, on);
+            }
+            let hint = if e.field.is_some() { "Enter: apply · Tab: next · Esc: cancel" } else { "Click a value to type it." };
+            d.text(x + 16.0, TOP + 262.0, 13.0, SOFT, clip(tr(hint), 52));
         }
         None => {
             d.text(x + 16.0, TOP + 46.0, 17.0, SOFT, tr("Nothing selected."));
@@ -1414,7 +1807,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         } else {
             SOFT
         };
-        d.text(hx + 48.0, y + 5.0, 15.0, name_colour, format!("{}  {}", clip(name_of(row.key), 27), i + 1));
+        d.text(hx + 48.0, y + 5.0, 15.0, name_colour, format!("{}  {}", clip(&hier_label(row), 27), i + 1));
         // The cross: lit under the pointer.
         let over_cross = near(hx + INSPECT_W - 44.0, y, 36.0, HIER_ROW - 2.0);
         let (cx, cy) = (hx + INSPECT_W - 26.0, y + HIER_ROW / 2.0 - 1.0);
@@ -1488,6 +1881,8 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         d.0.push(Cmd::Circle { x: ox, y: oy, radius: if hot(3) { 15.0 } else { 11.0 }, width: 2.5, colour });
     }
 
+    draw_markers(&mut d, &e.view, wide);
+
     // The crosshair: only where the camera aims, not under a free pointer.
     if e.view.looking || !e.view.mouse_active {
         let (cx, cy) = (wide / 2.0, 540.0);
@@ -1544,7 +1939,7 @@ pub fn hud(cmds: &mut Vec<Cmd>, wide: f32) {
         ("Ctrl + D", "Duplicate"),
         ("Del", "Delete"),
         ("Ctrl + Z / Y", "Undo / redo"),
-        ("Ctrl + S / F8", "Save / scenes"),
+        ("Ctrl + S / F8 / F9", "Save / scenes / race"),
         ("Backspace", "Quit"),
     ];
     for (row, chips) in [&first[..], &second[..]].into_iter().enumerate() {
@@ -1695,6 +2090,141 @@ fn draw_scenes(d: &mut Draw, pointer: Option<[f32; 2]>) {
     }
 }
 
+/// What the hierarchy calls a row: the model's name, a marker with its
+/// number.
+fn hier_label(row: &HierRow) -> String {
+    use crate::race::Kind;
+    match (crate::race::kind_of(row.key), row.tag) {
+        (Some(Kind::Checkpoint), n) if n > 0 => format!("{} {n}", tr("Checkpoint")),
+        (Some(Kind::Spawn | Kind::Start | Kind::Finish), n) if n > 1 => {
+            format!("{} ({})", tr(name_of(row.key)), tr("not used"))
+        }
+        _ => tr(name_of(row.key)).to_owned(),
+    }
+}
+
+/// The race panel: what the scene holds, the race on, the buttons.
+fn draw_race(d: &mut Draw, pointer: Option<[f32; 2]>) {
+    let near = |x: f32, y: f32, w: f32, h: f32| {
+        pointer.is_some_and(|p| p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h)
+    };
+    d.panel(CAT_X, TOP, SC_W, PANEL_H);
+    d.text(CAT_X + 14.0, TOP + 16.0, 17.0, WHITE, tr("RACE"));
+    let course = crate::race::course();
+    let line = |d: &mut Draw, row: f32, label: &'static str, value: String, colour: [u8; 4]| {
+        let y = TOP + HEAD + row * 30.0;
+        d.text(CAT_X + 14.0, y, 16.0, SOFT, tr(label));
+        d.text(CAT_X + 14.0 + 168.0, y, 16.0, colour, value);
+    };
+    let placed = |there: bool| (tr(if there { "placed" } else { "none" }).to_owned(), if there { TEAL } else { ORANGE });
+    let (v, c) = placed(course.spawn.is_some());
+    line(d, 0.0, "Spawn / TP point", v, c);
+    let (v, c) = placed(course.start.is_some());
+    line(d, 1.0, "Start line", v, c);
+    let cps = course.checkpoints.len();
+    line(d, 2.0, "Checkpoints", cps.to_string(), if cps > 0 { TEAL } else { ORANGE });
+    let (v, c) = placed(course.finish.is_some());
+    line(d, 3.0, "Finish line", v, c);
+    line(d, 4.0, "Laps", crate::race::laps().to_string(), WHITE);
+    line(d, 5.0, "Radius", format!("{:.0} m", crate::race::radius()), WHITE);
+    line(
+        d,
+        6.0,
+        "Best time",
+        crate::race::best().map_or_else(|| "-".to_owned(), crate::race::clock),
+        WHITE,
+    );
+    if let Some(state) = crate::race::state_line() {
+        d.text(CAT_X + 14.0, TOP + HEAD + 7.0 * 30.0 + 8.0, 17.0, ORANGE, state);
+    }
+    for (i, (button, label)) in RACE_BUTTONS.into_iter().enumerate() {
+        let (bx, by, bw, bh) = sc_button_rect(i);
+        let on = race_button_on(button);
+        let back = if on && near(bx, by, bw, bh) { [104, 88, 146, 220] } else { GLASS_SOFT };
+        d.round(bx, by, bw, bh, 8.0, back);
+        d.text(bx + 14.0, by + 11.0, 17.0, if on { WHITE } else { [120, 108, 150, 255] }, clip(tr(label), 12));
+    }
+    // A few words of help, under everything.
+    let fy = TOP + HEAD + 9.0 * 30.0 + 30.0;
+    for (i, text) in [
+        "Pick a marker on the Race page of the library,",
+        "then click in the world to place it.",
+        "Start puts you on the start line (else the spawn point),",
+        "the checkpoints count in the order they were placed,",
+        "then the finish line. Without one, the last checkpoint",
+        "is the finish. At the finish you go back to the spawn.",
+        "In a race, F10 puts you back on the last checkpoint.",
+        "Markers are saved with the scene. F9 opens this panel.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        d.text(CAT_X + 14.0, fy + i as f32 * 24.0, 14.0, SOFT, clip(tr(text), 72));
+    }
+}
+
+/// The race markers over the world: the route, the radius of each
+/// checkpoint, a diamond and a label on every marker.
+fn draw_markers(d: &mut Draw, view: &View, wide: f32) {
+    let px = |p: [f32; 2]| (p[0] * wide, p[1] * 1080.0);
+    for pair in view.route.windows(2) {
+        if pair[0][0].is_nan() || pair[1][0].is_nan() {
+            continue;
+        }
+        let (x1, y1) = px(pair[0]);
+        let (x2, y2) = px(pair[1]);
+        d.0.push(Cmd::Line { x1, y1, x2, y2, width: 2.0, colour: [64, 224, 208, 120] });
+    }
+    use crate::race::Kind;
+    let checkpoints = view.markers.iter().filter(|m| m.kind == Kind::Checkpoint).count();
+    let has_finish = view.markers.iter().any(|m| m.kind == Kind::Finish);
+    for m in &view.markers {
+        let colour = if m.selected {
+            PINK
+        } else {
+            match m.kind {
+                Kind::Spawn => TEAL,
+                Kind::Start => [120, 226, 130, 255],
+                Kind::Checkpoint => ORANGE,
+                Kind::Finish => [255, 226, 96, 255],
+            }
+        };
+        let faint = [colour[0], colour[1], colour[2], 140];
+        for pair in m.ring.windows(2) {
+            if pair[0][0].is_nan() || pair[1][0].is_nan() {
+                continue;
+            }
+            let (x1, y1) = px(pair[0]);
+            let (x2, y2) = px(pair[1]);
+            d.0.push(Cmd::Line { x1, y1, x2, y2, width: 2.0, colour: faint });
+        }
+        let Some(at) = m.at else { continue };
+        let (x, y) = px(at);
+        if x < -40.0 || x > wide + 40.0 || y < -40.0 || y > 1120.0 {
+            continue;
+        }
+        let r = if m.selected { 13.0 } else { 10.0 };
+        for (a, b) in [((0.0, -r), (r, 0.0)), ((r, 0.0), (0.0, r)), ((0.0, r), (-r, 0.0)), ((-r, 0.0), (0.0, -r))] {
+            d.0.push(Cmd::Line { x1: x + a.0, y1: y + a.1, x2: x + b.0, y2: y + b.1, width: 3.0, colour });
+        }
+        let unused = |name: &'static str| {
+            if m.tag > 1 { format!("{} ({})", tr(name), tr("not used")) } else { tr(name).to_owned() }
+        };
+        let label = match m.kind {
+            Kind::Spawn => unused("SPAWN"),
+            Kind::Start => unused("START"),
+            Kind::Finish => unused("FINISH"),
+            // Without a finish line, the last checkpoint is the finish.
+            Kind::Checkpoint if !has_finish && m.tag as usize == checkpoints => {
+                format!("{} {}", tr("FINISH"), m.tag)
+            }
+            Kind::Checkpoint => format!("CP {}", m.tag),
+        };
+        d.text(x - 6.0 * label.chars().count() as f32 / 1.4, y - r - 24.0, 15.0, colour, label);
+        d.text(x - 18.0, y + r + 4.0, 13.0, SOFT, format!("{:.0} m", m.distance));
+    }
+}
+
 /// Every control, over the whole picture.
 fn help(d: &mut Draw, wide: f32, zqsd: bool) {
     let (w, h) = (1100.0, 900.0);
@@ -1731,7 +2261,7 @@ fn help(d: &mut Draw, wide: f32, zqsd: bool) {
         ("Hierarchy", "Click selects, twice frames, cross deletes"),
         ("N / X / O", "Ground / freeze / collision"),
         ("U", "Undo"),
-        ("F5 / F7 / F8", "Next scene / load it / scenes panel"),
+        ("F5 / F7 / F8 / F9", "Next scene / load it / scenes and race panels"),
         ("Ctrl + S", "Save the scene being edited"),
         ("H / Backspace", "This help / cancel or quit"),
     ];
@@ -1776,6 +2306,12 @@ fn help(d: &mut Draw, wide: f32, zqsd: bool) {
 mod tests {
     use super::*;
 
+    /// The panels' state is shared: tests that click go one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn the_objects_cover_the_research_numbers() {
         let total: usize = data::OBJECT_CATEGORIES.iter().map(|(_, o)| o.len()).sum();
@@ -1785,6 +2321,7 @@ mod tests {
 
     #[test]
     fn the_scenes_panel_lists_selects_renames_deletes_and_asks_the_game() {
+        let _serial = serial();
         let _g = crate::scenes::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("cptn-panel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1883,6 +2420,99 @@ mod tests {
     }
 
     #[test]
+    fn the_race_page_and_panel_work() {
+        let _serial = serial();
+        use crate::race;
+        let _race = race::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_panel(false);
+        set_race_panel(false);
+        // The library has a Race page with the two markers.
+        assert_eq!(page_name(RACE), "Race");
+        {
+            let mut e = editor();
+            e.page = RACE;
+            e.row = 0;
+        }
+        assert_eq!(current_key(), Some(race::SPAWN_KEY));
+        step_object(1);
+        assert_eq!(current_key(), Some(race::START_KEY));
+        step_object(1);
+        assert_eq!(current_key(), Some(race::CHECKPOINT_KEY));
+        step_object(1);
+        assert_eq!(current_key(), Some(race::FINISH_KEY));
+        step_object(-1);
+        assert_eq!(current_key(), Some(race::CHECKPOINT_KEY));
+        assert_eq!(name_of(race::CHECKPOINT_KEY), "Checkpoint");
+        assert_eq!(category_of(race::SPAWN_KEY), "Race");
+        // Every page of the library fits in the category list.
+        let last = TOP + HEAD + (page_count() - 1) as f32 * CAT_ROW + CAT_ROW;
+        assert!(last <= TOP + PANEL_H, "the last category is cut: {last} > {}", TOP + PANEL_H);
+        // The third tab opens the race panel, which takes the list's place.
+        let wide = 1920.0;
+        let race_tab = TAB_X + 2.0 * (TAB_W + 8.0) + 20.0;
+        assert_eq!(click(race_tab, TAB_Y + 10.0, wide), Click::Panel);
+        assert!(race_open() && !panel_open() && over_list(CAT_X + 5.0, TOP + 5.0));
+        assert_eq!(click(LIST_X + 40.0, TOP + HEAD + 4.0, wide), Click::Panel, "no model is picked behind it");
+        // The buttons: a course is needed to start, a spawn point to go there.
+        race::stop();
+        race::publish(race::Course::default());
+        let button = |i: usize| {
+            let (bx, by, ..) = sc_button_rect(i);
+            (bx + 5.0, by + 5.0)
+        };
+        let (x, y) = button(0);
+        assert_eq!(click(x, y, wide), Click::Panel, "no checkpoint: Start does nothing");
+        race::publish(race::Course {
+            spawn: Some(race::Spot { pos: [0.0; 3], yaw: 0.0 }),
+            checkpoints: vec![[10.0, 0.0, 0.0]],
+            ..race::Course::default()
+        });
+        assert_eq!(click(x, y, wide), Click::Race(RaceAct::Start));
+        let (x2, y2) = button(2);
+        assert_eq!(click(x2, y2, wide), Click::Race(RaceAct::GoSpawn));
+        let laps = race::laps();
+        let (x4, y4) = button(5);
+        assert_eq!(click(x4, y4, wide), Click::Panel);
+        assert_eq!(race::laps(), laps + 1);
+        let (x3, y3) = button(4);
+        click(x3, y3, wide);
+        assert_eq!(race::laps(), laps);
+        let radius = race::radius();
+        let (x6, y6) = button(7);
+        click(x6, y6, wide);
+        assert_eq!(race::radius(), radius + 2.0);
+        let (x5, y5) = button(6);
+        click(x5, y5, wide);
+        assert_eq!(race::radius(), radius);
+        // Stop works while a race is on.
+        let (xs, ys) = button(1);
+        assert_eq!(race::start().is_ok(), true);
+        assert_eq!(click(xs, ys, wide), Click::Panel);
+        assert!(!race::active());
+        // The scenes tab takes over, and the first tab closes both.
+        click(TAB_X + (TAB_W + 8.0) + 20.0, TAB_Y + 10.0, wide);
+        assert!(panel_open() && !race_open());
+        set_race_panel(true);
+        assert!(race_open() && !panel_open());
+        click(TAB_X + 20.0, TAB_Y + 10.0, wide);
+        assert!(!race_open() && !panel_open());
+        // A marker's hierarchy name.
+        let row = |key, tag| HierRow { uid: 1, key, selected: false, hidden: false, tag };
+        assert_eq!(hier_label(&row(race::CHECKPOINT_KEY, 3)), "Checkpoint 3");
+        assert_eq!(hier_label(&row(race::SPAWN_KEY, 1)), "Spawn / TP point");
+        assert_eq!(hier_label(&row(race::SPAWN_KEY, 2)), "Spawn / TP point (not used)");
+        assert_eq!(hier_label(&row(race::START_KEY, 1)), "Start line");
+        assert_eq!(hier_label(&row(race::FINISH_KEY, 2)), "Finish line (not used)");
+        assert_eq!(hier_label(&row(0x1234, 0)), "?");
+        race::publish(race::Course::default());
+        {
+            let mut e = editor();
+            e.page = FIXED_PAGES;
+            e.row = 0;
+        }
+    }
+
+    #[test]
     fn the_editor_keeps_its_keys_only_while_on() {
         set_editor(false);
         assert!(!editor_blocks(i32::from(b'W')));
@@ -1894,6 +2524,7 @@ mod tests {
 
     #[test]
     fn a_click_off_the_panels_lands_in_the_world() {
+        let _serial = serial();
         assert_eq!(click(960.0, 540.0, 1920.0), Click::World);
         assert_eq!(click(CAT_X + 10.0, TOP + 10.0, 1920.0), Click::Panel);
         assert_eq!(click(1900.0, TOP + 10.0, 1920.0), Click::Panel);
@@ -1901,6 +2532,7 @@ mod tests {
 
     #[test]
     fn a_click_on_a_row_picks_it_and_the_tool_bar_changes_the_tool() {
+        let _serial = serial();
         {
             let mut e = editor();
             e.page = FIXED_PAGES;
@@ -1916,10 +2548,125 @@ mod tests {
         assert!(over_list(LIST_X + 5.0, TOP + 5.0) && !over_list(960.0, 540.0));
     }
 
+    fn selected_view() -> View {
+        View {
+            selected: Some(Selected {
+                number: 1,
+                key: 0x10,
+                pos: [10.0, 20.5, 3.0],
+                rot: [0.0, 0.0, 90.0],
+                frozen: false,
+                collision: true,
+            }),
+            objects: vec![HierRow { uid: 1, key: 0x11, selected: true, hidden: false, tag: 0 }],
+            ..View::default()
+        }
+    }
+
+    #[test]
+    fn the_selection_values_are_typed_and_its_switches_flip() {
+        let _serial = serial();
+        let wide = 1920.0;
+        let rx = right_x(wide);
+        field_cancel();
+        publish_view(selected_view());
+        let at = |field: usize| {
+            let (x, y, w, h) = field_rect(rx, field);
+            (x + w / 2.0, y + h / 2.0)
+        };
+        // Nothing is being typed; a click on X opens it with the value.
+        assert!(!field_active());
+        let (x, y) = at(0);
+        assert_eq!(click(x, y, wide), Click::Panel);
+        assert!(field_active());
+        assert_eq!(editor().field.as_ref().unwrap().text, "10");
+        // The text is the game's no more: the keys are the editor's.
+        assert!(editor_blocks_text_keys());
+        // The first key replaces the value; a comma is a point; the sign only first.
+        for c in ['-', '3', ',', '5', '-', '.', '2'] {
+            field_type(c);
+        }
+        assert_eq!(editor().field.as_ref().unwrap().text, "-3.52");
+        field_back();
+        assert_eq!(editor().field.as_ref().unwrap().text, "-3.5");
+        field_commit(false);
+        assert!(!field_active());
+        assert_eq!(take_field_apply(), Some((0, -3.5)));
+        assert_eq!(take_field_apply(), None, "only once");
+        // Tab applies and opens the next one.
+        let (x, y) = at(1);
+        click(x, y, wide);
+        field_type('7');
+        field_commit(true);
+        assert_eq!(take_field_apply(), Some((1, 7.0)));
+        assert_eq!(editor().field.as_ref().map(|f| f.field), Some(2));
+        field_cancel();
+        assert_eq!(take_field_apply(), None, "cancelled: nothing applied");
+        // A turn is in degrees, taken round the circle; the box picks the axis.
+        let (x, y) = at(5);
+        click(x, y, wide);
+        assert_eq!(axis(), 2);
+        field_type('4');
+        field_type('5');
+        field_type('0');
+        field_commit(false);
+        assert_eq!(take_field_apply(), Some((5, 90.0)));
+        // Not a number, or out of range: nothing is applied.
+        let (x, y) = at(0);
+        click(x, y, wide);
+        field_type('-');
+        field_commit(false);
+        assert_eq!(take_field_apply(), None);
+        click(x, y, wide);
+        for c in "99999".chars() {
+            field_type(c);
+        }
+        field_commit(false);
+        assert_eq!(take_field_apply(), None, "30 km away is out of the world");
+        // A click away leaves the value as it was.
+        click(x, y, wide);
+        field_type('5');
+        assert_eq!(click(960.0, 540.0, wide), Click::World);
+        assert!(!field_active());
+        assert_eq!(take_field_apply(), None);
+        // The switches.
+        let (fx, fy, fw, fh) = flag_rect(rx, Flag::Frozen);
+        assert_eq!(click(fx + fw / 2.0, fy + fh / 2.0, wide), Click::Inspect(Flag::Frozen));
+        let (fx, fy, fw, fh) = flag_rect(rx, Flag::Collision);
+        assert_eq!(click(fx + fw / 2.0, fy + fh / 2.0, wide), Click::Inspect(Flag::Collision));
+        // With nothing selected they are not there.
+        publish_view(View::default());
+        assert_eq!(click(fx + fw / 2.0, fy + fh / 2.0, wide), Click::Panel);
+        assert!(!field_active());
+        let (x, y) = at(0);
+        click(x, y, wide);
+        assert!(!field_active(), "no selection: no value to type");
+        // No two boxes overlap, and none leaves the inspector.
+        let boxes: Vec<_> = (0..6).map(|f| field_rect(rx, f)).collect();
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a.0 >= rx && a.0 + a.2 <= rx + INSPECT_W && a.1 + a.3 <= TOP + INSPECT_H);
+            for b in &boxes[i + 1..] {
+                let apart = a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1;
+                assert!(apart, "{a:?} {b:?}");
+            }
+        }
+        for f in [Flag::Frozen, Flag::Collision] {
+            let r = flag_rect(rx, f);
+            assert!(r.1 + r.3 <= TOP + INSPECT_H);
+        }
+    }
+
+    fn editor_blocks_text_keys() -> bool {
+        set_editor(true);
+        let blocked = [i32::from(b'5'), 0xBE, 0x6E, 0xBD, 0x08, 0x0D, 0x1B, 0x09].into_iter().all(editor_blocks);
+        set_editor(false);
+        blocked
+    }
+
     fn scene_of(n: u32) -> View {
         View {
             objects: (1..=n)
-                .map(|uid| HierRow { uid, key: 0x10 + u64::from(uid), selected: uid == 2, hidden: false })
+                .map(|uid| HierRow { uid, key: 0x10 + u64::from(uid), selected: uid == 2, hidden: false, tag: 0 })
                 .collect(),
             can_undo: true,
             ..View::default()
@@ -1928,6 +2675,7 @@ mod tests {
 
     #[test]
     fn the_hierarchy_selects_frames_hides_deletes_and_follows_the_selection() {
+        let _serial = serial();
         let wide = 1920.0;
         let rx = right_x(wide);
         let line = |i: usize| HIER_Y + HEAD + i as f32 * HIER_ROW + 6.0;
@@ -1970,6 +2718,7 @@ mod tests {
 
     #[test]
     fn the_hierarchy_fits_above_the_context_bar() {
+        let _serial = serial();
         assert!(HIER_Y + HIER_H < BAR_Y);
         assert!(TB_Y + TB_H < TOP);
         assert!(TOP + INSPECT_H < HIER_Y);

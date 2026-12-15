@@ -52,7 +52,7 @@ pub(crate) use actions::{
     rename_slot, WEATHER_EXTRA, WEATHER_GROUPS,
     drop_quarantined, restore_extras, restore_pos_slots, set_esp, set_kept_toggles, set_speedo_colour,
     set_speedo_mode, set_speedo_refresh, set_speedo_style, set_speedo_text_colour, set_speedo_units,
-    slot_suffix, speedo, speedo_colour, speedo_mode, speedo_refresh, speedo_style,
+    heading, position, race_poll, race_toggle, slot_suffix, speedo, speedo_colour, speedo_mode, speedo_refresh, speedo_style,
     speedo_text_colour, speedo_units, trainer_cost, trainer_cost_regions, Speedo, weapon_catalog,
 };
 

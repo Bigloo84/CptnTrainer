@@ -49,6 +49,7 @@ pub mod crashguard;
 pub mod vehshop;
 pub mod spooner;
 pub mod scenes;
+pub mod race;
 pub mod overlay;
 pub mod paint;
 pub mod peds;

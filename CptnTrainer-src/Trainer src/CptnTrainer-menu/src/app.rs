@@ -533,7 +533,7 @@ fn hud() {
         let editing = crate::spooner::editor_on();
         let frame = if speedo.is_some() || speedo_alpha > 0.01 {
             speedo_frame
-        } else if editing {
+        } else if editing || crate::race::active() {
             Duration::from_millis(33)
         } else if !esp.is_empty() {
             Duration::from_millis(50)
@@ -764,6 +764,18 @@ fn hud() {
         if editing && !is_open() {
             let (w, h) = output_size().unwrap_or((1920, 1080));
             crate::spooner::hud(&mut cmds, 1080.0 * (w as f32 / h.max(1) as f32));
+        }
+        // A race on: the clock, the next checkpoint, an arrow towards it.
+        // It reads the player's place and the way they face; nothing else.
+        if crate::race::active() {
+            let (w, h) = output_size().unwrap_or((1920, 1080));
+            crate::race::frame(
+                &mut cmds,
+                1080.0 * (w as f32 / h.max(1) as f32),
+                crate::game::position(),
+                crate::game::heading(),
+            );
+            crate::game::race_poll();
         }
         for m in &esp {
             // CptnMath's ESP frame: a 2 px box in the entity's colour,
