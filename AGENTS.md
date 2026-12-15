@@ -1,3 +1,0 @@
-
-## Leçon crash 3.4.1 — asm vehguard (2026-12-15, définitif)
-La restauration `mov rsp, [r10+160]` après `call r11` lisait rsp à travers r10, un registre VOLATILE que la fonction appelée peut clobberer. Symptôme: crash DANS CptnTrainer.dll lisant de petites adresses type hash (0x17b28a42), déterministes par chemin de code. Correctif: rsp original sauvegardé dans la frame alignée elle-même ([rsp+0x20/0x50]), restauré relativement à rsp — seul registre garanti par l'ABI. Le crash-trap (crashtrap.rs, dernier de la chaîne, observation seule) écrit crash.txt dans %TEMP%\CptnTrainer-actions — le symboliser avec pdbtool (pdb crate) contre target/release/CptnTrainer.pdb.
