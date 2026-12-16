@@ -713,7 +713,7 @@ pub fn set_typing(on: bool) {
 }
 
 pub fn typing() -> bool {
-    TYPING.load(Ordering::Relaxed)
+    TYPING.load(Ordering::Relaxed) || crate::emotewheel::locker_open()
 }
 
 /// The New PC layout animates (toggles, hovers, page fades): always —
@@ -754,10 +754,13 @@ pub fn editor_cursor() -> bool {
         && work() & DRAW == 0
 }
 
-/// Whether the mouse is the trainer's: the New PC menu is open, or the
-/// editor's pointer is free.
+/// Whether the mouse is the trainer's: the New PC menu is open, the
+/// editor's pointer is free, or the Emote Wheel is open.
 pub fn mouse_ours() -> bool {
-    pc_open() || editor_cursor()
+    pc_open()
+        || editor_cursor()
+        || crate::emotewheel::wheel_open()
+        || crate::emotewheel::locker_open()
 }
 
 /// Whether the low-level mouse hook must run: the mouse is the trainer's,

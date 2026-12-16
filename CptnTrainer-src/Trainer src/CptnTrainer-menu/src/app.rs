@@ -531,9 +531,10 @@ fn hud() {
             _ => 33,
         });
         let editing = crate::spooner::editor_on();
+        let emote_hud = crate::emotewheel::any_overlay_active();
         let frame = if speedo.is_some() || speedo_alpha > 0.01 {
             speedo_frame
-        } else if editing || crate::race::active() {
+        } else if editing || crate::race::active() || emote_hud || crate::emotewheel::wheel_enabled() {
             Duration::from_millis(33)
         } else if !esp.is_empty() {
             Duration::from_millis(50)
@@ -620,6 +621,7 @@ fn hud() {
             && !boot
             && !noclip
             && !editing
+            && !emote_hud
             && note.is_none()
             && speedo_draw.is_none()
             && esp.is_empty()
@@ -777,6 +779,7 @@ fn hud() {
             );
             crate::game::race_poll();
         }
+        crate::emotewheel::draw_hud(&mut cmds);
         for m in &esp {
             // CptnMath's ESP frame: a 2 px box in the entity's colour,
             // the distance centred under it, the vehicle's name below.
@@ -1014,6 +1017,7 @@ fn fade_speedo_commands(commands: &mut [crate::overlay::Cmd], opacity: f32) {
             | crate::overlay::Cmd::Circle { colour, .. }
             | crate::overlay::Cmd::RoundRect { colour, .. }
             | crate::overlay::Cmd::SemiCircle { colour, .. } => colour,
+            crate::overlay::Cmd::Sprite { .. } => continue,
         };
         colour[3] = (f32::from(colour[3]) * opacity) as u8;
     }
@@ -2726,6 +2730,19 @@ fn run() {
         }
         let typing = app.menu.entry_typing();
         knobs::set_typing(typing);
+        if crate::emotewheel::take_close_menu_request() && app.menu.is_open() {
+            changed |= app.menu.close();
+        }
+        {
+            let (out_w, out_h) = output_size().unwrap_or((1920, 1080));
+            crate::emotewheel::tick_input(
+                app.menu.is_open() || typing || knobs::keyboard_elsewhere(),
+                out_w as i32,
+                out_h as i32,
+                pad,
+                pads.sticks(),
+            );
+        }
         let held = if focused {
             Held::of_keys(
                 crate::poll::held_keys().filter(|&vk| !(typing && vk == crate::input::VK_BACK)),
@@ -2798,7 +2815,9 @@ fn run() {
             changed |= mouse.step(&mut app);
         } else {
             mouse.reset(&mut app);
-            knobs::take_wheel();
+            if !crate::emotewheel::wheel_open() && !crate::emotewheel::locker_open() {
+                knobs::take_wheel();
+            }
         }
         let open = app.menu.is_open();
         if open != was_open {

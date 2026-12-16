@@ -33,6 +33,7 @@
 //! ============================================================================
 
 pub mod actions;
+pub mod emotewheel;
 mod app;
 pub mod dones;
 pub mod font;

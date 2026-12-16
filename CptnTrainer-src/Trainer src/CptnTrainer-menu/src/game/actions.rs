@@ -2679,6 +2679,8 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
+/// Estimated armour for Fortnite HUD display (updated when heal/armour is applied).
+static HUD_ARMOUR_EST: AtomicU32 = AtomicU32::new(0);
 /// Pending standout preset `(model_key, standout_index)` to apply when the
 /// next spawned vehicle of `model_key` wakes up.
 static SPAWN_PENDING_STANDOUT: Mutex<Option<(u64, usize)>> = Mutex::new(None);
@@ -2876,6 +2878,16 @@ pub(super) fn quit() {
 pub(super) fn quit_requested() -> bool {
     QUIT.load(Ordering::Relaxed)
 }
+
+#[cfg(windows)]
+pub(super) fn shutdown_vipose() {
+    crate::emotewheel::set_wheel_enabled(false);
+    // SAFETY: waits for active pose hooks and restores original prologues before DLL unload.
+    unsafe { vipose_shutdown() };
+}
+
+#[cfg(not(windows))]
+pub(super) fn shutdown_vipose() {}
 
 /// Whether the game actions are fully in — the module found, the frame
 /// hook live, the natives scanned. `false` both while the boot search
@@ -3219,6 +3231,7 @@ const MOVE_ENTITY: u64 = 0xA3DF_0FC3_F6E7_1CA9;
 /// Character progress natives (CptnTrainer's `player_progress`): attribute
 /// ranks, statistics, relationship and criminal record.
 const RANK_SET: u64 = 0xC944_1974_E6FA_0BD7;
+const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
 const STAT_SET: u64 = 0x6A19_A111_5B22_0A20;
 const RELATION_SET: u64 = 0xE511_D254_B392_363D;
 const RELATION_GRADE: u64 = 0x3F29_BC09_7139_E9E0;
@@ -3451,6 +3464,16 @@ const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
 const IS_PED_ON_FOOT: u64 = 0x4C80_A64D_FE01_1982;
 const IS_PED_SWIMMING: u64 = 0xED6A_4B3D_621C_D89C;
 const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
+/// IK, look-at, and move-rate natives verified in the 1.0.2.1 native table
+/// for VI-Emotes skeletal pose playback and walkable emotes.
+const SET_PED_CAN_ARM_IK: u64 = 0xEC4B_37BE_93C4_B292;
+const SET_PED_CAN_HEAD_IK: u64 = 0xD3AA_CF23_3EE3_E7F6;
+const SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT: u64 = 0xF9BC_B987_13B9_7913;
+const TASK_CLEAR_LOOK_AT: u64 = 0x4E64_6976_F07F_B0E2;
+const SET_PED_MAX_MOVE_BLEND_RATIO: u64 = 0xBD88_2D14_6BFE_0D2D;
+const SET_PED_MOVE_RATE_OVERRIDE: u64 = 0x5AF5_C62E_F7A4_07F0;
+/// joaat("stand_dance_techno_high"): fallback GTA scenario when a .vian pose is unavailable.
+const DEFAULT_DANCE_SCENARIO: u32 = 0xAF92_DD46;
 const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
 const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
 const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
@@ -18900,6 +18923,9 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                     "update {frame}: vehicle spawn dropped for the shutdown"
                 ));
             }
+            crate::emotewheel::set_wheel_enabled(false);
+            // SAFETY: forwarded from work()'s game-thread contract.
+            unsafe { self.teardown_emote_wheel() };
             FLAGS_DRAINED.store(true, Ordering::Relaxed);
             log(&format!("update {frame}: shutdown drain done"));
         }
@@ -19650,6 +19676,49 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 // call is skipped.
                 let _ = unsafe { self.native_on(NativeTarget::Vehicle, hash, &[arg]) };
             }
+        }
+        // SAFETY: forwarded from work()'s game-thread contract.
+        unsafe { self.tick_emote_wheel() };
+        if crate::emotewheel::hud_enabled() && frame.is_multiple_of(4) {
+            let mut snap = crate::emotewheel::HudSnapshot::default();
+            if let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
+                && me[0] != 0
+            {
+                snap.in_world = true;
+                if let Ok(hp) = unsafe { self.native(GET_ENTITY_HEALTH, &[me[0], me[1]]) } {
+                    snap.health = (hp[0] as u32 as i32).max(0) as f32;
+                }
+                if let Ok(mhp) = unsafe { self.native(GET_ENTITY_MAX_HEALTH, &[me[0], me[1], 0]) } {
+                    snap.max_health = (mhp[0] as u32 as i32).max(100) as f32;
+                }
+                snap.armour = HUD_ARMOUR_EST.load(Ordering::Relaxed) as f32;
+                let (ahead, _) = unsafe { self.camera_level() };
+                snap.heading_deg = ahead[0].atan2(ahead[1]).to_degrees().rem_euclid(360.0);
+                let mut cur_w: u32 = 0;
+                if unsafe {
+                    self.native(
+                        GET_CURRENT_PED_WEAPON,
+                        &[me[0], me[1], std::ptr::from_mut(&mut cur_w) as u64, 0, 1],
+                    )
+                }
+                .is_ok()
+                {
+                    snap.weapon_name = WEAPONS
+                        .iter()
+                        .find(|&&(h, _, _)| h == cur_w)
+                        .map(|&(_, name, _)| name.to_owned())
+                        .unwrap_or_else(|| {
+                            if cur_w == 0 {
+                                "Unarmed".to_owned()
+                            } else {
+                                format!("Weapon {cur_w:#010x}")
+                            }
+                        });
+                }
+                snap.wanted = WANTED.load(Ordering::Relaxed).max(0);
+                snap.cash = CASH_BAL.load(Ordering::Relaxed).max(0);
+            }
+            crate::emotewheel::update_hud_snapshot(snap);
         }
         // Nitro: the mod part goes on the vehicle the player is in —
         // again whenever the vehicle changes, so a freshly spawned or
@@ -20500,6 +20569,505 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         });
     }
+    #[cfg(windows)]
+    unsafe fn ensure_vipose_ready(&self) -> bool {
+        if unsafe { vipose_is_ready() } {
+            return true;
+        }
+        if VIPOSE_ATTEMPTED.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let Some(root) = crate::emotewheel::emotes_root() else {
+            log("vipose: emotes directory not found; scenario fallback active");
+            return false;
+        };
+        let p1 = root.join("poses");
+        let p2 = root.join("fortnite").join("poses");
+        let w1: Vec<u16> = p1
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let w2: Vec<u16> = if p2.is_dir() {
+            p2.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        } else {
+            vec![0]
+        };
+        let ok = unsafe {
+            vipose_init(
+                self.base as u64,
+                w1.as_ptr(),
+                w2.as_ptr(),
+                Some(vipose_log_cb),
+            )
+        };
+        if !ok {
+            log("vipose: init skipped or unsupported build; using scenario fallback");
+        }
+        ok
+    }
+
+    unsafe fn set_ped_ik_enabled(&self, ped: [u64; 2], enable: bool) {
+        let flag = u64::from(enable);
+        let _ = unsafe { self.native(SET_PED_CAN_ARM_IK, &[ped[0], ped[1], flag]) };
+        let _ = unsafe { self.native(SET_PED_CAN_HEAD_IK, &[ped[0], ped[1], flag]) };
+        let _ = unsafe {
+            self.native(
+                SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT,
+                &[ped[0], ped[1], flag],
+            )
+        };
+        if !enable {
+            let _ = unsafe { self.native(TASK_CLEAR_LOOK_AT, &[ped[0], ped[1]]) };
+        }
+    }
+
+    unsafe fn can_ped_emote(&self, ped: [u64; 2], is_player: bool) -> bool {
+        let check = |hash: u64, args: &[u64]| -> bool {
+            unsafe { self.native(hash, args) }.is_ok_and(|r| (r[0] & 0xFF) != 0)
+        };
+        if check(IS_ENTITY_DEAD, &[ped[0], ped[1], 0])
+            || check(IS_PED_RAGDOLL, &[ped[0], ped[1]])
+            || check(IS_PED_FALLING, &[ped[0], ped[1]])
+            || check(IS_PED_SWIMMING, &[ped[0], ped[1]])
+            || check(IS_PED_CLIMBING, &[ped[0], ped[1]])
+            || check(IS_ENTITY_IN_AIR, &[ped[0], ped[1]])
+            || check(IS_PED_IN_ANY_VEHICLE, &[ped[0], ped[1], 0])
+        {
+            return false;
+        }
+        if !is_player
+            && (!check(IS_PED_HUMAN, &[ped[0], ped[1]])
+                || check(IS_PED_A_PLAYER, &[ped[0], ped[1]])
+                || check(IS_ENTITY_A_MISSION_ENTITY, &[ped[0], ped[1]]))
+        {
+            return false;
+        }
+        true
+    }
+
+    unsafe fn stop_ped_emote(&self, ped: [u64; 2], posed: bool, clear_imm: bool) {
+        if posed {
+            #[cfg(windows)]
+            unsafe {
+                vipose_stop(ped.as_ptr().cast::<u8>());
+            }
+            unsafe { self.set_ped_ik_enabled(ped, true) };
+        }
+        if clear_imm {
+            let _ = unsafe { self.native(CLEAR_PED_TASKS_IMMEDIATELY, &[ped[0], ped[1], 0, 0]) };
+        } else {
+            let _ = unsafe { self.native(CLEAR_PED_TASKS, &[ped[0], ped[1]]) };
+        }
+    }
+
+    unsafe fn start_emote_on_ped(
+        &self,
+        ped: [u64; 2],
+        index: usize,
+        sync: bool,
+        had_non_posed: bool,
+    ) -> Option<bool> {
+        let entry = crate::emotewheel::catalog::EMOTES.get(index)?;
+        if had_non_posed {
+            let _ = unsafe { self.native(CLEAR_PED_TASKS_IMMEDIATELY, &[ped[0], ped[1], 0, 0]) };
+        }
+        #[cfg(windows)]
+        let posed = if unsafe { self.ensure_vipose_ready() } {
+            if let Ok(c_slug) = std::ffi::CString::new(entry.slug) {
+                unsafe { self.set_ped_ik_enabled(ped, false) };
+                if unsafe {
+                    vipose_play(
+                        c_slug.as_ptr(),
+                        ped.as_ptr().cast::<u8>(),
+                        false,
+                        sync,
+                        false,
+                    )
+                } {
+                    true
+                } else {
+                    unsafe { self.set_ped_ik_enabled(ped, true) };
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let posed = false;
+
+        if posed {
+            return Some(true);
+        }
+
+        let scenario =
+            crate::emotewheel::scenario_for_slug(entry.slug).unwrap_or(DEFAULT_DANCE_SCENARIO);
+        let ok = self
+            .natives
+            .find(TASK_START_SCENARIO_IN_PLACE_HASH)
+            .is_some()
+            && unsafe {
+                self.native(
+                    TASK_START_SCENARIO_IN_PLACE_HASH,
+                    &[ped[0], ped[1], u64::from(scenario), 0xFFFF_FFFF, 1],
+                )
+            }
+            .is_ok();
+        ok.then_some(false)
+    }
+
+    unsafe fn stop_all_party_guests(&self, rt: &mut EmoteRuntime) {
+        let guests: Vec<([u64; 2], bool)> = rt.guests.drain().collect();
+        for (g, posed) in guests {
+            unsafe { self.stop_ped_emote(g, posed, false) };
+        }
+        rt.party_recruit_at = None;
+        crate::emotewheel::set_party_guest_count(0);
+    }
+
+    unsafe fn teardown_emote_wheel(&self) {
+        let mut rt = EMOTE_RT
+            .get_or_init(|| Mutex::new(EmoteRuntime::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
+            && me[0] != 0
+            && rt.active_index.is_some()
+        {
+            unsafe { self.stop_ped_emote([me[0], me[1]], rt.active_posed, false) };
+        }
+        rt.active_index = None;
+        rt.active_posed = false;
+        rt.walking = false;
+        unsafe { self.stop_all_party_guests(&mut rt) };
+        #[cfg(windows)]
+        unsafe {
+            vipose_stop(std::ptr::null());
+        }
+    }
+
+    unsafe fn tick_emote_wheel(&self) {
+        let mut rt = EMOTE_RT
+            .get_or_init(|| Mutex::new(EmoteRuntime::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let now = std::time::Instant::now();
+        let dt = rt
+            .last_tick
+            .replace(now)
+            .map_or(0.016, |prev| now.duration_since(prev).as_secs_f64().clamp(0.001, 0.1));
+        #[cfg(windows)]
+        if unsafe { vipose_is_ready() } {
+            unsafe { vipose_tick(dt) };
+        }
+
+        let actions = crate::emotewheel::take_pending_actions();
+        let enabled = crate::emotewheel::wheel_enabled();
+        let me_opt = unsafe { self.native(PLAYER_PED_ID, &[]) }
+            .ok()
+            .filter(|m| m[0] != 0)
+            .map(|m| [m[0], m[1]]);
+
+        if !enabled && (rt.active_index.is_some() || !rt.guests.is_empty()) {
+            if let Some(me) = me_opt
+                && rt.active_index.is_some()
+            {
+                unsafe { self.stop_ped_emote(me, rt.active_posed, false) };
+            }
+            rt.active_index = None;
+            rt.active_posed = false;
+            rt.walking = false;
+            unsafe { self.stop_all_party_guests(&mut rt) };
+            #[cfg(windows)]
+            unsafe {
+                vipose_stop(std::ptr::null());
+            }
+            return;
+        }
+
+        for act in actions {
+            match act {
+                crate::emotewheel::EmoteAction::Play { index } => {
+                    let Some(me) = me_opt else { continue };
+                    if !unsafe { self.can_ped_emote(me, true) } {
+                        crate::emotewheel::clear_active_from_game();
+                        log("emote: skipped (player is in vehicle / air / ragdoll / dead)");
+                        continue;
+                    }
+                    let was_active = rt.active_index.is_some();
+                    let was_posed = rt.active_posed;
+                    if let Some(posed) = unsafe {
+                        self.start_emote_on_ped(me, index, false, !was_active || !was_posed)
+                    } {
+                        rt.active_index = Some(index);
+                        rt.active_posed = posed;
+                        rt.walking = false;
+                        if crate::emotewheel::party_enabled() {
+                            unsafe { self.stop_all_party_guests(&mut rt) };
+                            rt.party_recruit_at = None;
+                        }
+                    } else {
+                        crate::emotewheel::clear_active_from_game();
+                    }
+                }
+                crate::emotewheel::EmoteAction::SwitchWalk { index, walking } => {
+                    let Some(me) = me_opt else { continue };
+                    if !rt.active_posed || rt.active_index != Some(index) {
+                        continue;
+                    }
+                    if let Some(entry) = crate::emotewheel::catalog::EMOTES.get(index) {
+                        let clip_name = if walking {
+                            format!("{}_move", entry.slug)
+                        } else {
+                            entry.slug.to_owned()
+                        };
+                        #[cfg(windows)]
+                        if let Ok(c_clip) = std::ffi::CString::new(clip_name) {
+                            let _ = unsafe {
+                                vipose_play(
+                                    c_clip.as_ptr(),
+                                    me.as_ptr().cast::<u8>(),
+                                    true,
+                                    false,
+                                    true,
+                                )
+                            };
+                        }
+                        rt.walking = walking;
+                    }
+                }
+                crate::emotewheel::EmoteAction::Stop { everyone } => {
+                    if let Some(me) = me_opt
+                        && rt.active_index.is_some()
+                    {
+                        unsafe { self.stop_ped_emote(me, rt.active_posed, false) };
+                    }
+                    rt.active_index = None;
+                    rt.active_posed = false;
+                    rt.walking = false;
+                    if everyone || !crate::emotewheel::party_enabled() {
+                        unsafe { self.stop_all_party_guests(&mut rt) };
+                    }
+                }
+                crate::emotewheel::EmoteAction::ToggleParty => {
+                    if !crate::emotewheel::party_enabled() {
+                        unsafe { self.stop_all_party_guests(&mut rt) };
+                        if rt.active_index.is_none() {
+                            crate::emotewheel::audio_stop();
+                        }
+                    } else {
+                        rt.party_recruit_at = None;
+                        if rt.active_index.is_none()
+                            && let Some(sync_idx) = crate::emotewheel::last_emote_index()
+                        {
+                            crate::emotewheel::start_emote_music(sync_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Per-frame safety & walkable-emote pace upkeep for player.
+        if let Some(idx) = rt.active_index {
+            if let Some(me) = me_opt {
+                if !unsafe { self.can_ped_emote(me, true) } {
+                    unsafe { self.stop_ped_emote(me, rt.active_posed, false) };
+                    rt.active_index = None;
+                    rt.active_posed = false;
+                    rt.walking = false;
+                    crate::emotewheel::clear_active_from_game();
+                } else if rt.active_posed
+                    && let Some(entry) = crate::emotewheel::catalog::EMOTES.get(idx)
+                    && entry.can_walk
+                {
+                    let spd = if entry.walk_speed > 0.05 {
+                        entry.walk_speed
+                    } else {
+                        crate::emotewheel::WALK_SPEED_DEFAULT
+                    };
+                    let (mbr, rate_ov) = if spd <= crate::emotewheel::WALK_SPEED_DEFAULT {
+                        (
+                            1.0_f32,
+                            (spd / crate::emotewheel::WALK_SPEED_DEFAULT).clamp(0.45, 1.0),
+                        )
+                    } else {
+                        (
+                            (spd / crate::emotewheel::WALK_SPEED_DEFAULT).clamp(1.0, 2.60),
+                            1.0_f32,
+                        )
+                    };
+                    let _ = unsafe {
+                        self.native(
+                            SET_PED_MAX_MOVE_BLEND_RATIO,
+                            &[me[0], me[1], u64::from(mbr.to_bits())],
+                        )
+                    };
+                    if rt.walking {
+                        let _ = unsafe {
+                            self.native(
+                                SET_PED_MOVE_RATE_OVERRIDE,
+                                &[me[0], me[1], u64::from(rate_ov.to_bits())],
+                            )
+                        };
+                    }
+                }
+            } else {
+                rt.active_index = None;
+                rt.active_posed = false;
+                rt.walking = false;
+                crate::emotewheel::clear_active_from_game();
+            }
+        }
+
+        // Party Mode NPC recruitment & validation once per second.
+        if enabled && crate::emotewheel::party_enabled() {
+            let sync_idx = rt.active_index.or_else(crate::emotewheel::last_emote_index);
+            let due = rt
+                .party_recruit_at
+                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(1));
+            if let (Some(sync_idx), Some(me), true) = (sync_idx, me_opt, due) {
+                rt.party_recruit_at = Some(now);
+                let max_npcs = crate::emotewheel::party_max() as usize;
+                let radius = crate::emotewheel::party_radius() as f32;
+
+                // Prune guests that died, entered a vehicle, or exceed current cap.
+                let stale: Vec<([u64; 2], bool)> = rt
+                    .guests
+                    .iter()
+                    .filter(|&(&g, _)| !unsafe { self.can_ped_emote(g, false) })
+                    .map(|(&g, &p)| (g, p))
+                    .collect();
+                for (g, posed) in stale {
+                    rt.guests.remove(&g);
+                    if posed {
+                        #[cfg(windows)]
+                        unsafe {
+                            vipose_stop(g.as_ptr().cast::<u8>());
+                        }
+                        unsafe { self.set_ped_ik_enabled(g, true) };
+                    }
+                }
+                while rt.guests.len() > max_npcs {
+                    if let Some(&g) = rt.guests.keys().next()
+                        && let Some(posed) = rt.guests.remove(&g)
+                    {
+                        unsafe { self.stop_ped_emote(g, posed, false) };
+                    }
+                }
+
+                #[cfg(windows)]
+                if rt.guests.len() < max_npcs
+                    && unsafe { self.ensure_vipose_ready() }
+                    && let Ok(c) = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }
+                {
+                    let pos = [c[0] as u32, (c[0] >> 32) as u32, c[1] as u32].map(f32::from_bits);
+                    if pos.iter().all(|v| v.is_finite() && v.abs() < 1.0e7) {
+                        let scan_cap = max_npcs.min(500);
+                        let mut raw_handles = vec![0u8; scan_cap * 16];
+                        let found = unsafe {
+                            vipose_scan_peds(
+                                me.as_ptr().cast::<u8>(),
+                                pos[0],
+                                pos[1],
+                                pos[2],
+                                radius,
+                                raw_handles.as_mut_ptr(),
+                                scan_cap as i32,
+                            )
+                        };
+                        if found > 0 {
+                            for i in 0..(found as usize) {
+                                if rt.guests.len() >= max_npcs {
+                                    break;
+                                }
+                                let chunk = &raw_handles[i * 16..(i + 1) * 16];
+                                let lo = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                                let hi = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                                let g = [lo, hi];
+                                if lo == 0 || g == me || rt.guests.contains_key(&g) {
+                                    continue;
+                                }
+                                if !unsafe { self.can_ped_emote(g, false) } {
+                                    continue;
+                                }
+                                if let Some(posed) =
+                                    unsafe { self.start_emote_on_ped(g, sync_idx, true, true) }
+                                {
+                                    rt.guests.insert(g, posed);
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::emotewheel::set_party_guest_count(rt.guests.len() as u32);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct EmoteRuntime {
+    last_tick: Option<std::time::Instant>,
+    active_index: Option<usize>,
+    active_posed: bool,
+    walking: bool,
+    party_recruit_at: Option<std::time::Instant>,
+    guests: std::collections::HashMap<[u64; 2], bool>,
+}
+
+static EMOTE_RT: OnceLock<Mutex<EmoteRuntime>> = OnceLock::new();
+static VIPOSE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn vipose_init(
+        game_base: u64,
+        poses_dir_1: *const u16,
+        poses_dir_2: *const u16,
+        log_fn: Option<unsafe extern "C" fn(i32, *const core::ffi::c_char)>,
+    ) -> bool;
+    fn vipose_is_ready() -> bool;
+    fn vipose_play(
+        clip_name: *const core::ffi::c_char,
+        handle16: *const u8,
+        from_loop: bool,
+        sync: bool,
+        keep_phase: bool,
+    ) -> bool;
+    fn vipose_stop(handle16_or_null: *const u8);
+    fn vipose_scan_peds(
+        player_handle16: *const u8,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        radius: f32,
+        out_handles16: *mut u8,
+        max_peds: i32,
+    ) -> i32;
+    fn vipose_tick(dt: f64);
+    fn vipose_shutdown();
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn vipose_log_cb(level: i32, msg: *const core::ffi::c_char) {
+    if msg.is_null() {
+        return;
+    }
+    // SAFETY: NUL-terminated static buffer passed from vipose.cpp.
+    let text = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+    if level > 0 {
+        log(&format!("vipose WARN: {text}"));
+    } else {
+        log(&text);
+    }
 }
 
 fn warp_allowed() -> bool {
@@ -20583,6 +21151,9 @@ fn work_waits(frame: u64) -> bool {
         || SPAWN_JOBS.try_lock().is_ok_and(|j| !j.is_empty())
         || NITRO.load(Ordering::Relaxed)
         || CLOCK_FREEZE.try_lock().is_ok_and(|c| c.is_some())
+        || crate::emotewheel::hud_enabled()
+        || crate::emotewheel::wheel_enabled()
+        || crate::emotewheel::has_pending_or_active()
         // The vehicle rows' keeps, each mirrored on its keeper's own
         // cadence: without them a standalone one of these toggles never
         // woke the loop at all, and only worked while something else
@@ -21327,6 +21898,14 @@ fn available(id: &str) -> Option<Result<(), String>> {
             })
         }),
         "vehicle.auto_repair" | "vehicle.always_clean" => game.ready(&[], true),
+        "fun.emote_wheel"
+        | "fun.emote_locker"
+        | "fun.emote_music"
+        | "fun.emote_party"
+        | "fun.emote_party_radius"
+        | "fun.emote_party_max"
+        | "fun.emote_stop"
+        | "fun.fortnite_hud" => game.ready(&[], true),
         "player.fly" | "player.fly_speed" => game.ready(&[], true),
         "people.story_killable" => game.ready(&[], true),
         "teleport.slot_rename" => game.ready(&[], true),
@@ -21863,6 +22442,12 @@ fn value(id: &str) -> Option<Value> {
         "people.riot" => Value::Bool(RIOT_ON.load(Ordering::Relaxed)),
         "vehicle.auto_repair" => Value::Bool(CAR_FIX_ON.load(Ordering::Relaxed)),
         "vehicle.always_clean" => Value::Bool(CAR_CLEAN_ON.load(Ordering::Relaxed)),
+        "fun.emote_wheel" => Value::Bool(crate::emotewheel::wheel_enabled()),
+        "fun.emote_music" => Value::Bool(crate::emotewheel::music_enabled()),
+        "fun.emote_party" => Value::Bool(crate::emotewheel::party_enabled()),
+        "fun.emote_party_radius" => Value::Number(f64::from(crate::emotewheel::party_radius())),
+        "fun.emote_party_max" => Value::Number(f64::from(crate::emotewheel::party_max())),
+        "fun.fortnite_hud" => Value::Bool(crate::emotewheel::hud_enabled()),
         "player.fly_speed" => {
             Value::Number(f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32) as f64)
         }
@@ -22618,6 +23203,58 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::BringNearestVehicle,
             "Asked the title to bring the nearest vehicle.".into(),
         ),
+        ("fun.emote_wheel", Value::Bool(on)) => {
+            crate::emotewheel::set_wheel_enabled(on);
+            Ok(Some(if on {
+                "Emote Wheel ON — Controller: RB + D-Pad Down | Keyboard: Z".into()
+            } else {
+                "Emote Wheel disabled.".into()
+            }))
+        }
+        ("fun.emote_locker", _) => {
+            crate::emotewheel::open_locker();
+            Ok(Some(
+                "Emotes Locker opened (Click/A: Play, F/X: Favorite, Esc/B: Close).".into(),
+            ))
+        }
+        ("fun.emote_music", Value::Bool(on)) => {
+            crate::emotewheel::set_music_enabled(on);
+            Ok(Some(if on {
+                "Emote music enabled.".into()
+            } else {
+                "Emote music disabled.".into()
+            }))
+        }
+        ("fun.emote_party", Value::Bool(on)) => {
+            crate::emotewheel::set_party_enabled(on);
+            Ok(Some(if on {
+                "Party Mode enabled: nearby NPCs will dance in sync (hotkey: Y).".into()
+            } else {
+                "Party Mode disabled.".into()
+            }))
+        }
+        ("fun.emote_party_radius", Value::Number(n)) => {
+            let r = n.round().clamp(10.0, 500.0) as u32;
+            crate::emotewheel::set_party_radius(r);
+            Ok(Some(format!("Party sync radius set to {r} m.")))
+        }
+        ("fun.emote_party_max", Value::Number(n)) => {
+            let m = n.round().clamp(1.0, 500.0) as u32;
+            crate::emotewheel::set_party_max(m);
+            Ok(Some(format!("Party max NPCs set to {m}.")))
+        }
+        ("fun.emote_stop", _) => {
+            crate::emotewheel::stop_emote_all(true);
+            Ok(Some("Stopped active emote and Party Mode NPCs.".into()))
+        }
+        ("fun.fortnite_hud", Value::Bool(on)) => {
+            crate::emotewheel::set_hud_enabled(on);
+            Ok(Some(if on {
+                "Fortnite HUD enabled (press F7 anytime to toggle).".into()
+            } else {
+                "Fortnite HUD hidden.".into()
+            }))
+        }
         ("teleport.slot1", _) => asked(Request::TeleportSlot(0), "Asked to jump to slot 1.".into()),
         ("teleport.slot2", _) => asked(Request::TeleportSlot(1), "Asked to jump to slot 2.".into()),
         ("teleport.slot3", _) => asked(Request::TeleportSlot(2), "Asked to jump to slot 3.".into()),

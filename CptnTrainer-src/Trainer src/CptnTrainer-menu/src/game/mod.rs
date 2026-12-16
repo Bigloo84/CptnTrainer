@@ -579,6 +579,7 @@ pub fn shutdown() -> bool {
     }
     #[cfg(windows)]
     unsafe {
+        actions::shutdown_vipose();
         // The script-thread hook first: restored after the drain (the
         // drain's own natives need it), before the cheat-update hook —
         // an unrestored one jumps into this module's empty space every

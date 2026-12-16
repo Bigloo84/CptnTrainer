@@ -149,7 +149,8 @@ const SANDBOX: usize = WX_GROUP_FIRST + 6;
 /// Spawn vehicle > Special & Standout: the root page and its five category pages.
 const SPAWN_SPECIAL: usize = SANDBOX + 1;
 const SPAWN_SPECIAL_FIRST: usize = SPAWN_SPECIAL + 1;
-pub const MODS: usize = SPAWN_SPECIAL_FIRST + 5;
+const EMOTE_HUD: usize = SPAWN_SPECIAL_FIRST + 5;
+pub const MODS: usize = EMOTE_HUD + 1;
 
 /// The weapon catalog's category names, in `weapon_catalog.inc` order.
 const WPN_CATS: [&str; WPN_PAGES] = [
@@ -2667,6 +2668,12 @@ pub fn pages() -> Vec<Page> {
                 "The physics toys: shockwaves, fun guns, tornado, black hole, telekinesis and more.",
                 SANDBOX,
             ),
+            page(
+                "go.emote_hud",
+                "Emote Wheel & Fortnite HUD",
+                "Toggle the radial Emote Wheel overlay/audio and Fortnite-style HUD.",
+                EMOTE_HUD,
+            ),
             action(
                 "preset.drive",
                 "Preset: Drive",
@@ -3103,6 +3110,65 @@ pub fn pages() -> Vec<Page> {
     pages[SPAWN_SPECIAL] = Page {
         title: "Special & Standout",
         items: special_root,
+    };
+    pages[EMOTE_HUD] = Page {
+        title: "Emote Wheel & Fortnite HUD",
+        items: vec![
+            toggle(
+                "fun.emote_wheel",
+                "Emote Wheel",
+                "Turn on/off the Emote Wheel. Open with RB + D-Pad Down (controller) or Z (keyboard).",
+            ),
+            action(
+                "fun.emote_locker",
+                "Emotes Locker (Browse & Favorites)",
+                "Open the full-screen Emotes Locker to search, filter by rarity/sound/traversal, play emotes, and star Favorites for your dynamic Wheel.",
+            ),
+            toggle(
+                "fun.emote_music",
+                "Emote music",
+                "Play each emote's intro and looping music through Windows audio.",
+            ),
+            toggle(
+                "fun.emote_party",
+                "Party Mode (NPC Sync)",
+                "Make nearby pedestrians dance in sync with your active emote (hotkey: Y).",
+            ),
+            Item::new(
+                "fun.emote_party_radius",
+                "Party sync radius",
+                "Search radius in metres for recruiting nearby pedestrians into Party Mode.",
+                Kind::Number {
+                    min: 10.0,
+                    max: 500.0,
+                    step: 10.0,
+                    decimals: 0,
+                    suffix: " m",
+                },
+            ),
+            Item::new(
+                "fun.emote_party_max",
+                "Party max NPCs",
+                "Maximum number of nearby pedestrians synced to dance at once.",
+                Kind::Number {
+                    min: 1.0,
+                    max: 500.0,
+                    step: 8.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+            ),
+            action(
+                "fun.emote_stop",
+                "Stop emote",
+                "Stops active emote animation, Party Mode NPCs, and music.",
+            ),
+            toggle(
+                "fun.fortnite_hud",
+                "Fortnite HUD",
+                "Turn on/off the Fortnite-style compass, health/shield bars, and weapon quickbar (or press F7).",
+            ),
+        ],
     };
     pages
 }

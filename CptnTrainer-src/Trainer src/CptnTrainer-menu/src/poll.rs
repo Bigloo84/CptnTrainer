@@ -534,10 +534,8 @@ impl Pads {
     /// `None` while no pad is connected.
     pub fn sticks(&mut self) -> Option<(f32, f32, f32, f32, f32, f32)> {
         let xi = self.xinput_sticks();
-        if crate::knobs::pad_backend() == 1 {
-            // The merger of the forced WinRT mode: both backends read,
-            // the stronger component wins — a resting pad never eats
-            // the input of the one in play.
+        let mode = crate::knobs::pad_backend();
+        if mode == 1 || (mode == 0 && (xi.is_none() || wgi::scan_snapshot().1)) {
             return match (xi, wgi::sticks()) {
                 (Some(a), Some(b)) => Some(wgi::merge_sticks(a, b)),
                 (a, None) => a,

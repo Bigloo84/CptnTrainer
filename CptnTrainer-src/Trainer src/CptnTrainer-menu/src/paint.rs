@@ -285,6 +285,74 @@ impl Canvas {
         }
     }
 
+    /// Blits a straight-RGBA sprite onto (`dx`, `dy`, `dw`, `dh`) with bilinear sampling
+    /// and optional opacity `alpha` (0..=255), without altering RGB channels or aspect.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blit_rgba(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        dh: i32,
+        sw: u32,
+        sh: u32,
+        alpha: u8,
+        rgba: &[u8],
+    ) {
+        if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || alpha == 0 || rgba.len() < (sw * sh * 4) as usize {
+            return;
+        }
+        let alpha_scale = alpha as f32 / 255.0;
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let dwf = dw as f32;
+        let dhf = dh as f32;
+        let y_start = dy.max(0);
+        let y_end = (dy + dh).min(self.h);
+        let x_start = dx.max(0);
+        let x_end = (dx + dw).min(self.w);
+        for py in y_start..y_end {
+            let fy = ((py - dy) as f32 + 0.5) * shf / dhf - 0.5;
+            let y0 = (fy.floor() as i32).clamp(0, sh as i32 - 1) as usize;
+            let y1 = (y0 + 1).min(sh as usize - 1);
+            let ty = fy - fy.floor();
+            for px in x_start..x_end {
+                let fx = ((px - dx) as f32 + 0.5) * swf / dwf - 0.5;
+                let x0 = (fx.floor() as i32).clamp(0, sw as i32 - 1) as usize;
+                let x1 = (x0 + 1).min(sw as usize - 1);
+                let tx = fx - fx.floor();
+
+                let i00 = (y0 * sw as usize + x0) * 4;
+                let i10 = (y0 * sw as usize + x1) * 4;
+                let i01 = (y1 * sw as usize + x0) * 4;
+                let i11 = (y1 * sw as usize + x1) * 4;
+                let w00 = (1.0 - tx) * (1.0 - ty);
+                let w10 = tx * (1.0 - ty);
+                let w01 = (1.0 - tx) * ty;
+                let w11 = tx * ty;
+
+                let a = rgba[i00 + 3] as f32 * w00
+                    + rgba[i10 + 3] as f32 * w10
+                    + rgba[i01 + 3] as f32 * w01
+                    + rgba[i11 + 3] as f32 * w11;
+                if a <= 0.5 {
+                    continue;
+                }
+                let mut col = [0u8; 4];
+                for c in 0..3 {
+                    let prem = (rgba[i00 + c] as f32 * rgba[i00 + 3] as f32 * w00
+                        + rgba[i10 + c] as f32 * rgba[i10 + 3] as f32 * w10
+                        + rgba[i01 + c] as f32 * rgba[i01 + 3] as f32 * w01
+                        + rgba[i11 + c] as f32 * rgba[i11 + 3] as f32 * w11)
+                        / a;
+                    col[c] = prem.round().clamp(0.0, 255.0) as u8;
+                }
+                col[3] = (a * alpha_scale).round().clamp(0.0, 255.0) as u8;
+                self.blend(px, py, col, 255);
+            }
+        }
+    }
+
     /// Antialiased round-capped line used by the in-game HUD gauges.
     pub(crate) fn stroke_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: f32, colour: Colour) {
         let (ax, ay, bx, by) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);

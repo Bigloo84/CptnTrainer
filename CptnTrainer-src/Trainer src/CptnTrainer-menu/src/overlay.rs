@@ -35,6 +35,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Pointer-compared RGBA buffer so static/cached sprites never force repaints.
+#[derive(Clone, Debug)]
+pub struct SpriteData(pub Arc<Vec<u8>>);
+
+impl PartialEq for SpriteData {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 use crate::app::{Frame, height, system_fonts};
 use crate::font::{Atlas, Face, FontSource};
 use crate::knobs;
@@ -83,6 +93,16 @@ pub enum Cmd {
         h: f32,
         radius: f32,
         colour: Colour,
+    },
+    Sprite {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        src_w: u32,
+        src_h: u32,
+        alpha: u8,
+        pixels: SpriteData,
     },
 }
 
@@ -187,6 +207,13 @@ impl Painter {
                         0,
                     )
                 }
+                Cmd::Sprite { x, y, w, h, alpha, .. } => {
+                    if *alpha == 0 || !(*w > 0.0 && *h > 0.0) {
+                        continue;
+                    }
+                    let (x0, y0) = (int(*x), int(*y));
+                    (x0, y0, x0 + int(*w).max(1) + 1, y0 + int(*h).max(1) + 1, 0)
+                }
             });
         }
         // The union of what is drawn, kept on the picture (no negative
@@ -267,6 +294,22 @@ impl Painter {
                         *colour,
                     );
                     let _ = (a, b);
+                }
+                Cmd::Sprite { x, y, w, h, src_w, src_h, alpha, pixels } => {
+                    if *alpha == 0 || !(*w > 0.0 && *h > 0.0) {
+                        continue;
+                    }
+                    let Some(_) = at.next() else { break; };
+                    canvas.blit_rgba(
+                        int(*x) - x0,
+                        int(*y) - y0,
+                        int(*w).max(1),
+                        int(*h).max(1),
+                        *src_w,
+                        *src_h,
+                        *alpha,
+                        &pixels.0,
+                    );
                 }
             }
         }
