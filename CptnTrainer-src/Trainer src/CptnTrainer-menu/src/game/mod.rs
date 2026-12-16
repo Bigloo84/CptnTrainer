@@ -54,6 +54,7 @@ pub(crate) use actions::{
     set_speedo_mode, set_speedo_refresh, set_speedo_style, set_speedo_text_colour, set_speedo_units,
     heading, position, race_poll, race_toggle, slot_suffix, speedo, speedo_colour, speedo_mode, speedo_refresh, speedo_style,
     speedo_text_colour, speedo_units, trainer_cost, trainer_cost_regions, Speedo, weapon_catalog,
+    reset_vipose_for_reload,
 };
 
 /// The boot's outcome for the dormancy's wake: still looking, the game

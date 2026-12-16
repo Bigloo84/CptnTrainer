@@ -3124,6 +3124,11 @@ pub fn pages() -> Vec<Page> {
                 "Emotes Locker (Browse & Favorites)",
                 "Open the full-screen Emotes Locker to search, filter by rarity/sound/traversal, play emotes, and star Favorites for your dynamic Wheel.",
             ),
+            action(
+                "fun.emote_download_pack",
+                "Download Full Emotes Pack (1,391)",
+                "Download & install 1,276+ extended Fortnite emotes, MP3 music & HD Locker icons (~569 MiB) from VEmotesPack.",
+            ),
             toggle(
                 "fun.emote_music",
                 "Emote music",

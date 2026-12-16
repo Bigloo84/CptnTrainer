@@ -20578,7 +20578,7 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
             return false;
         }
         use std::os::windows::ffi::OsStrExt;
-        let Some(root) = crate::emotewheel::emotes_root() else {
+        let Some(root) = crate::emotewheel::ensure_core_emotes_extracted() else {
             log("vipose: emotes directory not found; scenario fallback active");
             return false;
         };
@@ -21025,6 +21025,14 @@ struct EmoteRuntime {
 
 static EMOTE_RT: OnceLock<Mutex<EmoteRuntime>> = OnceLock::new();
 static VIPOSE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reset_vipose_for_reload() {
+    #[cfg(windows)]
+    {
+        unsafe { vipose_shutdown() };
+        VIPOSE_ATTEMPTED.store(false, Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "C" {
@@ -23216,6 +23224,9 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Ok(Some(
                 "Emotes Locker opened (Click/A: Play, F/X: Favorite, Esc/B: Close).".into(),
             ))
+        }
+        ("fun.emote_download_pack", _) => {
+            Ok(Some(crate::emotewheel::start_full_pack_download().to_owned()))
         }
         ("fun.emote_music", Value::Bool(on)) => {
             crate::emotewheel::set_music_enabled(on);

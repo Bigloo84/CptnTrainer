@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::overlay::{Cmd, SpriteData};
@@ -42,6 +42,14 @@ pub const WALK_SPEED_DEFAULT: f32 = 1.4;
 /// and all 115 `rdr/<emote_id>/icon.png` silhouettes) in CptnTrainer's CPV1
 /// zlib-compressed RGBA pack format.
 static ASSET_PACK: &[u8] = include_bytes!("emote_assets.bin");
+
+/// Bundled core 115 VI-Emotes animations (`.vian`) and `.mp3` music tracks,
+/// compressed with zlib (`CEPK` container) so all 115 core emotes work out of
+/// the box with zero external downloads.
+static CORE_EMOTES_PACK: &[u8] = include_bytes!("core_emotes.bin");
+
+pub const FULL_PACK_URL: &str =
+    "https://github.com/SPIN0ZAi/VEmotesPack/releases/latest/download/vi-emotes-full-pack.zip";
 
 struct PackEntry {
     key: &'static str,
@@ -143,18 +151,37 @@ fn parse_cpv1_ranges(b: &[u8]) -> Vec<ExtEntry> {
 }
 
 fn ext_pack() -> &'static ExtPack {
-    static EXT: OnceLock<ExtPack> = OnceLock::new();
-    EXT.get_or_init(|| {
-        let mut bytes = Vec::new();
-        if let Some(root) = emotes_root() {
-            let p = root.join("emote_icons_fn.bin");
-            if let Ok(data) = std::fs::read(&p) {
-                bytes = data;
-            }
+    let lock = EXT_PACK.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read()
+        && let Some(pack) = *guard
+    {
+        return pack;
+    }
+    reload_ext_pack()
+}
+
+static EXT_PACK: OnceLock<RwLock<Option<&'static ExtPack>>> = OnceLock::new();
+
+fn reload_ext_pack() -> &'static ExtPack {
+    let lock = EXT_PACK.get_or_init(|| RwLock::new(None));
+    let mut bytes = Vec::new();
+    if let Some(root) = emotes_root() {
+        let p = root.join("emote_icons_fn.bin");
+        if let Ok(data) = std::fs::read(&p) {
+            bytes = data;
         }
-        let entries = parse_cpv1_ranges(&bytes);
-        ExtPack { bytes, entries }
-    })
+    }
+    let entries = parse_cpv1_ranges(&bytes);
+    let leaked: &'static ExtPack = Box::leak(Box::new(ExtPack { bytes, entries }));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(leaked);
+    }
+    if let Some(cache) = SPRITE_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
+    leaked
 }
 
 fn find_packed_payload(key: &str) -> Option<(u16, u16, &'static [u8])> {
@@ -557,6 +584,7 @@ pub fn set_wheel_enabled(on: bool) {
     } else if !prev {
         SELECTED_SLICE.store(-1, Ordering::Relaxed);
         ensure_favorites_loaded();
+        spawn_core_pack_extract();
     }
 }
 
@@ -629,6 +657,7 @@ pub fn locker_open() -> bool {
 
 pub fn open_locker() {
     ensure_favorites_loaded();
+    spawn_core_pack_extract();
     close_wheel();
     WHEEL_ENABLED.store(true, Ordering::Relaxed);
     if let Some(m) = LOCKER.get() {
@@ -924,6 +953,176 @@ pub fn emotes_root() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_dir())
 }
 
+static CORE_EXTRACT_LOCK: OnceLock<Mutex<bool>> = OnceLock::new();
+static CORE_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+pub fn spawn_core_pack_extract() {
+    if CORE_SPAWNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = ensure_core_emotes_extracted();
+    });
+}
+
+/// Ensures the bundled 115 core VI-Emotes (`.vian` poses + `.mp3` music) are
+/// extracted to the runtime `emotes` directory, returning that directory path.
+pub fn ensure_core_emotes_extracted() -> Option<PathBuf> {
+    let lock = CORE_EXTRACT_LOCK.get_or_init(|| Mutex::new(false));
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let target = emotes_root().unwrap_or_else(|| crate::settings::dir().join("emotes"));
+    if *done && target.join("poses").is_dir() {
+        return Some(target);
+    }
+    if target.join("poses").is_dir() && target.join("floss").is_dir() {
+        *done = true;
+        return Some(target);
+    }
+    if CORE_EMOTES_PACK.len() < 16 {
+        return target.is_dir().then_some(target);
+    }
+    let raw_len = u64::from_le_bytes(CORE_EMOTES_PACK[0..8].try_into().ok()?) as usize;
+    let mut raw = vec![0u8; raw_len];
+    let (out, rc) = zlib_rs::decompress_slice(
+        &mut raw,
+        &CORE_EMOTES_PACK[8..],
+        zlib_rs::InflateConfig::default(),
+    );
+    if rc != zlib_rs::ReturnCode::Ok || out.len() < 8 || &out[0..4] != b"CEPK" {
+        return target.is_dir().then_some(target);
+    }
+    let count = u32::from_le_bytes(out[4..8].try_into().ok()?) as usize;
+    let mut off = 8usize;
+    let _ = std::fs::create_dir_all(&target);
+    for _ in 0..count {
+        if off + 2 > out.len() {
+            break;
+        }
+        let plen = u16::from_le_bytes(out[off..off + 2].try_into().ok()?) as usize;
+        off += 2;
+        if off + plen + 4 > out.len() {
+            break;
+        }
+        let Ok(rel) = std::str::from_utf8(&out[off..off + plen]) else {
+            break;
+        };
+        off += plen;
+        let dlen = u32::from_le_bytes(out[off..off + 4].try_into().ok()?) as usize;
+        off += 4;
+        if off + dlen > out.len() {
+            break;
+        }
+        let dest = target.join(rel);
+        if !dest.is_file() {
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&dest, &out[off..off + dlen]);
+        }
+        off += dlen;
+    }
+    *done = true;
+    Some(target)
+}
+
+const PACK_IDLE: u32 = 0;
+const PACK_DOWNLOADING: u32 = 1;
+const PACK_EXTRACTING: u32 = 2;
+const PACK_INSTALLED: u32 = 3;
+const PACK_FAILED: u32 = 4;
+
+static FULL_PACK_STATE: AtomicU32 = AtomicU32::new(PACK_IDLE);
+
+pub fn full_pack_installed() -> bool {
+    if FULL_PACK_STATE.load(Ordering::Relaxed) == PACK_INSTALLED {
+        return true;
+    }
+    emotes_root().is_some_and(|r| r.join("emote_icons_fn.bin").is_file())
+}
+
+pub fn full_pack_button_label() -> &'static str {
+    if full_pack_installed() {
+        return "Full Pack Installed";
+    }
+    match FULL_PACK_STATE.load(Ordering::Relaxed) {
+        PACK_DOWNLOADING => "Downloading Pack...",
+        PACK_EXTRACTING => "Extracting Pack...",
+        PACK_INSTALLED => "Full Pack Installed",
+        PACK_FAILED => "Retry Full Pack",
+        _ => "Get Full Pack (+1,276)",
+    }
+}
+
+pub fn start_full_pack_download() -> &'static str {
+    if full_pack_installed() {
+        FULL_PACK_STATE.store(PACK_INSTALLED, Ordering::Relaxed);
+        return "Full Emotes Pack (1,391 emotes) is already installed.";
+    }
+    let cur = FULL_PACK_STATE.load(Ordering::Relaxed);
+    if cur == PACK_DOWNLOADING || cur == PACK_EXTRACTING {
+        return "Full Emotes Pack download is already in progress...";
+    }
+    FULL_PACK_STATE.store(PACK_DOWNLOADING, Ordering::Relaxed);
+    std::thread::spawn(|| {
+        let ok = run_full_pack_download();
+        FULL_PACK_STATE.store(
+            if ok { PACK_INSTALLED } else { PACK_FAILED },
+            Ordering::Relaxed,
+        );
+    });
+    "Downloading Full Emotes Pack (~569 MiB) in the background..."
+}
+
+#[cfg(windows)]
+fn run_full_pack_download() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(target) = ensure_core_emotes_extracted() else {
+        return false;
+    };
+    let _ = std::fs::create_dir_all(&target);
+    let temp_zip = std::env::temp_dir().join("cptntrainer_vi_emotes_full.zip");
+    let _ = std::fs::remove_file(&temp_zip);
+
+    let dl = std::process::Command::new("curl.exe")
+        .args(["-L", "-f", "-sS", "-o"])
+        .arg(&temp_zip)
+        .arg(FULL_PACK_URL)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if !dl.is_ok_and(|s| s.success()) || !temp_zip.is_file() {
+        let _ = std::fs::remove_file(&temp_zip);
+        return false;
+    }
+
+    FULL_PACK_STATE.store(PACK_EXTRACTING, Ordering::Relaxed);
+    let ext = std::process::Command::new("tar.exe")
+        .arg("-xf")
+        .arg(&temp_zip)
+        .arg("-C")
+        .arg(&target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = std::fs::remove_file(&temp_zip);
+    if !ext.is_ok_and(|s| s.success()) {
+        return false;
+    }
+
+    let _ = reload_ext_pack();
+    crate::game::reset_vipose_for_reload();
+    if let Some(m) = LOCKER.get() {
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        st.dirty = true;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn run_full_pack_download() -> bool {
+    false
+}
+
 pub fn scenario_for_slug(slug: &str) -> Option<u32> {
     let map = SCENARIO_MAP.get_or_init(|| {
         let mut m = HashMap::new();
@@ -949,6 +1148,18 @@ pub fn scenario_for_slug(slug: &str) -> Option<u32> {
     map.get(slug).copied()
 }
 
+fn find_audio_file(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let mp3 = dir.join(format!("{stem}.mp3"));
+    if mp3.is_file() {
+        return Some(mp3);
+    }
+    let wav = dir.join(format!("{stem}.wav"));
+    if wav.is_file() {
+        return Some(wav);
+    }
+    None
+}
+
 pub fn start_emote_music(index: usize) {
     let Some(entry) = catalog::EMOTES.get(index) else {
         return;
@@ -956,38 +1167,37 @@ pub fn start_emote_music(index: usize) {
     if !MUSIC_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(root) = emotes_root() else {
+    let Some(root) = ensure_core_emotes_extracted() else {
         return;
     };
     let dir = root.join(entry.slug);
-    let intro_wav = dir.join("intro.wav");
-    let loop_wav = dir.join("loop.wav");
-
-    let has_intro = intro_wav.is_file();
-    let has_loop = loop_wav.is_file();
+    let intro_opt = find_audio_file(&dir, "intro");
+    let loop_opt = find_audio_file(&dir, "loop");
 
     let sched_lock = AUDIO_SCHED.get_or_init(|| Mutex::new(None));
     let now = Instant::now();
 
-    if has_intro && has_loop && entry.intro_s > 0.05 {
-        audio_play(&intro_wav, false);
+    if let (Some(intro_p), Some(loop_p)) = (intro_opt.as_ref(), loop_opt.as_ref())
+        && entry.intro_s > 0.05
+    {
+        audio_play(intro_p, false);
         *sched_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(AudioSchedule {
             emote_index: index as i32,
-            loop_path: Some(loop_wav),
+            loop_path: Some(loop_p.clone()),
             switch_at: Some(now + Duration::from_secs_f32(entry.intro_s)),
             stop_at: (!entry.loops)
                 .then(|| now + Duration::from_secs_f32(entry.intro_s + entry.loop_s.max(0.5))),
         });
-    } else if has_loop {
-        audio_play(&loop_wav, entry.loops);
+    } else if let Some(loop_p) = loop_opt.as_ref() {
+        audio_play(loop_p, entry.loops);
         *sched_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(AudioSchedule {
             emote_index: index as i32,
             loop_path: None,
             switch_at: None,
             stop_at: (!entry.loops).then(|| now + Duration::from_secs_f32(entry.loop_s.max(1.0))),
         });
-    } else if has_intro {
-        audio_play(&intro_wav, false);
+    } else if let Some(intro_p) = intro_opt.as_ref() {
+        audio_play(intro_p, false);
         *sched_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(AudioSchedule {
             emote_index: index as i32,
             loop_path: None,
@@ -1238,6 +1448,7 @@ enum LockerHit {
     ClearSearch,
     SortBtn,
     RarityBtn,
+    FullPackBtn,
     WheelModeBtn,
     CloseBtn,
     CategoryTab(LockerCategory),
@@ -1253,6 +1464,7 @@ struct LockerLayout {
     clear_search: RectF,
     sort_btn: RectF,
     rarity_btn: RectF,
+    pack_btn: RectF,
     wheel_btn: RectF,
     close_btn: RectF,
     tabs: [(LockerCategory, RectF); 5],
@@ -1339,6 +1551,13 @@ impl LockerLayout {
             w: wheel_w,
             h: tab_h,
         };
+        let pack_w = 212.0;
+        let pack_btn = RectF {
+            x: wheel_btn.x - gap - pack_w,
+            y: tab_y,
+            w: pack_w,
+            h: tab_h,
+        };
 
         let grid_y = tab_y + tab_h + 16.0;
         let footer_h = 50.0;
@@ -1395,6 +1614,7 @@ impl LockerLayout {
             clear_search,
             sort_btn,
             rarity_btn,
+            pack_btn,
             wheel_btn,
             close_btn,
             tabs,
@@ -1420,6 +1640,9 @@ impl LockerLayout {
         }
         if self.rarity_btn.contains(vx, vy) {
             return Some(LockerHit::RarityBtn);
+        }
+        if self.pack_btn.contains(vx, vy) {
+            return Some(LockerHit::FullPackBtn);
         }
         if self.wheel_btn.contains(vx, vy) {
             return Some(LockerHit::WheelModeBtn);
@@ -1766,6 +1989,10 @@ fn tick_locker_input(
                         st.rarity = st.rarity.step(1);
                         st.page = 0;
                         st.dirty = true;
+                    }
+                    Some(LockerHit::FullPackBtn) => {
+                        st.search_focused = false;
+                        let _ = start_full_pack_download();
                     }
                     Some(LockerHit::WheelModeBtn) => {
                         st.search_focused = false;
@@ -3063,6 +3290,36 @@ fn build_locker_cmds(
             },
         });
     }
+
+    let pack_hot = st.hovered_ui == Some(LockerHit::FullPackBtn);
+    let pack_done = full_pack_installed();
+    let pack_lbl = full_pack_button_label();
+    cmds.push(Cmd::RoundRect {
+        x: lo.pack_btn.x,
+        y: lo.pack_btn.y,
+        w: lo.pack_btn.w,
+        h: lo.pack_btn.h,
+        radius: 7.0,
+        colour: if pack_done {
+            [20, 44, 34, 255]
+        } else if pack_hot {
+            [42, 62, 92, 255]
+        } else {
+            [26, 38, 56, 255]
+        },
+    });
+    let ptw = pack_lbl.chars().count() as f32 * 7.1;
+    cmds.push(Cmd::Text {
+        x: lo.pack_btn.x + (lo.pack_btn.w - ptw).max(12.0) * 0.5,
+        y: lo.pack_btn.y + 11.0,
+        text: pack_lbl.to_owned(),
+        size: 13.0,
+        colour: if pack_done {
+            [116, 232, 162, 255]
+        } else {
+            [246, 206, 98, 255]
+        },
+    });
 
     let wheel_hot = st.hovered_ui == Some(LockerHit::WheelModeBtn);
     cmds.push(Cmd::RoundRect {
