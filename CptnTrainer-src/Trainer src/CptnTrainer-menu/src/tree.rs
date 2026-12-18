@@ -1850,6 +1850,21 @@ pub fn pages() -> Vec<Page> {
                 "Ammo max",
                 "Refills the ammunition of the weapon in hand.",
             ),
+            action(
+                "weapons.give_all",
+                "Give all weapons",
+                "Grants every weapon in the catalog with full ammunition.",
+            ),
+            action(
+                "weapons.refill_all",
+                "Refill all ammo",
+                "Refills ammunition for every weapon currently in your inventory.",
+            ),
+            action(
+                "weapons.remove_all",
+                "Remove all weapons",
+                "Removes every weapon from your inventory.",
+            ),
             toggle(
                 "weapons.anywhere",
                 "Weapons anywhere",
