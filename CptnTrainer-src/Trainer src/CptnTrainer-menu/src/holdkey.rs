@@ -6,7 +6,7 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
-//! A button told apart: a short press is not the trainer's (it reaches the
+//! A button (or chord) told apart: a short press is not the trainer's (it reaches the
 //! title untouched), a press held long enough is.
 
 use std::time::{Duration, Instant};

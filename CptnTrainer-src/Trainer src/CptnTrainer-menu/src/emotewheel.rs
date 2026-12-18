@@ -506,12 +506,9 @@ static HUD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
 static WHEEL_PINNED: AtomicBool = AtomicBool::new(false);
-/// The wheel was opened by a long press of View/Select and is shown while
-/// that button is held: letting go plays what is aimed at and closes it.
-static WHEEL_HOLD: AtomicBool = AtomicBool::new(false);
-/// How long View/Select must be held before the wheel shows. A shorter
-/// press is the title's alone: the trainer does nothing with it.
-const VIEW_LONG: Duration = Duration::from_millis(450);
+/// RB + B toggles the wheel the moment both are down: no delay, and the
+/// buttons need not stay held (`LongPress` just gives one answer a press).
+const OPEN_LONG: Duration = Duration::ZERO;
 static WHEEL_FAV_MODE: AtomicBool = AtomicBool::new(false);
 static LOCKER_OPEN: AtomicBool = AtomicBool::new(false);
 static LOCKER_PRIME_PENDING: AtomicBool = AtomicBool::new(false);
@@ -705,7 +702,6 @@ pub fn any_overlay_active() -> bool {
 fn close_wheel() {
     WHEEL_OPEN.store(false, Ordering::Relaxed);
     WHEEL_PINNED.store(false, Ordering::Relaxed);
-    WHEEL_HOLD.store(false, Ordering::Relaxed);
     SELECTED_SLICE.store(-1, Ordering::Relaxed);
     HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
     WHEEL_HOVER_PILL.store(-1, Ordering::Relaxed);
@@ -1304,6 +1300,7 @@ fn audio_tick() {
     let now = Instant::now();
     let mut next_loop: Option<PathBuf> = None;
     let mut stop_now = false;
+    let mut leftover = false;
     {
         let mut guard = sched_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sched) = guard.as_mut() else {
@@ -1312,13 +1309,15 @@ fn audio_tick() {
         let active = ACTIVE_EMOTE.load(Ordering::Relaxed);
         let party = PARTY_ENABLED.load(Ordering::Relaxed);
         if active < 0 && !party {
+            // Nobody dances and no party is on, yet a track is still
+            // scheduled: a leftover. It is stopped, not only forgotten
+            // (a looping track would otherwise play on for ever).
             *guard = None;
+            leftover = true;
+        } else if active >= 0 && active != sched.emote_index {
+            // Another emote's schedule is being replaced: not this one's.
             return;
-        }
-        if active >= 0 && active != sched.emote_index {
-            return;
-        }
-        if let Some(st) = sched.stop_at
+        } else if let Some(st) = sched.stop_at
             && now >= st
         {
             stop_now = true;
@@ -1330,7 +1329,9 @@ fn audio_tick() {
             next_loop = sched.loop_path.take();
         }
     }
-    if stop_now {
+    if leftover {
+        audio_stop();
+    } else if stop_now {
         if ACTIVE_EMOTE.load(Ordering::Relaxed) >= 0 {
             stop_emote();
         } else {
@@ -1815,28 +1816,22 @@ fn locker_move_cursor(st: &mut LockerState, dcol: isize, drow: isize) {
 }
 
 fn wheel_pill_rects(vw: f32, vh: f32) -> [RectF; 3] {
-    let size = vw.min(vh) * 0.62;
-    let cx = vw * 0.5;
-    let y = (vh * 0.5 - size * 0.5 - 48.0).max(16.0);
-    let h = 34.0;
-    let w0 = 204.0;
-    let w1 = 202.0;
-    let w2 = 166.0;
-    let gap = 10.0;
-    let total = w0 + w1 + w2 + gap * 2.0;
-    let x0 = cx - total * 0.5;
+    // Two tabs side by side (Favorites, All emotes) and the Locker's, a
+    // little apart, above the wheel as the inventory wheel's tabs sit.
+    let s = wheelgfx::scale(vh);
+    let h = 24.0 * s;
+    let y = (vh * 0.5 - 278.0 * s).max(14.0);
+    let w = 132.0 * s;
+    let wl = 96.0 * s;
+    let gap = 16.0 * s;
+    let x0 = vw * 0.5 - (2.0 * w + gap + wl) * 0.5;
     [
-        RectF { x: x0, y, w: w0, h },
+        RectF { x: x0, y, w, h },
+        RectF { x: x0 + w, y, w, h },
         RectF {
-            x: x0 + w0 + gap,
+            x: x0 + 2.0 * w + gap,
             y,
-            w: w1,
-            h,
-        },
-        RectF {
-            x: x0 + w0 + gap + w1 + gap,
-            y,
-            w: w2,
+            w: wl,
             h,
         },
     ]
@@ -2253,8 +2248,8 @@ fn tick_locker_input(
     }
 }
 
-/// Polls hold/tap `Z` or a long press of the pad's `View`/`Select` (a short
-/// press is left to the title) to show the Emote Wheel,
+/// Polls hold/tap `Z` or a quick press of the pad's `RB + B` (the wheel then
+/// stays up until `RB + B`, `B`, `Esc` or a chosen emote closes it) to show the Emote Wheel,
 /// routes to Locker when open, freezes game camera/pad while overlays own focus,
 /// supports single-thumb LS/RS sticky aim + `A`/`R3`/`RT`/Click play, `X`/`F` favorite ★,
 /// `Tab`/`Y` Favorites ↔ All, `L3`/`L` Locker, and walking emotes.
@@ -2267,8 +2262,7 @@ pub fn tick_input(
     pad_sticks: Option<(f32, f32, f32, f32, f32, f32)>,
 ) {
     use crate::input::{
-        PAD_A, PAD_B, PAD_BACK, PAD_L3, PAD_LB, PAD_LEFT, PAD_R3, PAD_RB, PAD_RIGHT, PAD_X,
-        PAD_Y,
+        PAD_A, PAD_B, PAD_L3, PAD_LB, PAD_LEFT, PAD_R3, PAD_RB, PAD_RIGHT, PAD_X, PAD_Y,
     };
     static PREV_Q: AtomicBool = AtomicBool::new(false);
     static PREV_E: AtomicBool = AtomicBool::new(false);
@@ -2283,7 +2277,7 @@ pub fn tick_input(
     static PREV_L: AtomicBool = AtomicBool::new(false);
     static PREV_VIEW: AtomicBool = AtomicBool::new(false);
     static PREV_Z: AtomicBool = AtomicBool::new(false);
-    static VIEW_PRESS: Mutex<crate::holdkey::LongPress> =
+    static OPEN_PRESS: Mutex<crate::holdkey::LongPress> =
         Mutex::new(crate::holdkey::LongPress::new());
     static PREV_PAD_CONFIRM: AtomicBool = AtomicBool::new(false);
     static PREV_PAD_B: AtomicBool = AtomicBool::new(false);
@@ -2304,7 +2298,7 @@ pub fn tick_input(
             close_locker();
         }
         PREV_Z.store(false, Ordering::Relaxed);
-        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        OPEN_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         PREV_LMB.store(false, Ordering::Relaxed);
         PREV_RMB.store(false, Ordering::Relaxed);
         return;
@@ -2313,7 +2307,7 @@ pub fn tick_input(
     if LOCKER_OPEN.load(Ordering::Relaxed) {
         // A View held through the locker must not show the wheel the
         // moment the locker closes.
-        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        OPEN_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         if menu_open {
             close_locker();
             return;
@@ -2332,7 +2326,7 @@ pub fn tick_input(
     if !WHEEL_ENABLED.load(Ordering::Relaxed) || menu_open {
         close_wheel();
         PREV_Z.store(false, Ordering::Relaxed);
-        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        OPEN_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         return;
     }
 
@@ -2381,31 +2375,33 @@ pub fn tick_input(
         }
     }
 
-    // Keyboard Z, or a long press of the pad's View/Select, shows the wheel.
+    // Keyboard Z, or the pad's RB + B, shows the wheel.
     let z_down = crate::poll::down(0x5A);
     let z_pressed = z_down && !PREV_Z.swap(true, Ordering::Relaxed);
     let z_released = !z_down && PREV_Z.swap(false, Ordering::Relaxed);
 
-    // View/Select held long shows the wheel; a short press is not ours.
-    let view_now = (pad_buttons & PAD_BACK) != 0;
-    let view_long = VIEW_PRESS
+    // One quick RB + B opens the wheel and stays up; the next RB + B, B, Esc
+    // or picking an emote closes it.
+    let open_now = (pad_buttons & (PAD_RB | PAD_B)) == (PAD_RB | PAD_B);
+    let open_long = OPEN_PRESS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .step(view_now, Instant::now(), VIEW_LONG);
+        .step(open_now, Instant::now(), OPEN_LONG);
 
     let rt_down_now = pad_sticks.is_some_and(|s| s.5 > 0.45);
     let confirm_down_now = (pad_buttons & (PAD_A | PAD_R3)) != 0 || rt_down_now;
 
-    if view_long {
-        if !WHEEL_OPEN.load(Ordering::Relaxed) {
+    if open_long {
+        if WHEEL_OPEN.load(Ordering::Relaxed) {
+            close_wheel();
+            crate::input::pad_closed(pad_buttons);
+            return;
+        } else {
             ensure_favorites_loaded();
             unlock_and_center_cursor(screen_w, screen_h);
             INPUT_IS_PAD.store(true, Ordering::Relaxed);
             WHEEL_OPEN.store(true, Ordering::Relaxed);
-            WHEEL_PINNED.store(false, Ordering::Relaxed);
-            WHEEL_HOLD.store(true, Ordering::Relaxed);
-            // Nothing is aimed at until a stick leans: letting go at once
-            // plays nothing.
+            WHEEL_PINNED.store(true, Ordering::Relaxed);
             SELECTED_SLICE.store(-1, Ordering::Relaxed);
             HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
             *WHEEL_OPEN_AT
@@ -2437,7 +2433,6 @@ pub fn tick_input(
         INPUT_IS_PAD.store(false, Ordering::Relaxed);
         WHEEL_OPEN.store(true, Ordering::Relaxed);
         WHEEL_PINNED.store(false, Ordering::Relaxed);
-        WHEEL_HOLD.store(false, Ordering::Relaxed);
         SELECTED_SLICE.store(-1, Ordering::Relaxed);
         HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
         *WHEEL_OPEN_AT
@@ -2478,7 +2473,7 @@ pub fn tick_input(
     }
 
     // L or the left stick's click (L3) opens the Emotes Locker Browser
-    // directly. View/Select is the wheel's own key (held), never this one.
+    // directly; RB + B (held) is the wheel's own key, never this one.
     let l_down = crate::poll::down(b'L');
     let l_pressed = l_down && !PREV_L.swap(true, Ordering::Relaxed);
     if !l_down {
@@ -2603,8 +2598,7 @@ pub fn tick_input(
 
     // Aim selection via LS/RS (sticky wedge highlight) or mouse cursor + top pills hit-test.
     let (vw, vh) = virtual_size();
-    let size = vw.min(vh) * 0.62;
-    let scale = size / 512.0;
+    let scale = wheelgfx::scale(vh);
     let wcx = vw * 0.5;
     let wcy = vh * 0.5;
     let hub_r = wheelgfx::HUB * scale;
@@ -2626,17 +2620,12 @@ pub fn tick_input(
 
     if let Some((sx, sy)) = stick_vec {
         INPUT_IS_PAD.store(true, Ordering::Relaxed);
-        let ang = sx.atan2(sy);
-        slice = wheelgfx::slice_of(ang) as i32;
-        let stick_r = wheelgfx::MID * scale;
-        CROSSHAIR_VX_X10.store(
-            ((wcx + stick_r * ang.sin()) * 10.0).round() as i32,
-            Ordering::Relaxed,
-        );
-        CROSSHAIR_VY_X10.store(
-            ((wcy - stick_r * ang.cos()) * 10.0).round() as i32,
-            Ordering::Relaxed,
-        );
+        // The stick's y is up, the screen's down.
+        let at = wheelgfx::slot_toward(sx, -sy);
+        slice = at as i32;
+        let (ox, oy) = wheelgfx::item_offset(at, scale);
+        CROSSHAIR_VX_X10.store(((wcx + ox) * 10.0).round() as i32, Ordering::Relaxed);
+        CROSSHAIR_VY_X10.store(((wcy + oy) * 10.0).round() as i32, Ordering::Relaxed);
     } else if let Some((vx, vy)) = cursor_virtual_coords(screen_w, screen_h, vw, vh) {
         let lm = LAST_WHEEL_MOUSE.get_or_init(|| Mutex::new((-1.0, -1.0)));
         let mut last = lm.lock().unwrap_or_else(|e| e.into_inner());
@@ -2662,7 +2651,7 @@ pub fn tick_input(
                 let dy = -(vy - wcy);
                 let dist = dx.hypot(dy);
                 if dist > hub_r {
-                    slice = wheelgfx::slice_of(dx.atan2(dy)) as i32;
+                    slice = wheelgfx::slot_toward(dx, -dy) as i32;
                 } else {
                     slice = -1;
                     if ACTIVE_EMOTE.load(Ordering::Relaxed) >= 0 {
@@ -2672,7 +2661,7 @@ pub fn tick_input(
             } else {
                 slice = -1;
             }
-        } else if slice < 0 && !WHEEL_HOLD.load(Ordering::Relaxed) {
+        } else if slice < 0 {
             slice = 0;
         }
     }
@@ -2731,21 +2720,6 @@ pub fn tick_input(
             }
             return;
         }
-    }
-
-    // Opened by a long View: it shows while View is held. Letting go plays
-    // what is aimed at (or stops the emote on the hub) and closes the wheel.
-    if WHEEL_HOLD.load(Ordering::Relaxed) && !view_now {
-        if slice >= 0 {
-            if let Some(idx) = wheel_item_index(fav_mode, &fav_order, page, slice as usize) {
-                trigger_emote(idx);
-            }
-        } else if over_center_stop {
-            stop_emote();
-        }
-        close_wheel();
-        crate::input::pad_closed(pad_buttons);
-        return;
     }
 
     if z_released && !WHEEL_PINNED.load(Ordering::Relaxed) {
@@ -3606,124 +3580,140 @@ fn build_wheel_cmds_ex(
     hover_pill: i32,
     crosshair: Option<(f32, f32)>,
 ) {
+    /// The inventory wheel's accent: the aimed item's name and glow.
+    const TEAL: Colour = [64, 224, 208, 255];
     let total_pages = wheel_page_count_for(fav_mode, fav_order.len());
     let page = page.min(total_pages - 1);
-    let size = vw.min(vh) * 0.62;
-    let scale = size / 512.0;
+    let s = wheelgfx::scale(vh);
     let cx = vw * 0.5;
     let cy = vh * 0.5;
-    let x0 = cx - size * 0.5;
-    let y0 = cy - size * 0.5;
 
-    // 1. The screen dims, the way the weapon wheel dims the world.
+    // 1. The screen dims, the way the game blurs and dims the world.
     cmds.push(Cmd::Rect {
         x: 0.0,
         y: 0.0,
         w: vw,
         h: vh,
-        colour: [0, 0, 0, 118],
+        colour: [0, 0, 0, 128],
     });
 
-    // Top mode pills: clearly labeled for both controller and keyboard
+    // 2. The tabs: the active one white with dark ink, the others dark
+    // glass; the key that swaps them as a small chip above their join.
     let pills = wheel_pill_rects(vw, vh);
-    let pill_defs: [(String, bool, bool); 3] = [
-        (format!("★ FAVORITES ({})  [Y]", fav_order.len()), fav_mode, hover_pill == 0),
-        (
-            format!("ALL EMOTES ({})  [Y]", catalog::EMOTES.len()),
-            !fav_mode,
-            hover_pill == 1,
-        ),
-        ("LOCKER  [L3 / L]".to_owned(), false, hover_pill == 2),
+    let labels = [
+        format!("FAVORITES {}", fav_order.len()),
+        format!("ALL EMOTES {}", catalog::EMOTES.len()),
+        "LOCKER".to_owned(),
     ];
-    for (pi, (lbl, active, hot)) in pill_defs.into_iter().enumerate() {
+    let tab_sz = (12.5 * s).max(11.0);
+    for (pi, lbl) in labels.into_iter().enumerate() {
         let r = pills[pi];
-        cmds.push(Cmd::RoundRect {
+        let active = (pi == 0 && fav_mode) || (pi == 1 && !fav_mode);
+        let hot = hover_pill == pi as i32;
+        let (fill, ink): (Colour, Colour) = if active {
+            ([255, 255, 255, 246], [22, 24, 30, 255])
+        } else if hot {
+            ([70, 72, 80, 220], [255, 255, 255, 255])
+        } else {
+            ([16, 18, 24, 178], [236, 238, 244, 238])
+        };
+        cmds.push(Cmd::Rect {
             x: r.x,
             y: r.y,
             w: r.w,
             h: r.h,
-            radius: 4.0,
-            colour: if active {
-                [0, 0, 0, 178]
-            } else if hot {
-                [0, 0, 0, 156]
-            } else {
-                [0, 0, 0, 122]
-            },
+            colour: fill,
         });
-        if active {
-            cmds.push(Cmd::Rect {
-                x: r.x + 12.0,
-                y: r.y + r.h - 3.0,
-                w: r.w - 24.0,
-                h: 2.0,
-                colour: [255, 255, 255, 235],
-            });
-        }
-        let tw = lbl.chars().count() as f32 * 6.8;
+        let tw = lbl.chars().count() as f32 * tab_sz * 0.56;
         cmds.push(Cmd::Text {
-            x: r.x + (r.w - tw).max(12.0) * 0.5,
-            y: r.y + 9.0,
+            x: r.x + (r.w - tw) * 0.5,
+            y: r.y + (r.h - tab_sz) * 0.5 - 1.0,
             text: lbl,
-            size: 13.0,
-            colour: if active || hot {
-                [245, 248, 255, 255]
-            } else {
-                [172, 182, 204, 230]
-            },
+            size: tab_sz,
+            colour: ink,
+        });
+    }
+    for (key, mid_x) in [("Y", pills[1].x), ("L3", pills[2].x + pills[2].w * 0.5)] {
+        let cw = (13.0 + key.chars().count() as f32 * 6.0) * s;
+        let ch = 14.0 * s;
+        let cy_chip = pills[0].y - ch - 4.0 * s;
+        cmds.push(Cmd::RoundRect {
+            x: mid_x - cw * 0.5,
+            y: cy_chip,
+            w: cw,
+            h: ch,
+            radius: 4.0 * s,
+            colour: [244, 246, 250, 230],
+        });
+        let ksz = (10.0 * s).max(9.0);
+        let kw = key.chars().count() as f32 * ksz * 0.58;
+        cmds.push(Cmd::Text {
+            x: mid_x - kw * 0.5,
+            y: cy_chip + (ch - ksz) * 0.5 - 1.0,
+            text: key.to_owned(),
+            size: ksz,
+            colour: [22, 24, 30, 255],
         });
     }
 
-    // 2. The wheel: dark wedges around the hub, and the aimed one lit in
-    // white, a little larger, with a bright outline.
-    let art = wheelgfx::art();
-    cmds.push(Cmd::Sprite {
-        x: x0,
-        y: y0,
-        w: size,
-        h: size,
-        src_w: art.px,
-        src_h: art.px,
-        alpha: 255,
-        pixels: SpriteData(art.back.clone()),
-    });
-    if let Some(slot) = selected_slot
-        && slot < PER_PAGE
-    {
-        let grown = size * 1.045;
-        cmds.push(Cmd::Sprite {
-            x: cx - grown * 0.5,
-            y: cy - grown * 0.5,
-            w: grown,
-            h: grown,
-            src_w: art.px,
-            src_h: art.px,
-            alpha: 255,
-            pixels: SpriteData(art.lit[slot].clone()),
-        });
-    }
-
-    // 4. The items, each at the middle of its wedge.
-    let icon = 104.0 * scale;
+    // 3. The eight tiles. The aimed one is outlined in white, a little
+    // larger, with a dark band at its foot and a teal glow above the band.
     for i in 0..PER_PAGE {
-        let Some(idx) = wheel_item_index(fav_mode, fav_order, page, i) else {
-            continue;
-        };
-        let entry = &catalog::EMOTES[idx];
-        let (ox, oy) = wheelgfx::item_offset(i, scale);
+        let (ox, oy) = wheelgfx::item_offset(i, s);
         let x = cx + ox;
         let y = cy + oy;
         let sel = selected_slot == Some(i);
-        let s = if sel { icon * 1.12 } else { icon };
-        let alpha: u8 = if sel { 255 } else { 184 };
+        let grow = if sel { wheelgfx::GROW } else { 1.0 };
+        let tw = wheelgfx::TILE_W * s * grow;
+        let th = wheelgfx::TILE_H * s * grow;
+        let tx = x - tw * 0.5;
+        let ty = y - th * 0.5;
+        let item = wheel_item_index(fav_mode, fav_order, page, i);
+        let band = th * 0.27;
+
+        if sel {
+            cmds.push(Cmd::RoundRect {
+                x: tx - 2.0 * s,
+                y: ty - 2.0 * s,
+                w: tw + 4.0 * s,
+                h: th + 4.0 * s,
+                radius: 2.0 * s,
+                colour: [255, 255, 255, 255],
+            });
+            cmds.push(Cmd::RoundRect {
+                x: tx,
+                y: ty,
+                w: tw,
+                h: th,
+                radius: 1.0,
+                colour: [84, 87, 94, 244],
+            });
+        } else {
+            cmds.push(Cmd::RoundRect {
+                x: tx,
+                y: ty,
+                w: tw,
+                h: th,
+                radius: 1.0,
+                colour: [206, 208, 214, if item.is_some() { 52 } else { 36 }],
+            });
+        }
+        let Some(idx) = item else {
+            continue;
+        };
+        let entry = &catalog::EMOTES[idx];
+        let alpha: u8 = if sel { 255 } else { 205 };
+        // The icon's room: the tile, less the band when it is shown.
+        let room_h = if sel { th - band } else { th };
+        let room_cy = ty + room_h * 0.5;
 
         if let Some(sp) = get_packed_sprite(entry.slug) {
-            let fit = (s / sp.w as f32).min(s / sp.h as f32);
+            let fit = (tw * 0.62 / sp.w as f32).min(room_h * 0.88 / sp.h as f32);
             let dw = sp.w as f32 * fit;
             let dh = sp.h as f32 * fit;
             cmds.push(Cmd::Sprite {
                 x: x - dw * 0.5,
-                y: y - dh * 0.5,
+                y: room_cy - dh * 0.5,
                 w: dw,
                 h: dh,
                 src_w: sp.w,
@@ -3733,11 +3723,11 @@ fn build_wheel_cmds_ex(
             });
         } else {
             let lines = wrap2(&entry.name.to_uppercase(), 12);
-            let sz = (14.0 * scale).max(11.0);
+            let sz = (12.5 * s).max(10.0);
             let lh = sz * 1.2;
             for (k, line) in lines.iter().enumerate() {
-                let lw = line.chars().count() as f32 * sz * 0.52;
-                let ly = y + (k as f32 - (lines.len() as f32 - 1.0) * 0.5) * lh - sz * 0.5;
+                let lw = line.chars().count() as f32 * sz * 0.54;
+                let ly = room_cy + (k as f32 - (lines.len() as f32 - 1.0) * 0.5) * lh - sz * 0.5;
                 cmds.push(Cmd::Text {
                     x: x - lw * 0.5,
                     y: ly,
@@ -3748,22 +3738,61 @@ fn build_wheel_cmds_ex(
             }
         }
 
-        if fav_set.contains(&idx) {
-            let fsz = (14.0 * scale).max(11.0);
+        if sel {
+            // Teal glow over the band, then the band with the emote's name.
+            for (k, a) in [70u8, 130, 220].into_iter().enumerate() {
+                cmds.push(Cmd::Rect {
+                    x: tx,
+                    y: ty + th - band - (3 - k) as f32 * 1.6 * s,
+                    w: tw,
+                    h: 1.6 * s,
+                    colour: [TEAL[0], TEAL[1], TEAL[2], a],
+                });
+            }
+            cmds.push(Cmd::Rect {
+                x: tx,
+                y: ty + th - band,
+                w: tw,
+                h: band,
+                colour: [34, 36, 42, 244],
+            });
+            let cap: String = entry.name.to_uppercase().chars().take(18).collect();
+            let csz = (11.5 * s).max(9.5);
+            let cw = cap.chars().count() as f32 * csz * 0.55;
             cmds.push(Cmd::Text {
-                x: x - s * 0.44,
-                y: y - s * 0.44,
-                text: "★".to_owned(),
-                size: fsz,
-                colour: [248, 202, 74, if sel { 255 } else { 215 }],
+                x: x - cw * 0.5,
+                y: ty + th - band + (band - csz) * 0.5 - 1.0,
+                text: cap,
+                size: csz,
+                colour: [255, 255, 255, 255],
             });
         }
 
-        if entry.can_walk {
-            let wsz = (14.0 * scale).max(11.0);
+        // The emote that plays now carries a pink bar on its top edge.
+        if active_idx == idx as i32 {
+            cmds.push(Cmd::Rect {
+                x: tx + tw * 0.15,
+                y: ty - 2.0 * s,
+                w: tw * 0.7,
+                h: 3.0 * s,
+                colour: [255, 62, 150, 255],
+            });
+        }
+        if fav_set.contains(&idx) {
+            let fsz = (13.0 * s).max(11.0);
             cmds.push(Cmd::Text {
-                x: x + s * 0.42 - wsz * 0.4,
-                y: y + s * 0.40 - wsz * 0.5,
+                x: tx + 4.0 * s,
+                y: ty + 2.0 * s,
+                text: "★".to_owned(),
+                size: fsz,
+                colour: [248, 202, 74, alpha],
+            });
+        }
+        if entry.can_walk {
+            let wsz = (13.0 * s).max(11.0);
+            cmds.push(Cmd::Text {
+                x: tx + tw - wsz - 3.0 * s,
+                y: ty + 2.0 * s,
                 text: "W".to_owned(),
                 size: wsz,
                 colour: [255, 217, 76, alpha],
@@ -3771,11 +3800,11 @@ fn build_wheel_cmds_ex(
         }
     }
 
-    // 5. Center hub label & mode/page counter
+    // 4. The middle: the aimed emote's name in teal, its rarity under it.
     let hovered_entry = selected_slot
-        .and_then(|s| wheel_item_index(fav_mode, fav_order, page, s))
+        .and_then(|sl| wheel_item_index(fav_mode, fav_order, page, sl))
         .and_then(|idx| catalog::EMOTES.get(idx).map(|e| (idx, e)));
-    let (hub_label, hub_rarity) = if over_stop {
+    let (hub_label, hub_rarity): (Option<String>, Option<(&str, Colour)>) = if over_stop {
         (Some("STOP EMOTE".to_owned()), None)
     } else if fav_mode && fav_order.is_empty() {
         (
@@ -3795,80 +3824,102 @@ fn build_wheel_cmds_ex(
     } else {
         (None, None)
     };
-
     if let Some(title) = hub_label {
-        let lines = wrap2(&title, 13);
-        let tsz = (18.0 * scale).max(13.0);
-        let lh = tsz * 1.18;
+        let lines = wrap2(&title, 14);
+        let tsz = (17.0 * s).max(13.0);
+        let lh = tsz * 1.2;
+        let top = cy - 10.0 * s - lines.len() as f32 * lh * 0.5;
         for (k, line) in lines.iter().enumerate() {
-            let lw = line.chars().count() as f32 * tsz * 0.55;
-            let ly = cy - 14.0 * scale - ((lines.len() - 1 - k) as f32 * lh) - tsz * 0.85;
+            let lw = line.chars().count() as f32 * tsz * 0.56;
             cmds.push(Cmd::Text {
                 x: cx - lw * 0.5,
-                y: ly,
+                y: top + k as f32 * lh,
                 text: line.clone(),
                 size: tsz,
                 colour: if over_stop {
                     [255, 110, 110, 255]
                 } else {
-                    [255, 255, 255, 255]
+                    TEAL
                 },
+            });
+        }
+        if let Some((rl, rc)) = hub_rarity {
+            let rsz = (11.5 * s).max(10.0);
+            let rw = rl.chars().count() as f32 * rsz * 0.56;
+            cmds.push(Cmd::Text {
+                x: cx - rw * 0.5,
+                y: top + lines.len() as f32 * lh + 4.0 * s,
+                text: rl.to_owned(),
+                size: rsz,
+                colour: rc,
             });
         }
     }
 
-    if let Some((rl, rc)) = hub_rarity {
-        let rsz = (11.5 * scale).max(10.0);
-        let rw = rl.chars().count() as f32 * rsz * 0.55;
+    // Top right, where the inventory wheel keeps its cash: the tab and page.
+    let mode_tag = if fav_mode { "FAVORITES" } else { "ALL" };
+    let sub = format!("{mode_tag}  {}/{}", page + 1, total_pages);
+    let ssz = (14.0 * s).max(11.0);
+    let sw = sub.chars().count() as f32 * ssz * 0.56;
+    cmds.push(Cmd::Text {
+        x: vw - 44.0 * s - sw,
+        y: 22.0 * s,
+        text: sub,
+        size: ssz,
+        colour: [255, 255, 255, 240],
+    });
+
+    // Bottom left, where it keeps the carried items: what plays now.
+    if active_idx >= 0
+        && let Some(e) = catalog::EMOTES.get(active_idx as usize)
+    {
+        let text = format!("NOW  {}", e.name.to_uppercase());
+        let w = text.chars().count() as f32 * 7.6 * s.max(1.0) + 28.0;
+        let y = vh - 96.0 * s.max(0.8);
+        cmds.push(Cmd::RoundRect {
+            x: 48.0,
+            y,
+            w,
+            h: 32.0,
+            radius: 3.0,
+            colour: [16, 18, 24, 196],
+        });
+        cmds.push(Cmd::Rect {
+            x: 48.0,
+            y: y + 6.0,
+            w: 3.0,
+            h: 20.0,
+            colour: [255, 62, 150, 255],
+        });
         cmds.push(Cmd::Text {
-            x: cx - rw * 0.5,
-            y: cy + 4.0 * scale,
-            text: rl.to_owned(),
-            size: rsz,
-            colour: rc,
+            x: 62.0,
+            y: y + 9.0,
+            text,
+            size: 13.0,
+            colour: [255, 255, 255, 255],
         });
     }
 
-    let mode_tag = if fav_mode { "FAV" } else { "ALL" };
-    let sub = format!("{mode_tag}  {}/{}", page + 1, total_pages);
-    let ssz = (14.0 * scale).max(11.0);
-    let sw = sub.chars().count() as f32 * ssz * 0.52;
-    cmds.push(Cmd::Text {
-        x: cx - sw * 0.5,
-        y: cy + 23.0 * scale,
-        text: sub,
-        size: ssz,
-        colour: [191, 199, 230, 242],
-    });
-
-    // 6. High-contrast obsidian control bar under the wheel (readable over any lighting)
+    // 5. The controls, a dark band under the wheel (readable over anything).
     let sync = if party { "PARTY ON" } else { "PARTY" };
-    let line1 = "LS / RS: Aim   ·   Release View / A / R3 / RT / Click: Play   ·   X / F: ★ Favorite   ·   B / Esc: Close";
+    let line1 = "LS / RS: Aim   ·   A / R3 / RT / Click: Play   ·   X / F: ★ Favorite   ·   RB+B / B / Esc: Close";
     let line2 = format!(
         "LB / RB / Scroll: Page   ·   Y / Tab: Favorites <-> All   ·   L3 / L: Locker   ·   {sync} (Y Key)"
     );
-    let hsz = (12.5 * scale).max(11.5);
+    let hsz = (12.5 * s).max(11.5);
     let bar_w = (line2.chars().count().max(line1.chars().count()) as f32 * hsz * 0.50 + 44.0)
         .min(vw - 64.0)
         .max(660.0);
     let bar_h = 54.0_f32;
     let bar_x = cx - bar_w * 0.5;
-    let bar_y = (y0 + size + 16.0).min(vh - bar_h - 14.0);
-    cmds.push(Cmd::RoundRect {
-        x: bar_x - 1.0,
-        y: bar_y - 1.0,
-        w: bar_w + 2.0,
-        h: bar_h + 2.0,
-        radius: 10.0,
-        colour: [255, 255, 255, 56],
-    });
+    let bar_y = (cy + 163.0 * s + wheelgfx::TILE_H * s * 0.5 + 18.0 * s).min(vh - bar_h - 14.0);
     cmds.push(Cmd::RoundRect {
         x: bar_x,
         y: bar_y,
         w: bar_w,
         h: bar_h,
-        radius: 9.0,
-        colour: [0, 0, 0, 168],
+        radius: 4.0,
+        colour: [16, 18, 24, 190],
     });
     let w1 = line1.chars().count() as f32 * hsz * 0.49;
     cmds.push(Cmd::Text {
@@ -3884,7 +3935,7 @@ fn build_wheel_cmds_ex(
         y: bar_y + 30.0,
         text: line2,
         size: hsz,
-        colour: [176, 196, 228, 250],
+        colour: [176, 190, 214, 250],
     });
 
     if let Some((vx, vy)) = crosshair {
@@ -4017,7 +4068,7 @@ mod tests {
                 -1,
                 false,
                 sel.map(|s| {
-                    let (ox, oy) = wheelgfx::item_offset(s, 1080.0 * 0.62 / wheelgfx::UNITS);
+                    let (ox, oy) = wheelgfx::item_offset(s, wheelgfx::scale(1080.0));
                     (960.0 + ox, 540.0 + oy)
                 }),
             );

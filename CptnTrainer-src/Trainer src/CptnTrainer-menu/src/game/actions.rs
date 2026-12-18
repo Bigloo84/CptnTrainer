@@ -22045,6 +22045,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         | "fun.emote_party_radius"
         | "fun.emote_party_max"
         | "fun.emote_stop"
+        | "fun.emote_download_pack"
         | "fun.fortnite_hud" => game.ready(&[], true),
         "vehicle.summon_last" => game.ready(&[], true).and_then(|()| {
             [
@@ -23383,7 +23384,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("fun.emote_wheel", Value::Bool(on)) => {
             crate::emotewheel::set_wheel_enabled(on);
             Ok(Some(if on {
-                "Emote Wheel ON — Controller: hold View/Select | Keyboard: Z".into()
+                "Emote Wheel ON — Controller: press RB + B | Keyboard: Z".into()
             } else {
                 "Emote Wheel disabled.".into()
             }))

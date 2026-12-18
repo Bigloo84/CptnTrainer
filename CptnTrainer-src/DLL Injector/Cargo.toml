@@ -8,7 +8,7 @@
 
 [package]
 name = "trainer"
-description = "Puts the CptnTrainer.dll beside it into the running title; a plain injector, nothing embedded."
+description = "Puts the CptnTrainer.dll beside it into the running title; a single file: the trainer is embedded in the exe, and a dll beside it overrides that copy."
 version = "3.4.1"
 edition = "2024"
 rust-version = "1.88"

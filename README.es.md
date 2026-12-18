@@ -53,7 +53,7 @@ Puedes previsualizar todo el menú aquí; perdón, no da dinero en la vida real.
 
 ## Visión general
 
-CptnTrainer es un inyector autónomo que carga una DLL de trainer en un `.exe` en ejecución y abre un menú completo directamente dentro del juego.
+CptnTrainer es un inyector autónomo — un único `.exe` (unos 110 MB) que lleva el trainer dentro, lo carga en un juego en ejecución y abre un menú completo directamente dentro del juego.
 
 - Ningún archivo del juego que modificar.
 - La carpeta del juego no se toca.
@@ -65,10 +65,10 @@ CptnTrainer es un inyector autónomo que carga una DLL de trainer en un `.exe` e
 
 ## Uso
 
-0. Pon `CptnTrainer-Injector.exe` y `CptnTrainer.dll` en la misma carpeta — cualquier carpeta, solo tienen que permanecer juntos. La DLL junto al inyector es siempre la que se inyecta (el inyector también lleva una copia de reserva en su interior, usada solo cuando no hay ninguna DLL a su lado).
+0. Pon `CptnTrainer-Injector.exe` donde quieras — es el único archivo necesario (unos 110 MB: el trainer va integrado, no hay una `.dll` aparte que descargar ni mantener al lado). Si una `CptnTrainer.dll` antigua está junto a él, bórrala: una `.dll` junto al exe tiene prioridad sobre el trainer integrado.
 1. Ejecuta `CptnTrainer-Injector.exe`.
 2. Selecciona el proceso del juego en ejecución con las flechas.
-3. Pulsa `Enter` para inyectar `CptnTrainer.dll`.
+3. Pulsa `Enter` para inyectar el trainer.
 4. Abre el menú dentro del juego:
 
 | Dispositivo | Entrada |
@@ -319,7 +319,7 @@ Los juguetes no arrancan solos tras reiniciar (solo se recuerda el modo de arma 
 
 En `Fun → Emote Wheel & Fortnite HUD` — una suite completa de emotes portada de [VI-Emotes](https://github.com/skicarver522/VI-Emotes), impulsada por un motor nativo de poses esqueléticas:
 
-- **Emote Wheel** — una rueda radial (mantén View/Select en mando, Z en teclado): 115 emotes integrados, listos desde el inicio.
+- **Emote Wheel** — una rueda radial (pulsa RB + B en mando, Z en teclado): 115 emotes integrados, listos desde el inicio.
 - **Emotes Locker** — el navegador: cada emote con su vista previa, favoritos a un clic.
 - **Party Mode** — los NPC cercanos bailan en sincronía contigo; radio y cantidad a elegir.
 - **Música de emote** — cada emote con su propia pista, intro y bucle.
@@ -346,8 +346,8 @@ El menú del trainer y los paneles superpuestos quedan excluidos de los métodos
 
 Un inyector simple y honesto:
 
-- Lee `CptnTrainer.dll` desde su propia carpeta, dondequiera que esté — mueve la pareja a cualquier parte, solo tienen que permanecer juntos. La DLL junto al inyector es siempre la que se inyecta.
-- Lleva dentro una copia de reserva de la DLL: si no hay DLL a su lado, la copia integrada se extrae junto al log y se usa — el juego nunca recibe una copia vieja en silencio, el log dice exactamente qué se cargó.
+- Un solo archivo: el trainer está integrado en `CptnTrainer-Injector.exe` (unos 110 MB), así que no hay nada más que copiar, mover ni mantener junto.
+- Una `CptnTrainer.dll` dejada junto al exe se usa en lugar del trainer integrado (útil para probar una build); el log dice exactamente cuál se cargó, así que una copia obsoleta nunca pasa desapercibida. Bórrala para volver al trainer integrado.
 - Selecciona el proceso del juego en ejecución con `↑ / ↓`, pulsa `Enter` para inyectar.
 - Solo se listan las ventanas de aplicación visibles; los procesos de sistema y de fondo quedan excluidos.
 - Protección contra doble inyección — se niega a inyectar dos veces en el mismo proceso, o en un segundo proceso mientras otro ya ejecuta el trainer.

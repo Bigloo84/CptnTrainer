@@ -54,7 +54,7 @@ pub trait GameActions: Send {
 }
 
 /// The reason given for every script feature today.
-pub const NOT_YET: &str = "Not available yet: needs the title's script natives, which the runtime cannot call yet (docs/mod-menu.md).";
+pub const NOT_YET: &str = "Not available yet in this build.";
 
 /// No script features.
 pub struct NotYet;
@@ -192,7 +192,7 @@ impl GameActions for Player {
                 let hook = hook()?;
                 (hook.ready)()?;
                 (hook.place)("vice").map(|_| ()).ok_or_else(|| {
-                    "No Vice City position: set CPTNTRAINER_VICE_CITY=x,y,z (docs/mod-menu.md)."
+                    "No Vice City position: set the CPTNTRAINER_VICE_CITY=x,y,z environment variable."
                         .into()
                 })
             }

@@ -8,7 +8,7 @@ section lists what is known to be untidy and how it should be split.
 
 | Path | What it is |
 | --- | --- |
-| `CptnTrainer-src/Trainer src/` | The trainer: one `cdylib` (`CptnTrainer.dll`) made of this crate and the `CptnTrainer-menu` library. |
+| `CptnTrainer-src/Trainer src/` | The trainer: one `cdylib` (`CptnTrainer.dll`) made of this crate and the `CptnTrainer-menu` library. It is not shipped alone: the injector embeds it (`include_bytes!`), which is why `CptnTrainer-Injector.exe` weighs about 110 MB and is the only file users need. |
 | `CptnTrainer-src/Trainer src/src/` | The DLL side: `lib.rs` (entry, guard, unload), `hooks.rs` (input hooks), `overlay.rs` (the overlay window), `recorder.rs` (screen recorder), `version_proxy.rs` and `winmm_proxy.rs` (the DLL doubles as a proxy). |
 | `CptnTrainer-src/Trainer src/CptnTrainer-menu/` | The menu library: model, tree, painter, settings, and under `src/game/` everything that touches the title. |
 | `CptnTrainer-src/DLL Injector/` | The injector (GUI, update check, log viewer) and its `proxy/` crate. |
@@ -54,7 +54,7 @@ for specific code.
 A key or pad button is read by `poll.rs`, mapped by `input.rs`, consumed by the
 owner of the moment (menu, Editor Mode, Emote Wheel, Locker) and hidden from
 the title by `src/hooks.rs`. A button that is not consumed always reaches the
-game. The Emote Wheel is shown by a long press (450 ms) of View/Select on a pad
+game. The Emote Wheel is shown by RB + B on a pad (a quick press toggles it; B, `Esc` or picking an emote also close it)
 or by `Z`; `holdkey.rs` tells a short press (the game's) from a long one.
 
 ## Adding a feature

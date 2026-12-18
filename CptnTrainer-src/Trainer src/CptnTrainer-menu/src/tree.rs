@@ -3172,7 +3172,7 @@ pub fn pages() -> Vec<Page> {
             toggle(
                 "fun.emote_wheel",
                 "Emote Wheel",
-                "Turn on/off the Emote Wheel. Hold View/Select (controller) or press Z (keyboard) to show it; a short press of View stays the game's.",
+                "Turn on/off the Emote Wheel. Press RB + B (controller) or Z (keyboard) to open it; press it again, B, or pick an emote to close it.",
             ),
             action(
                 "fun.emote_locker",
@@ -3337,7 +3337,7 @@ static ESP_MODES: [&str; 4] = ["Off", "People", "Vehicles", "People & vehicles"]
 static ESP_RANGES: [&str; 4] = ["50 m", "100 m", "200 m", "400 m"];
 
 const NO_RECORD: &str =
-    "Not available: screen recording is the injected trainer's (CptnTrainer.dll in the game).";
+    "Not available: screen recording needs the trainer running inside the game.";
 const NO_CLOCK: &str = "Not available: the title's clock is not the runtime's in this run (CPTNTRAINER_MENU=0, or no title loaded).";
 const NO_SHARPNESS: &str = "Not available: the game does not upscale with DLSS in this run.";
 const NO_CAP: &str = "Not available: nothing is presented by this runtime yet.";

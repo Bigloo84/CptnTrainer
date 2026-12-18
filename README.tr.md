@@ -53,7 +53,7 @@ Menünün tamamını burada önizleyebilirsiniz; gerçek hayatta para vermediği
 
 ## Genel Bakış
 
-CptnTrainer, çalışan bir `.exe` içine trainer DLL'i yükleyen ve oyunun içinde doğrudan tam bir menü açan bağımsız bir injector'dır.
+CptnTrainer bağımsız bir injector'dır — trainer'ı kendi içinde taşıyan, çalışan bir oyuna yükleyen ve oyunun içinde doğrudan tam bir menü açan tek bir `.exe` (yaklaşık 110 MB).
 
 - Değiştirilecek oyun dosyası yok.
 - Oyun klasörüne dokunulmaz.
@@ -65,10 +65,10 @@ CptnTrainer, çalışan bir `.exe` içine trainer DLL'i yükleyen ve oyunun içi
 
 ## Kullanım
 
-0. `CptnTrainer-Injector.exe` ve `CptnTrainer.dll` dosyalarını aynı klasöre koyun — herhangi bir klasör olabilir, yeter ki birlikte dursunlar. Enjekte edilen her zaman injector'ün yanındaki DLL'dir (injector ayrıca kendi içinde bir yedek kopya taşır, yalnızca yanında DLL olmadığında kullanılır).
+0. `CptnTrainer-Injector.exe` dosyasını istediğiniz yere koyun — ihtiyacınız olan tek dosya budur (yaklaşık 110 MB: trainer içine gömülüdür, indirilecek ya da yanında tutulacak ayrı bir `.dll` yoktur). Yanında eski bir `CptnTrainer.dll` varsa silin: exe'nin yanındaki `.dll`, gömülü trainer'a göre önceliklidir.
 1. `CptnTrainer-Injector.exe` dosyasını çalıştırın.
 2. Ok tuşlarıyla çalışan oyun işlemini seçin.
-3. `CptnTrainer.dll` dosyasını enjekte etmek için `Enter` tuşuna basın.
+3. Trainer'ı enjekte etmek için `Enter` tuşuna basın.
 4. Oyun içi menüyü açın:
 
 | Aygıt | Giriş |
@@ -319,7 +319,7 @@ Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen sila
 
 `Fun → Emote Wheel & Fortnite HUD` altında — [VI-Emotes](https://github.com/skicarver522/VI-Emotes)'ten taşınmış, yerel bir iskelet poz motoruyla çalışan eksiksiz bir emote paketi:
 
-- **Emote Wheel** — radyal bir tekerlek (kumandada View/Select basılı tutun, klavyede Z): 115 temel emote gömülü, kutudan çıkar çıkmaz hazır.
+- **Emote Wheel** — radyal bir tekerlek (kumandada RB + B, klavyede Z): 115 temel emote gömülü, kutudan çıkar çıkmaz hazır.
 - **Emotes Locker** — tarayıcı: her emote önizlemesiyle, favoriler bir tık ötede.
 - **Party Mode** — yakındaki NPC'ler sizinle senkron dans eder; yarıçap ve kişi sayısı sizin seçiminiz.
 - **Emote müziği** — her emote'un kendi parçası, intro ve döngü.
@@ -346,8 +346,8 @@ Trainer menüsü ve overlay panelleri, desteklenen ekran yakalama yöntemlerinin
 
 Sade ve dürüst bir injector:
 
-- `CptnTrainer.dll` dosyasını kendi klasöründen okur, o klasör nerede olursa olsun — çifti istediğiniz yere taşıyın, yeter ki birlikte kalsınlar. Enjekte edilen her zaman injector'ün yanındaki DLL'dir.
-- Kendi içinde bir yedek DLL kopyası taşır: yanında DLL yoksa, gömülü olan logun yanına çıkarılıp kullanılır — oyuna asla sessizce eski bir kopya verilmez, log neyin yüklendiğini açıkça söyler.
+- Tek dosya: trainer `CptnTrainer-Injector.exe` içine gömülüdür (yaklaşık 110 MB); kopyalanacak, taşınacak ya da birlikte tutulacak başka bir şey yoktur.
+- Exe'nin yanında bırakılan bir `CptnTrainer.dll`, gömülü trainer yerine kullanılır (bir derlemeyi denemek için kullanışlıdır); log hangisinin yüklendiğini tam olarak söyler, bu yüzden eski bir kopya fark edilmeden kalmaz. Gömülü trainer'a dönmek için silin.
 - `↑ / ↓` ile çalışan oyun işlemini seçin, enjekte etmek için `Enter` tuşuna basın.
 - Yalnızca görünür uygulama pencereleri listelenir; sistem ve arka plan işlemleri dışarıda bırakılır.
 - Çift enjeksiyon koruması — aynı işleme iki kez veya trainer'ı zaten çalıştıran bir işlem varken ikinci bir işleme enjekte etmeyi reddeder.
