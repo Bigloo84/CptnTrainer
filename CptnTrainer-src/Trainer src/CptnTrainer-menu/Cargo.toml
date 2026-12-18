@@ -50,5 +50,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"
+
 [lib]
 name = "cptn_trainer_menu"

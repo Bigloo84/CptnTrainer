@@ -978,7 +978,29 @@ fn ctrl_really_down() -> bool {
 /// masked set first; then F, but only while Ctrl is held — bare F is
 /// the game's own (it enters vehicles), Ctrl+F is the menu's search,
 /// and only the chord may be kept. While typing, every typing key.
+fn emote_owns_pad() -> bool {
+    cptn_trainer_menu::emotewheel::wheel_open() || cptn_trainer_menu::emotewheel::locker_open()
+}
+
+fn emote_chord_held(down: u16) -> bool {
+    const CHORD: u16 = 0x0200 | 0x0002; // RB + D-Pad Down
+    cptn_trainer_menu::emotewheel::wheel_enabled() && (down & CHORD) == CHORD
+}
+
 fn menu_key_blocked(vk: i32) -> bool {
+    if cptn_trainer_menu::emotewheel::locker_open()
+        && (typing_key(vk) || matches!(vk, 0x08 | 0x09 | 0x0D | 0x21..=0x28 | 0xBC | 0xBE))
+    {
+        return true;
+    }
+    if cptn_trainer_menu::emotewheel::wheel_open()
+        && matches!(
+            vk,
+            0x09 | 0x1B | 0x21 | 0x22 | 0x31..=0x38 | 0x45 | 0x46 | 0x51 | 0x52 | 0x59 | 0x5A | 0xBC | 0xBE
+        )
+    {
+        return true;
+    }
     if cptn_trainer_menu::knobs::typing() && typing_key(vk) {
         return true;
     }
@@ -1093,16 +1115,21 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
     let result = real(index, state);
     if result == 0 && !state.is_null() {
         let buttons = (*state).Gamepad.wButtons;
-        if editor_owns_pad() {
-            // The editor flies with the pad: the title keeps only the
-            // right stick, its camera. What is held at the exit stays
-            // hidden until let go.
+        if editor_owns_pad() || emote_owns_pad() {
+            // The editor or emote wheel/locker owns the pad: keep camera
+            // still too while picking slices or browsing the locker.
             PAD_HOLD.store(buttons, Ordering::Relaxed);
             (*state).Gamepad.wButtons = 0;
             (*state).Gamepad.bLeftTrigger = 0;
             (*state).Gamepad.bRightTrigger = 0;
             (*state).Gamepad.sThumbLX = 0;
             (*state).Gamepad.sThumbLY = 0;
+            (*state).Gamepad.sThumbRX = 0;
+            (*state).Gamepad.sThumbRY = 0;
+        } else if emote_chord_held(buttons) {
+            const CHORD: u16 = 0x0200 | 0x0002;
+            PAD_HOLD.fetch_or(CHORD, Ordering::Relaxed);
+            (*state).Gamepad.wButtons = buttons & !CHORD;
         } else if cptn_trainer_menu::is_open() {
             (*state).Gamepad.wButtons = buttons & !PAD_MASK;
             // Which menu buttons are down right now: at the close
@@ -1188,9 +1215,13 @@ fn xinput_to_gi(x: u16) -> u32 {
 /// path's exact rules, in GameInput's bit space.
 fn pad_visible(buttons: u32) -> u32 {
     let down = gi_to_xinput(buttons);
-    let hidden = if editor_owns_pad() {
+    let hidden = if editor_owns_pad() || emote_owns_pad() {
         GI_HOLD.store(down, Ordering::Relaxed);
         return 0;
+    } else if emote_chord_held(down) {
+        const CHORD: u16 = 0x0200 | 0x0002;
+        GI_HOLD.fetch_or(CHORD, Ordering::Relaxed);
+        CHORD
     } else if cptn_trainer_menu::is_open() {
         // Which menu buttons are down right now: at the close these
         // are the ones that must stay hidden.
@@ -1233,6 +1264,11 @@ unsafe extern "system" fn pad_state_detour(this: *mut c_void, state: *mut u32) -
             // After the buttons: the two triggers, then the left stick
             // (the right stick, the camera, is left alone).
             for i in 1..=4 {
+                state.add(i).write_unaligned(0);
+            }
+        } else if emote_owns_pad() {
+            // Triggers + left stick + right stick zeroed while wheel/locker is open.
+            for i in 1..=6 {
                 state.add(i).write_unaligned(0);
             }
         }
