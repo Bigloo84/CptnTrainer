@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! A named shared-memory wire over which the trainer publishes live values to an outside reader;
+//! it is only written while a reader asks for it.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

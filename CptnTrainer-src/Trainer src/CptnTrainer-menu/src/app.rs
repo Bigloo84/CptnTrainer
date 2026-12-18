@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The menu's thread and frame loop: reads the keyboard and pads, drives the menu model,
+//! builds the draw lists (menu, HUDs, the Emote Wheel, mods) for the painter, and handles what
+//! works with the menu closed (preset chords, the trainer and HUD switches).
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

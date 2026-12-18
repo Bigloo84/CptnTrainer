@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The hook on a native that every script calls constantly, so that our code runs on the
+//! title's script thread.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

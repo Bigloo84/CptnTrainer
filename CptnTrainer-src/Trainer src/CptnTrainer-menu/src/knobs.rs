@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! State shared by the menu, the hooks and the game side without locks: atomics, the bits that
+//! say what a present must do, injected keys, and the accessors by which menu rows read and
+//! write live values.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

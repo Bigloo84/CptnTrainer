@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The menu library's root: its modules and the few entry points the injected DLL calls
+//! (`is_open`, `game_side_start`, `work`, `shutdown`).
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

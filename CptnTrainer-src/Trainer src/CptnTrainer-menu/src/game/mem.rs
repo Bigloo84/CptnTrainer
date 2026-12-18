@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Reads of the process's own memory that cannot fault.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

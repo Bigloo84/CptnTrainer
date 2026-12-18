@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The menu's model, with no drawing and no game in it: pages, items, values, the inputs, and
+//! the `Menu` that navigates them.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

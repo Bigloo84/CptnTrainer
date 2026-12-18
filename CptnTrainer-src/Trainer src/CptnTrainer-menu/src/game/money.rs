@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Finding the title's money structure and editing cash and bank in it.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

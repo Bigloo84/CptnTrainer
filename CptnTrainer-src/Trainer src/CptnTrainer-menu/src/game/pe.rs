@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! A minimal PE32+ reader: the image's sections and size.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

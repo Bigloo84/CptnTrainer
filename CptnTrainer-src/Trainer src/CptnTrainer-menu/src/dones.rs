@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Which collection spots the player already teleported to, kept in a file across runs, so the
+//! teleport lists can show "(Done N)" next to them.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

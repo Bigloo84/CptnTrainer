@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The overlay window: it follows the game's window, shows the menu's picture over it and takes
+//! screenshots.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

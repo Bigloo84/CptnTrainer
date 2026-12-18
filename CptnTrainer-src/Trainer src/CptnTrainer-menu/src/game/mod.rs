@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The game side: finds the title's image, runs the boot (dormant until the player ped has
+//! settled), installs the hook, and holds the state the actions share.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

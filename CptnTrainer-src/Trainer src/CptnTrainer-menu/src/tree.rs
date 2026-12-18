@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The menu tree: every page and item with its id, label and help text. This is where a row is
+//! added (its translation goes in `lang`, what it does in `game::actions`).
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

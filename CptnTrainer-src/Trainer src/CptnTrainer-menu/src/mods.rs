@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The surface external (Lua) mods use to add pages and items to the menu, and the events the
+//! menu sends back to them.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

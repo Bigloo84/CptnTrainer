@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The speed, acceleration, handling and braking bars shown for a vehicle, by its id.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

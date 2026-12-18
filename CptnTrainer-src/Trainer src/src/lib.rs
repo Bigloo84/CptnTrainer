@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The DLL's entry: `DllMain`, the per-process guard, the start and the unload.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

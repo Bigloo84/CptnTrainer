@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The places in the title's code the actions need, found by byte patterns; the boot's
+//! `config: sites N/M found` line reports them.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

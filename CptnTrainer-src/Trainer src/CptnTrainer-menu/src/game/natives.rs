@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Finds the title's natives by hash by scanning the handler table of its image.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

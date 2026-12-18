@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The teleport lists (collection cards, wands, unique vehicles, shops, easter eggs), parsed
+//! from the data files compiled into the library.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

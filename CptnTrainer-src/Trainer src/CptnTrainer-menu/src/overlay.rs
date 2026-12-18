@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The overlay's draw list (`Cmd`) and the painter that turns it into a picture: what the Emote
+//! Wheel, the HUDs, the Editor Mode and mods draw on top of the game.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

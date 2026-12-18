@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Glyph atlases for the CPU painter: the font faces, the rasterised glyph cache, the Latin
+//! extras and Chinese ranges, and the built-in dot font used when no system font is there.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

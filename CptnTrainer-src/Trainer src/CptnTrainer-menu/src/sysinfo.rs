@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Hardware facts for the details panel: CPU, GPU, memory, GPU load and video memory in use.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

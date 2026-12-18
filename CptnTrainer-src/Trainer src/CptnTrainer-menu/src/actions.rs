@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The seam between the menu and the game: the `GameActions` trait the menu calls for every
+//! feature (is it available, what is its value, do it), and `NotYet`, the answer while the
+//! title's scripts cannot be reached. The real implementation is `game::actions`.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

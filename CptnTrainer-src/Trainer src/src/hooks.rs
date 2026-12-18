@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The input hooks: `GetAsyncKeyState`, XInput, the GameInput readings, the mouse and the
+//! cursor. They hide from the title what the menu, the editor and the wheel consume.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

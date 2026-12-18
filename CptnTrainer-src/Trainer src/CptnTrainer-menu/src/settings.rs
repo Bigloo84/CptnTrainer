@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The settings file (TOML): where it and the log live, its schema version, and the atomic
+//! write-through every setting goes by.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

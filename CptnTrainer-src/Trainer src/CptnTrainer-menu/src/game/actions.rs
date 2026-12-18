@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Every game action: the real `GameActions`. It runs the requests the menu queues, the jobs on
+//! the title's script thread (editor, race, vehicles, emotes) and the per-frame ticks. This file
+//! is large by history; `ARCHITECTURE.md` says how it is meant to be split.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

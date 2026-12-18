@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The font source on Windows: asks GDI to rasterise the system faces (Arial Black for the
+//! banner, Segoe UI for the rows, a CJK face for Chinese) into the painter's atlases.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The interface languages (English, French, Spanish, Turkish, Simplified and Traditional
+//! Chinese) and `tr`, the English-keyed lookup every label and help text goes through. A new
+//! text needs its entry here or it shows in English.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The preview pictures packed in `previews.bin`, found by id.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

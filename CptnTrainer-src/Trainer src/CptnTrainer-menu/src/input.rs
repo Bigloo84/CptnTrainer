@@ -6,6 +6,10 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The keys and pad buttons the menu reads: virtual-key and XInput constants, their mapping to
+//! menu inputs, the key-repeat timing, and which buttons stay hidden from the title after the
+//! menu closes.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! The CPU painter of the menu itself: its layout constants and palette, and the canvas that
+//! draws the banner, rows, help and icons into RGBA layers.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

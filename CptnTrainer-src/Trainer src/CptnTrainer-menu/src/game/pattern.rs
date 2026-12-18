@@ -6,6 +6,8 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Byte patterns with `??` wildcards, and the search for them in the image.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath

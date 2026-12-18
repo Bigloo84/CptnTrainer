@@ -6,6 +6,9 @@
 // See the LICENSE file at the repository root. This notice must not be
 // removed.
 
+//! Reading input without the title's help: the real `GetAsyncKeyState`, XInput and Windows
+//! Gaming Input readers, and the focus and cursor queries.
+//!
 //! ============================================================================
 //! CptnTrainer
 //! Created by CptnMath
