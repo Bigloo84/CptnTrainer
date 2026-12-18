@@ -1127,6 +1127,16 @@ pub fn pages() -> Vec<Page> {
                 "Flip upright",
                 "Put the current vehicle back on its wheels.",
             ),
+            action(
+                "vehicle.summon_last",
+                "Summon last vehicle",
+                "Teleports your last driven vehicle 4 m in front of you.",
+            ),
+            action(
+                "vehicle.warp_nearest",
+                "Hop into nearest vehicle",
+                "Warps you into the driver's seat of the closest vehicle within 100 m.",
+            ),
             toggle(
                 "vehicle.autopilot",
                 "Autopilot to waypoint",
@@ -1321,6 +1331,33 @@ pub fn pages() -> Vec<Page> {
                 "vehicle.remove_tracker",
                 "Remove tracker",
                 "Strips the anti-theft tracker from the car you are in or next to — it is yours to keep or sell.",
+            ),
+            action(
+                "vehicle.clean",
+                "Wash vehicle",
+                "Washes all dirt off the current vehicle.",
+            ),
+            toggle(
+                "vehicle.always_clean",
+                "Keep vehicle clean",
+                "Automatically keeps the current vehicle spotless while driving.",
+            ),
+            Item::new(
+                "vehicle.dirt",
+                "Dirt level",
+                "Set dirt level on the current vehicle (0 spotless to 15 muddy).",
+                Kind::Number {
+                    min: 0.0,
+                    max: 15.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+            ),
+            toggle(
+                "vehicle.lock_doors",
+                "Lock doors",
+                "Locks or unlocks the doors of the current vehicle.",
             ),
         ],
     };
