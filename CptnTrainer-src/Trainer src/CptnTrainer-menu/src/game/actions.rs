@@ -261,12 +261,14 @@ enum Request {
     /// CptnMath's bring-nearest: the closest vehicle moved to the
     /// player, on its wheels.
     BringNearestVehicle,
-    /// Queues all catalog weapons that fit in inventory slots.
-    GiveAllWeapons,
-    /// Removes all carried weapons from the player ped.
-    RemoveAllWeapons,
-    /// Refills ammo on the current weapon and carried weapons.
-    RefillAllAmmo,
+    /// Teleports the player's last driven vehicle in front of the player.
+    SummonLastVehicle,
+    /// Warps the player into the driver's seat of the closest vehicle within 100 m.
+    WarpNearestVehicle,
+    /// Sets dirt level (0.0..15.0) on the player's current vehicle.
+    SetVehicleDirt(f32),
+    /// Locks or unlocks doors on the player's current vehicle.
+    LockVehicleDoors(bool),
     /// The player set at the map's active waypoint
     /// (IS_WAYPOINT_ACTIVE, then GET_ACTIVE_WAYPOINT_COORDS, then
     /// [`Request::Teleport`]).
@@ -2685,8 +2687,10 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
-/// Queued weapon hashes for Give All Weapons (submitted gradually to respect title slots).
-static WEAPON_BULK_QUEUE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Last dirt level applied via the Vehicle Care slider (f32 bits).
+static DIRT_LEVEL: AtomicU32 = AtomicU32::new(0);
+/// Whether Vehicle Care -> Lock doors is enabled.
+static DOORS_LOCKED: AtomicBool = AtomicBool::new(false);
 /// Pending standout preset `(model_key, standout_index)` to apply when the
 /// next spawned vehicle of `model_key` wakes up.
 static SPAWN_PENDING_STANDOUT: Mutex<Option<(u64, usize)>> = Mutex::new(None);
@@ -5790,69 +5794,117 @@ impl Game {
                     "The nearest vehicle ({d:.0} m away) is in front of you."
                 ))
             }
-            Request::GiveAllWeapons => {
-                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
-                if me[0] == 0 {
-                    return Err("no player reference".into());
-                }
-                let list: Vec<u32> = WEAPONS.iter().map(|&(h, _, _)| h).collect();
-                let total = list.len();
-                *WEAPON_BULK_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = list;
-                Ok(format!("Queued {total} catalog weapons to grant."))
-            }
-            Request::RemoveAllWeapons => {
-                WEAPON_BULK_QUEUE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
-                if me[0] == 0 {
-                    return Err("no player reference".into());
-                }
-                let ped = [me[0], me[1]];
-                let mut removed = 0usize;
-                for class in [1u64, 2, 3] {
-                    for _ in 0..4 {
-                        if self.natives.find(REMOVE_PED_WEAPONS_OF_TYPE).is_some()
-                            && unsafe {
-                                self.native(REMOVE_PED_WEAPONS_OF_TYPE, &[ped[0], ped[1], class])
-                            }
-                            .is_ok_and(|r| r[0] != 0)
-                        {
-                            removed += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                for &(w, _, _) in WEAPONS {
-                    if unsafe { self.owns_weapon(ped, w) } {
-                        let _ = unsafe {
-                            self.native(REMOVE_WEAPON_FROM_PED, &[ped[0], ped[1], u64::from(w), 1])
-                        };
-                        removed += 1;
-                    }
-                }
-                Ok(format!("Cleared weapons from inventory ({removed} removed)."))
-            }
-            Request::RefillAllAmmo => {
-                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
-                if me[0] == 0 {
-                    return Err("no player reference".into());
-                }
-                let ped = [me[0], me[1]];
-                let _ = unsafe {
-                    self.native(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[ped[0], ped[1]])
+            Request::SummonLastVehicle => {
+                let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
+                    .ok_or("no local ped pointer")? as usize;
+                let Some(at) = self.entity_pos(ped_ptr) else {
+                    return Err("the local ped has no position".into());
                 };
-                let mut refilled = 1usize;
-                for &(w, _, _) in WEAPONS {
-                    if unsafe { self.owns_weapon(ped, w) }
-                        && unsafe { self.submit_weapon_acquisition(ped, w, 0) }
-                    {
-                        refilled += 1;
-                    }
+                // SAFETY: GET_PLAYERS_LAST_VEHICLE takes no arguments.
+                let last = unsafe { self.native(GET_PLAYERS_LAST_VEHICLE, &[]) }?;
+                if last[0] == 0 {
+                    return Err("no last vehicle found".into());
                 }
-                Ok(format!("Refilled ammo ({refilled} operations submitted)."))
+                let alive = unsafe { self.native(DOES_ENTITY_EXIST, &[last[0], last[1]]) }
+                    .is_ok_and(|r| r[0] != 0);
+                if !alive {
+                    return Err("the last vehicle no longer exists".into());
+                }
+                // SAFETY: reads camera horizontal direction.
+                let (ahead, _) = unsafe { self.camera_level() };
+                let to = [
+                    at[0] + 4.0 * ahead[0],
+                    at[1] + 4.0 * ahead[1],
+                    at[2] + 0.5,
+                ];
+                let xy = u64::from(to[0].to_bits()) | (u64::from(to[1].to_bits()) << 32);
+                let _ = unsafe {
+                    self.native(
+                        SET_ENTITY_COORDS,
+                        &[last[0], last[1], xy, u64::from(to[2].to_bits()), 0, 0, 0, 1, 0],
+                    )
+                };
+                let _ = unsafe { self.native(SET_ON_GROUND_PROPERLY, &[last[0], last[1]]) };
+                Ok("Summoned your last vehicle in front of you.".into())
+            }
+            Request::WarpNearestVehicle => {
+                let ped_ptr = mem::read_u64(self.base + LOCAL_PED_RVA)
+                    .filter(|&p| mem::plausible_ptr(p as usize))
+                    .ok_or("no local ped pointer")? as usize;
+                let Some(at) = self.entity_pos(ped_ptr) else {
+                    return Err("the local ped has no position".into());
+                };
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                let current = unsafe { self.native(GET_VEHICLE_PED_IS_IN, &[me[0], me[1], 0]) }.ok();
+                let Some((storage, stride, slots_addr, capacity)) = self.pool_at(VEHICLE_POOL_RVA)
+                else {
+                    return Err("the vehicle pool does not read".into());
+                };
+                let Some(slots) = self.pool_slots(capacity, slots_addr) else {
+                    return Err("the vehicle pool does not read".into());
+                };
+                let mut best: Option<(f32, [u64; 2])> = None;
+                for (i, &slot) in slots.iter().enumerate() {
+                    if (slot & 0x1FFFF) != 0x1FFFF {
+                        continue;
+                    }
+                    let entity = storage + i * stride as usize;
+                    let Some(pos) = self.entity_pos(entity) else {
+                        continue;
+                    };
+                    let d = (pos[0] - at[0]).hypot(pos[1] - at[1]);
+                    if d >= 100.0 || best.is_some_and(|(bd, _)| d >= bd) {
+                        continue;
+                    }
+                    let h = unsafe { self.entity_guid(entity) };
+                    if h[0] == 0 {
+                        continue;
+                    }
+                    if let Some(cur) = current
+                        && cur[0] == h[0]
+                        && cur[1] == h[1]
+                    {
+                        continue;
+                    }
+                    best = Some((d, h));
+                }
+                let Some((d, h)) = best else {
+                    return Err("no nearby vehicle within 100 m".into());
+                };
+                unsafe {
+                    self.native(
+                        SET_PED_INTO_VEHICLE,
+                        &[me[0], me[1], h[0], h[1], (-1i64) as u64],
+                    )
+                }?;
+                Ok(format!("Warped into nearest vehicle ({d:.0} m away)."))
+            }
+            Request::SetVehicleDirt(level) => {
+                let lvl = level.clamp(0.0, 15.0);
+                DIRT_LEVEL.store(lvl.to_bits(), Ordering::Relaxed);
+                unsafe {
+                    self.native_on(
+                        NativeTarget::Vehicle,
+                        SET_VEHICLE_DIRT_LEVEL,
+                        &[u64::from(lvl.to_bits())],
+                    )
+                }?;
+                Ok(format!("Vehicle dirt level set to {lvl:.0}."))
+            }
+            Request::LockVehicleDoors(locked) => {
+                let status = if locked { 2u64 } else { 1u64 };
+                unsafe {
+                    self.native_on(NativeTarget::Vehicle, SET_VEHICLE_DOORS_LOCKED, &[status])
+                }?;
+                Ok(if locked {
+                    "Vehicle doors locked.".into()
+                } else {
+                    "Vehicle doors unlocked.".into()
+                })
             }
             Request::PlaySaved => {
                 let model = (*BODY_SAVED.lock().unwrap_or_else(|e| e.into_inner()))
@@ -19723,23 +19775,8 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
                 let _ = unsafe { self.native_on(NativeTarget::Vehicle, hash, &[arg]) };
             }
         }
-        if frame.is_multiple_of(4) {
-            let next_wpn = {
-                let mut q = WEAPON_BULK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                q.pop()
-            };
-            if let Some(w) = next_wpn
-                && let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
-                && me[0] != 0
-            {
-                let ped = [me[0], me[1]];
-                if unsafe { self.native(IS_WEAPON_VALID, &[u64::from(w)]) }
-                    .is_ok_and(|out| out[0] != 0)
-                    && !unsafe { self.owns_weapon(ped, w) }
-                {
-                    let _ = unsafe { self.submit_weapon_acquisition(ped, w, 0) };
-                }
-            }
+        if DOORS_LOCKED.load(Ordering::Relaxed) && frame.is_multiple_of(30) {
+            let _ = unsafe { self.native_on(NativeTarget::Vehicle, SET_VEHICLE_DOORS_LOCKED, &[2]) };
         }
         // Nitro: the mod part goes on the vehicle the player is in —
         // again whenever the vehicle changes, so a freshly spawned or
@@ -20673,7 +20710,7 @@ fn work_waits(frame: u64) -> bool {
         || SPAWN_JOBS.try_lock().is_ok_and(|j| !j.is_empty())
         || NITRO.load(Ordering::Relaxed)
         || CLOCK_FREEZE.try_lock().is_ok_and(|c| c.is_some())
-        || WEAPON_BULK_QUEUE.try_lock().is_ok_and(|q| !q.is_empty())
+        || DOORS_LOCKED.load(Ordering::Relaxed)
         // The vehicle rows' keeps, each mirrored on its keeper's own
         // cadence: without them a standalone one of these toggles never
         // woke the loop at all, and only worked while something else
@@ -21418,7 +21455,39 @@ fn available(id: &str) -> Option<Result<(), String>> {
             })
         }),
         "vehicle.auto_repair" | "vehicle.always_clean" => game.ready(&[], true),
-        "weapons.give_all" | "weapons.remove_all" | "weapons.refill_all" => game.ready(&[], true),
+        "vehicle.summon_last" => game.ready(&[], true).and_then(|()| {
+            [
+                PLAYER_PED_ID,
+                GET_PLAYERS_LAST_VEHICLE,
+                SET_ENTITY_COORDS,
+                SET_ON_GROUND_PROPERLY,
+            ]
+            .iter()
+            .all(|&hash| game.natives.find(hash).is_some())
+            .then_some(())
+            .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
+        "vehicle.warp_nearest" => game.ready(&[], true).and_then(|()| {
+            [PLAYER_PED_ID, SET_PED_INTO_VEHICLE]
+                .iter()
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
+        "vehicle.dirt" => game.ready(&[], true).and_then(|()| {
+            [PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL]
+                .iter()
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
+        "vehicle.lock_doors" => game.ready(&[], true).and_then(|()| {
+            [PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DOORS_LOCKED]
+                .iter()
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
         "player.fly" | "player.fly_speed" => game.ready(&[], true),
         "people.story_killable" => game.ready(&[], true),
         "teleport.slot_rename" => game.ready(&[], true),
@@ -21955,6 +22024,10 @@ fn value(id: &str) -> Option<Value> {
         "people.riot" => Value::Bool(RIOT_ON.load(Ordering::Relaxed)),
         "vehicle.auto_repair" => Value::Bool(CAR_FIX_ON.load(Ordering::Relaxed)),
         "vehicle.always_clean" => Value::Bool(CAR_CLEAN_ON.load(Ordering::Relaxed)),
+        "vehicle.dirt" => Value::Number(f64::from(f32::from_bits(
+            DIRT_LEVEL.load(Ordering::Relaxed),
+        ))),
+        "vehicle.lock_doors" => Value::Bool(DOORS_LOCKED.load(Ordering::Relaxed)),
         "player.fly_speed" => {
             Value::Number(f32::from_bits(FLY_SPEED.load(Ordering::Relaxed) as u32) as f64)
         }
@@ -22710,18 +22783,33 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::BringNearestVehicle,
             "Asked the title to bring the nearest vehicle.".into(),
         ),
-        ("weapons.give_all", _) => asked(
-            Request::GiveAllWeapons,
-            "Queueing catalog weapons...".into(),
+        ("vehicle.summon_last", _) => asked(
+            Request::SummonLastVehicle,
+            "Asked the title to bring your last vehicle.".into(),
         ),
-        ("weapons.remove_all", _) => asked(
-            Request::RemoveAllWeapons,
-            "Removing all carried weapons...".into(),
+        ("vehicle.warp_nearest", _) => asked(
+            Request::WarpNearestVehicle,
+            "Asked the title to warp you into the nearest vehicle.".into(),
         ),
-        ("weapons.refill_all", _) => asked(
-            Request::RefillAllAmmo,
-            "Refilling ammo...".into(),
-        ),
+        ("vehicle.dirt", Value::Number(n)) => {
+            let lvl = (n as f32).clamp(0.0, 15.0);
+            DIRT_LEVEL.store(lvl.to_bits(), Ordering::Relaxed);
+            asked(
+                Request::SetVehicleDirt(lvl),
+                format!("Setting vehicle dirt level to {lvl:.0}."),
+            )
+        }
+        ("vehicle.lock_doors", Value::Bool(on)) => {
+            DOORS_LOCKED.store(on, Ordering::Relaxed);
+            asked(
+                Request::LockVehicleDoors(on),
+                if on {
+                    "Locking vehicle doors.".into()
+                } else {
+                    "Unlocking vehicle doors.".into()
+                },
+            )
+        }
         ("teleport.slot1", _) => asked(Request::TeleportSlot(0), "Asked to jump to slot 1.".into()),
         ("teleport.slot2", _) => asked(Request::TeleportSlot(1), "Asked to jump to slot 2.".into()),
         ("teleport.slot3", _) => asked(Request::TeleportSlot(2), "Asked to jump to slot 3.".into()),
