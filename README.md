@@ -44,9 +44,14 @@ You can preview all the menu here, sorry it's doesnt give money in real life... 
   - [Vehicle](#vehicle)
   - [Teleport](#teleport)
   - [World](#world)
+  - [Mod Shop](#mod-shop)
+  - [Spooner](#spooner)
+  - [Sandbox](#sandbox)
+  - [Emotes & Fortnite HUD](#emotes--fortnite-hud)
   - [Overlay Panels](#overlay-panels)
   - [Injector](#injector)
 - [Status](#status)
+- [Credits](#credits)
 - [Feedback](#feedback)
 
 ---
@@ -194,6 +199,7 @@ A complete weapon management system covering the game's full catalog, organized 
 - Ammunition options.
 - Weapon damage options.
 - **One-hit kills** — everything you hit dies at once: the damage numbers pushed past every health pool, alongside the gentler damage multiplier.
+- **Give all / Refill all / Remove all** — bulk arsenal actions: the whole catalog granted progressively, ammunition topped up on everything you carry, or the inventory emptied in one press.
 
 ### Vehicle
 
@@ -210,6 +216,7 @@ A complete weapon management system covering the game's full catalog, organized 
 Vehicles spawn approximately 4 meters in front of the player, on the ground, for supported cars, bikes and motorcycles. Other vehicle types retain their native spawning behaviour.
 
 - **Performance ratings** — under the vehicle preview, the Speed / Acceleration / Grip / Braking ratings out of 10 (from the community-tuned [Palmshift](https://github.com/Piixell/Palmshift) data), shown only for the vehicles the data covers — an unknown rating simply leaves its row out.
+- **Special & Standout** — 282 story, gang, mission and unique custom builds in five categories: the vehicle spawns with its special kit, parts and livery already on.
 
 #### Vehicle Mods
 
@@ -227,6 +234,7 @@ Everything for your ride in one submenu:
 - **Brake power** — the brakes bite harder: Stock / x2 / x3 / Instant, the deceleration scaled per frame.
 - **Weightless, No collision, Opacity, Steering bias** — the physics toggles: a floating car, a ghost car, a transparent one, or one that pulls to one side.
 - **Spawn inside** — after a vehicle spawns you are put straight into the driver's seat.
+- **Summon last vehicle** — your last driven vehicle teleports in front of you, settling on its wheels. **Hop into nearest vehicle** — straight into the driver's seat of the closest one within 100 m. **Dirt level & Lock doors** — the care controls: how filthy the car looks, and whether its doors stay locked.
 
 ### Teleport
 
@@ -310,6 +318,17 @@ Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and
 
 The toys do not start by themselves after a restart (only the chosen fun-gun mode is remembered) — like the other menus, the destructive ones are opt-in every session.
 
+### Emotes & Fortnite HUD
+
+Found in `Fun → Emote Wheel & Fortnite HUD` — a full emote suite ported from [VI-Emotes](https://github.com/skicarver522/VI-Emotes), driven by a native skeletal pose engine:
+
+- **Emote Wheel** — a radial wheel (hold View/Select on a controller, Z on keyboard): 115 core emotes bundled in, ready out of the box.
+- **Emotes Locker** — the browser: every emote with its preview, favorites a click away.
+- **Party Mode** — nearby NPCs dance in sync with you; radius and headcount your choice.
+- **Emote music** — every emote's own track, intro and loop.
+- **Fortnite HUD** — the overlay bar, toggled anytime with F7.
+- **Full Emotes Pack** — an optional in-menu download adds the community pack (1,391 emotes) on top of the bundled ones.
+
 ### Overlay Panels
 
 Found in `Settings → Overlay`:
@@ -354,6 +373,16 @@ A plain, honest injector:
 - The **DualSens Controller** backend is newly shipped — if your PlayStation pad stays silent in that mode, please report it (see below), it helps more than anything.
 
 ---
+
+## Credits
+
+CptnTrainer builds on the work of:
+
+- **[SPIN0ZAi](https://github.com/SPIN0ZAi)** — the Special & Standout vehicles, the weapon arsenal bulk actions, the vehicle summon & care controls, and the whole emote suite: wheel, locker, party mode and Fortnite HUD.
+- **[VI-Emotes](https://github.com/skicarver522/VI-Emotes)** — the emote engine and pose format the emote suite is ported from (MIT).
+- **[Kerosene](https://github.com/ACDevkit/Kerosene)** — the mod shop research and the object creation the Spooner is ported from.
+- **[Save Garage](https://github.com/NotHGM/save-garage) & [Astra XO](https://github.com/jazzbuzz/astraxo-gta6-save-editor)** — the verified special-vehicle preset data (GPL-3.0).
+- **[Palmshift](https://github.com/Piixell/Palmshift)** — the community-tuned vehicle performance ratings.
 
 ## Feedback
 

@@ -194,6 +194,7 @@ Oyunun tüm kataloğunu kapsayan, 14 kategoriye ayrılmış eksiksiz bir silah y
 - Mühimmat seçenekleri.
 - **Tek vuruşta öldürme** — vurduğunuz her şey anında ölür: hasar her can havuzunun ötesine itilir, daha ılımlı hasar çarpanının yanında.
 - Silah hasarı seçenekleri.
+- **Tümünü ver / Tümünü doldur / Tümünü kaldır** — toplu cephanelik eylemleri: tüm katalog aşamalı olarak verilir, taşıdığınız her şeyin cephanesi doldurulur veya envanter tek tuşla boşaltılır.
 
 ### Araç
 
@@ -210,6 +211,7 @@ Oyunun tüm kataloğunu kapsayan, 14 kategoriye ayrılmış eksiksiz bir silah y
 Araçlar, desteklenen arabalar, bisikletler ve motosikletler için oyuncunun yaklaşık 4 metre önünde, yerde oluşur. Diğer araç türleri kendi yerel oluşma davranışını korur.
 
 - **Performans değerleri** — araç önizlemesinin altında 10 üzerinden Hız / İvme / Yol tutuş / Fren değerleri (toplulukça ayarlanmış [Palmshift](https://github.com/Piixell/Palmshift) verilerinden) — yalnızca verinin kapsadığı araçlar için gösterilir; bilinmeyen bir değer kendi satırını dışarıda bırakır.
+- **Special & Standout** — beş kategoride 282 hikaye, çete, görev ve benzersiz özel yapı: araç özel kiti, parçaları ve kaplaması takılı olarak belirir.
 
 #### Araç modları
 
@@ -227,6 +229,7 @@ Aracınız için her şey tek bir alt menüde:
 - **Fren gücü** — frenler daha sert ısırır: Stok / x2 / x3 / Anında, yavaşlama kare kare uygulanır.
 - **Ağırlıksız, Çarpışma yok, Opaklık, Direksiyon sapması** — fizik toggle'ları: süzülen, hayalet, şeffaf ya da bir yana çeken bir araba.
 - **Spawn sonrası içine bin** — araç belirdikten sonra doğrudan sürücü koltuğuna oturursunuz.
+- **Son aracı çağır** — son sürdüğünüz araç tekerleklerinin üzerine oturarak önünüze ışınlanır. **En yakın araca bin** — 100 m içindeki en yakın aracın sürücü koltuğuna doğrudan. **Kir seviyesi & Kapıları kilitle** — bakım kontrolleri: arabanın ne kadar kirli göründüğü ve kapılarının kilitli kalıp kalmadığı.
 
 ### Işınlanma
 
@@ -312,6 +315,17 @@ Onların spooner'ı serbest kamera uçurur ve fareyle sürükler; bu, menünün 
 
 Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen silah modu hatırlanır) — diğer menülerde olduğu gibi yıkıcı olanlar her oturumda isteğe bağlıdır.
 
+### Emotes & Fortnite HUD
+
+`Fun → Emote Wheel & Fortnite HUD` altında — [VI-Emotes](https://github.com/skicarver522/VI-Emotes)'ten taşınmış, yerel bir iskelet poz motoruyla çalışan eksiksiz bir emote paketi:
+
+- **Emote Wheel** — radyal bir tekerlek (kumandada View/Select basılı tutun, klavyede Z): 115 temel emote gömülü, kutudan çıkar çıkmaz hazır.
+- **Emotes Locker** — tarayıcı: her emote önizlemesiyle, favoriler bir tık ötede.
+- **Party Mode** — yakındaki NPC'ler sizinle senkron dans eder; yarıçap ve kişi sayısı sizin seçiminiz.
+- **Emote müziği** — her emote'un kendi parçası, intro ve döngü.
+- **Fortnite HUD** — her zaman F7 ile açılıp kapatılabilen kaplama çubuğu.
+- **Full Emotes Pack** — menü içi isteğe bağlı bir indirme, gömülü olanlara topluluk paketini (1.391 emote) ekler.
+
 ### Overlay panelleri
 
 `Ayarlar → Overlay` altında bulunur:
@@ -356,6 +370,16 @@ Sade ve dürüst bir injector:
 - **DualSens Controller** arka ucu yeni yayınlandı — PlayStation kumandanız bu modda sessiz kalıyorsa lütfen bildirin (aşağıya bakın), her şeyden çok yardımı dokunur.
 
 ---
+
+## Katkıda Bulunanlar
+
+CptnTrainer şunların çalışmalarına dayanır:
+
+- **[SPIN0ZAi](https://github.com/SPIN0ZAi)** — Special & Standout araçlar, toplu cephanelik eylemleri, araç çağırma ve bakım kontrolleri ve tüm emote paketi: tekerlek, locker, party mode ve Fortnite HUD.
+- **[VI-Emotes](https://github.com/skicarver522/VI-Emotes)** — emote paketinin taşındığı emote motoru ve poz formatı (MIT).
+- **[Kerosene](https://github.com/ACDevkit/Kerosene)** — mod atölyesi araştırması ve Spooner'ın taşındığı nesne oluşturma.
+- **[Save Garage](https://github.com/NotHGM/save-garage) & [Astra XO](https://github.com/jazzbuzz/astraxo-gta6-save-editor)** — doğrulanmış özel araç preset verileri (GPL-3.0).
+- **[Palmshift](https://github.com/Piixell/Palmshift)** — toplulukça ayarlanmış araç performans dereceleri.
 
 ## Geri bildirim
 

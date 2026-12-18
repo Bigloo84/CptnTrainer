@@ -194,6 +194,7 @@ Un système complet de gestion des armes couvrant tout le catalogue du jeu, orga
 - Options de munitions.
 - **Victimes en un coup** — tout ce que vous touchez meurt sur le coup : les dégâts poussés au-delà de toute réserve de vie, en plus du multiplicateur de dégâts plus mesuré.
 - Options de dégâts des armes.
+- **Tout donner / Tout recharger / Tout retirer** — l'arsenal en actions groupées : tout le catalogue accordé progressivement, les munitions rechargées sur tout ce que vous portez, ou l'inventaire vidé d'une pression.
 
 ### Véhicules
 
@@ -210,6 +211,7 @@ Un système complet de gestion des armes couvrant tout le catalogue du jeu, orga
 Les véhicules apparaissent à environ 4 mètres devant le joueur, au sol, pour les voitures, motos et deux-roues supportés. Les autres types gardent leur comportement de spawn natif.
 
 - **Notes de performance** — sous l'aperçu du véhicule, les notes sur 10 de Vitesse / Accélération / Tenue de route / Freinage (issues des données [Palmshift](https://github.com/Piixell/Palmshift) réglées par la communauté), affichées uniquement pour les véhicules couverts — une note inconnue laisse simplement sa ligne de côté.
+- **Special & Standout** — 282 configurations uniques d'histoire, de gangs et de missions en cinq catégories : le véhicule apparaît avec son kit spécial, ses pièces et sa livrée déjà montés.
 
 #### Mods de véhicules
 
@@ -227,6 +229,7 @@ Tout pour votre bolide dans un sous-menu :
 - **Puissance de freinage** — les freins mordent plus fort : Origine / x2 / x3 / Instantané, la décélération appliquée image par image.
 - **Apesanteur, Pas de collision, Opacité, Biais de direction** — les toggles physiques : une voiture flottante, fantôme, transparente, ou qui tire d'un côté.
 - **Monter dedans après le spawn** — après l'apparition du véhicule, vous êtes placé directement au volant.
+- **Invoquer le dernier véhicule** — votre dernier véhicule conduit se téléporte devant vous, posé sur ses roues. **Monter dans le véhicule le plus proche** — directement au volant du plus proche dans un rayon de 100 m. **Niveau de saleté & Verrouillage des portes** — les contrôles d'entretien : à quel point la voiture paraît sale, et si ses portes restent verrouillées.
 
 ### Téléportation
 
@@ -312,6 +315,17 @@ Dans `Fun → Sandbox` — les jouets physiques, bâtis sur un même cœur : les
 
 Les jouets ne démarrent pas tout seuls après un redémarrage (seul le mode d'arme choisi est mémorisé) — comme dans les autres menus, les destructeurs demandent un opt-in à chaque session.
 
+### Emotes & Fortnite HUD
+
+Dans `Fun → Emote Wheel & Fortnite HUD` — une suite d'emotes complète portée de [VI-Emotes](https://github.com/skicarver522/VI-Emotes), animée par un moteur de poses squelettiques natif :
+
+- **Emote Wheel** — une roue radiale (maintenir View/Select sur manette, Z au clavier) : 115 emotes intégrées, prêtes à l'emploi.
+- **Emotes Locker** — le navigateur : chaque emote avec son aperçu, les favoris à un clic.
+- **Party Mode** — les PNJ proches dansent en sync avec vous ; rayon et nombre au choix.
+- **Musique d'emote** — chaque emote a sa propre piste, intro et boucle.
+- **Fortnite HUD** — la barre en surimpression, basculée à tout moment avec F7.
+- **Full Emotes Pack** — un téléchargement optionnel dans le menu ajoute le pack communautaire (1 391 emotes) aux emotes intégrées.
+
 ### Panneaux en surimpression
 
 Dans `Paramètres → Overlay` :
@@ -356,6 +370,16 @@ Un injecteur simple et honnête :
 - Le backend **Manette DualSens** vient d'arriver — si votre manette PlayStation reste muette dans ce mode, signalez-le (voir ci-dessous), rien n'aide plus que ça.
 
 ---
+
+## Crédits
+
+CptnTrainer s'appuie sur le travail de :
+
+- **[SPIN0ZAi](https://github.com/SPIN0ZAi)** — les véhicules Special & Standout, les actions d'arsenal groupées, les contrôles d'invocation et d'entretien des véhicules, et toute la suite d'emotes : roue, locker, party mode et Fortnite HUD.
+- **[VI-Emotes](https://github.com/skicarver522/VI-Emotes)** — le moteur d'emotes et le format de poses dont la suite est portée (MIT).
+- **[Kerosene](https://github.com/ACDevkit/Kerosene)** — la recherche de l'atelier tuning et la création d'objets dont le Spooner est porté.
+- **[Save Garage](https://github.com/NotHGM/save-garage) & [Astra XO](https://github.com/jazzbuzz/astraxo-gta6-save-editor)** — les données vérifiées des presets de véhicules spéciaux (GPL-3.0).
+- **[Palmshift](https://github.com/Piixell/Palmshift)** — les notes de performance des véhicules ajustées par la communauté.
 
 ## Retours
 
