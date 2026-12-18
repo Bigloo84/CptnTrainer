@@ -9,8 +9,9 @@
 //! Emote Wheel, Emotes Locker Browser & Fortnite HUD overlay module.
 //!
 //! Adapted from VI-Emotes (https://github.com/skicarver522/VI-Emotes, MIT)
-//! and the original RDR2 Emote Wheel & Fortnite HUD mod. Uses the original
-//! bundled PNG wheel artwork (`wheel_bg.png`, `wheel_sel0..7.png`) and original
+//! and the original RDR2 Emote Wheel & Fortnite HUD mod. The wheel itself is
+//! drawn by `wheelgfx` in the manner of the weapon wheel of the Grand Theft
+//! Auto games, and the original
 //! Fortnite emote silhouette `icon.png` assets keyed strictly by `emote_id`,
 //! rendered cleanly through CptnTrainer's CPU overlay painter alongside `.vian`
 //! skeletal playback (`vipose.cpp`), walking emotes, NPC Party Mode sync,
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::overlay::{Cmd, SpriteData};
 use crate::paint::Colour;
+use crate::wheelgfx;
 
 #[allow(dead_code)]
 pub mod catalog {
@@ -38,8 +40,8 @@ pub const LOCKER_ROWS: usize = 3;
 pub const LOCKER_PER_PAGE: usize = LOCKER_COLS * LOCKER_ROWS;
 pub const WALK_SPEED_DEFAULT: f32 = 1.4;
 
-/// Packed original assets from VI-Emotes (`wheel_bg.png`, `wheel_sel0..7.png`,
-/// and all 115 `rdr/<emote_id>/icon.png` silhouettes) in CptnTrainer's CPV1
+/// Packed original assets from VI-Emotes (all 115 `rdr/<emote_id>/icon.png`
+/// silhouettes, and the older PNG wheel art, no longer drawn) in CptnTrainer's CPV1
 /// zlib-compressed RGBA pack format.
 static ASSET_PACK: &[u8] = include_bytes!("emote_assets.bin");
 
@@ -245,24 +247,6 @@ fn get_packed_sprite(key: &'static str) -> Option<CachedSprite> {
     }
     guard.insert(key, decoded.clone());
     decoded
-}
-
-fn wheel_bg_sprite() -> Option<CachedSprite> {
-    get_packed_sprite("__wheel_bg")
-}
-
-fn wheel_sel_sprite(slot: usize) -> Option<CachedSprite> {
-    match slot {
-        0 => get_packed_sprite("__wheel_sel0"),
-        1 => get_packed_sprite("__wheel_sel1"),
-        2 => get_packed_sprite("__wheel_sel2"),
-        3 => get_packed_sprite("__wheel_sel3"),
-        4 => get_packed_sprite("__wheel_sel4"),
-        5 => get_packed_sprite("__wheel_sel5"),
-        6 => get_packed_sprite("__wheel_sel6"),
-        7 => get_packed_sprite("__wheel_sel7"),
-        _ => None,
-    }
 }
 
 /// Rarity / Series metadata `(label, accent RGBA, muted dark card showcase RGBA)`.
@@ -522,6 +506,12 @@ static HUD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
 static WHEEL_PINNED: AtomicBool = AtomicBool::new(false);
+/// The wheel was opened by a long press of View/Select and is shown while
+/// that button is held: letting go plays what is aimed at and closes it.
+static WHEEL_HOLD: AtomicBool = AtomicBool::new(false);
+/// How long View/Select must be held before the wheel shows. A shorter
+/// press is the title's alone: the trainer does nothing with it.
+const VIEW_LONG: Duration = Duration::from_millis(450);
 static WHEEL_FAV_MODE: AtomicBool = AtomicBool::new(false);
 static LOCKER_OPEN: AtomicBool = AtomicBool::new(false);
 static LOCKER_PRIME_PENDING: AtomicBool = AtomicBool::new(false);
@@ -715,6 +705,7 @@ pub fn any_overlay_active() -> bool {
 fn close_wheel() {
     WHEEL_OPEN.store(false, Ordering::Relaxed);
     WHEEL_PINNED.store(false, Ordering::Relaxed);
+    WHEEL_HOLD.store(false, Ordering::Relaxed);
     SELECTED_SLICE.store(-1, Ordering::Relaxed);
     HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
     WHEEL_HOVER_PILL.store(-1, Ordering::Relaxed);
@@ -2262,10 +2253,11 @@ fn tick_locker_input(
     }
 }
 
-/// Polls hold/tap `Z` or `RB + D-Pad Down` to open the Emote Wheel,
+/// Polls hold/tap `Z` or a long press of the pad's `View`/`Select` (a short
+/// press is left to the title) to show the Emote Wheel,
 /// routes to Locker when open, freezes game camera/pad while overlays own focus,
 /// supports single-thumb LS/RS sticky aim + `A`/`R3`/`RT`/Click play, `X`/`F` favorite ★,
-/// `Tab`/`Y` Favorites ↔ All, `View`/`L3`/`L` Locker, and walking emotes.
+/// `Tab`/`Y` Favorites ↔ All, `L3`/`L` Locker, and walking emotes.
 #[cfg(windows)]
 pub fn tick_input(
     menu_open: bool,
@@ -2275,8 +2267,8 @@ pub fn tick_input(
     pad_sticks: Option<(f32, f32, f32, f32, f32, f32)>,
 ) {
     use crate::input::{
-        PAD_A, PAD_B, PAD_BACK, PAD_DOWN, PAD_L3, PAD_LB, PAD_LEFT, PAD_R3, PAD_RB, PAD_RIGHT,
-        PAD_X, PAD_Y,
+        PAD_A, PAD_B, PAD_BACK, PAD_L3, PAD_LB, PAD_LEFT, PAD_R3, PAD_RB, PAD_RIGHT, PAD_X,
+        PAD_Y,
     };
     static PREV_Q: AtomicBool = AtomicBool::new(false);
     static PREV_E: AtomicBool = AtomicBool::new(false);
@@ -2291,7 +2283,8 @@ pub fn tick_input(
     static PREV_L: AtomicBool = AtomicBool::new(false);
     static PREV_VIEW: AtomicBool = AtomicBool::new(false);
     static PREV_Z: AtomicBool = AtomicBool::new(false);
-    static PREV_PAD_CHORD: AtomicBool = AtomicBool::new(false);
+    static VIEW_PRESS: Mutex<crate::holdkey::LongPress> =
+        Mutex::new(crate::holdkey::LongPress::new());
     static PREV_PAD_CONFIRM: AtomicBool = AtomicBool::new(false);
     static PREV_PAD_B: AtomicBool = AtomicBool::new(false);
     static PREV_LMB: AtomicBool = AtomicBool::new(false);
@@ -2311,13 +2304,16 @@ pub fn tick_input(
             close_locker();
         }
         PREV_Z.store(false, Ordering::Relaxed);
-        PREV_PAD_CHORD.store(false, Ordering::Relaxed);
+        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         PREV_LMB.store(false, Ordering::Relaxed);
         PREV_RMB.store(false, Ordering::Relaxed);
         return;
     }
 
     if LOCKER_OPEN.load(Ordering::Relaxed) {
+        // A View held through the locker must not show the wheel the
+        // moment the locker closes.
+        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         if menu_open {
             close_locker();
             return;
@@ -2336,7 +2332,7 @@ pub fn tick_input(
     if !WHEEL_ENABLED.load(Ordering::Relaxed) || menu_open {
         close_wheel();
         PREV_Z.store(false, Ordering::Relaxed);
-        PREV_PAD_CHORD.store(false, Ordering::Relaxed);
+        VIEW_PRESS.lock().unwrap_or_else(|e| e.into_inner()).reset();
         return;
     }
 
@@ -2385,50 +2381,52 @@ pub fn tick_input(
         }
     }
 
-    // Keyboard Z OR Controller RB + D-Pad Down opens/toggles wheel.
+    // Keyboard Z, or a long press of the pad's View/Select, shows the wheel.
     let z_down = crate::poll::down(0x5A);
     let z_pressed = z_down && !PREV_Z.swap(true, Ordering::Relaxed);
     let z_released = !z_down && PREV_Z.swap(false, Ordering::Relaxed);
 
-    let chord_down = (pad_buttons & (PAD_RB | PAD_DOWN)) == (PAD_RB | PAD_DOWN);
-    let chord_pressed = chord_down && !PREV_PAD_CHORD.swap(true, Ordering::Relaxed);
-    if !chord_down {
-        PREV_PAD_CHORD.store(false, Ordering::Relaxed);
-    }
+    // View/Select held long shows the wheel; a short press is not ours.
+    let view_now = (pad_buttons & PAD_BACK) != 0;
+    let view_long = VIEW_PRESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(view_now, Instant::now(), VIEW_LONG);
 
     let rt_down_now = pad_sticks.is_some_and(|s| s.5 > 0.45);
     let confirm_down_now = (pad_buttons & (PAD_A | PAD_R3)) != 0 || rt_down_now;
 
-    if chord_pressed {
-        if WHEEL_OPEN.load(Ordering::Relaxed) {
-            close_wheel();
-            crate::input::pad_closed(pad_buttons);
-            return;
+    if view_long {
+        if !WHEEL_OPEN.load(Ordering::Relaxed) {
+            ensure_favorites_loaded();
+            unlock_and_center_cursor(screen_w, screen_h);
+            INPUT_IS_PAD.store(true, Ordering::Relaxed);
+            WHEEL_OPEN.store(true, Ordering::Relaxed);
+            WHEEL_PINNED.store(false, Ordering::Relaxed);
+            WHEEL_HOLD.store(true, Ordering::Relaxed);
+            // Nothing is aimed at until a stick leans: letting go at once
+            // plays nothing.
+            SELECTED_SLICE.store(-1, Ordering::Relaxed);
+            HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
+            *WHEEL_OPEN_AT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            // Mask the buttons down on the open frame so opening never
+            // turns a page or misfires a confirm.
+            PREV_E.store((pad_buttons & PAD_RB) != 0, Ordering::Relaxed);
+            PREV_Q.store((pad_buttons & PAD_LB) != 0, Ordering::Relaxed);
+            PREV_PAD_DL.store((pad_buttons & PAD_LEFT) != 0, Ordering::Relaxed);
+            PREV_PAD_DR.store((pad_buttons & PAD_RIGHT) != 0, Ordering::Relaxed);
+            PREV_PAD_CONFIRM.store(confirm_down_now, Ordering::Relaxed);
+            PREV_PAD_B.store((pad_buttons & PAD_B) != 0, Ordering::Relaxed);
+            PREV_X_FAV.store((pad_buttons & PAD_X) != 0, Ordering::Relaxed);
+            PREV_Y_PAD.store((pad_buttons & PAD_Y) != 0, Ordering::Relaxed);
+            PREV_VIEW.store((pad_buttons & PAD_L3) != 0, Ordering::Relaxed);
+            PREV_RT.store(rt_down_now, Ordering::Relaxed);
+            PREV_LMB.store(mouse_button_down(0, 0x01), Ordering::Relaxed);
+            PREV_RMB.store(mouse_button_down(1, 0x02), Ordering::Relaxed);
         }
-        ensure_favorites_loaded();
-        unlock_and_center_cursor(screen_w, screen_h);
-        INPUT_IS_PAD.store(true, Ordering::Relaxed);
-        WHEEL_OPEN.store(true, Ordering::Relaxed);
-        WHEEL_PINNED.store(true, Ordering::Relaxed);
-        SELECTED_SLICE.store(0, Ordering::Relaxed);
-        HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
-        *WHEEL_OPEN_AT
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        // Mask RB / D-Pad edge on open frame so opening never turns a page or misfires confirm.
-        PREV_E.store(true, Ordering::Relaxed);
-        PREV_Q.store((pad_buttons & PAD_LB) != 0, Ordering::Relaxed);
-        PREV_PAD_DL.store((pad_buttons & PAD_LEFT) != 0, Ordering::Relaxed);
-        PREV_PAD_DR.store((pad_buttons & PAD_RIGHT) != 0, Ordering::Relaxed);
-        PREV_PAD_CONFIRM.store(confirm_down_now, Ordering::Relaxed);
-        PREV_PAD_B.store((pad_buttons & PAD_B) != 0, Ordering::Relaxed);
-        PREV_X_FAV.store((pad_buttons & PAD_X) != 0, Ordering::Relaxed);
-        PREV_Y_PAD.store((pad_buttons & PAD_Y) != 0, Ordering::Relaxed);
-        PREV_VIEW.store((pad_buttons & (PAD_BACK | PAD_L3)) != 0, Ordering::Relaxed);
-        PREV_RT.store(rt_down_now, Ordering::Relaxed);
-        PREV_LMB.store(mouse_button_down(0, 0x01), Ordering::Relaxed);
-        PREV_RMB.store(mouse_button_down(1, 0x02), Ordering::Relaxed);
     } else if z_pressed {
         if WHEEL_OPEN.load(Ordering::Relaxed) && WHEEL_PINNED.load(Ordering::Relaxed) {
             close_wheel();
@@ -2439,6 +2437,7 @@ pub fn tick_input(
         INPUT_IS_PAD.store(false, Ordering::Relaxed);
         WHEEL_OPEN.store(true, Ordering::Relaxed);
         WHEEL_PINNED.store(false, Ordering::Relaxed);
+        WHEEL_HOLD.store(false, Ordering::Relaxed);
         SELECTED_SLICE.store(-1, Ordering::Relaxed);
         HOVER_CENTER_STOP.store(false, Ordering::Relaxed);
         *WHEEL_OPEN_AT
@@ -2451,7 +2450,7 @@ pub fn tick_input(
         PREV_PAD_B.store((pad_buttons & PAD_B) != 0, Ordering::Relaxed);
         PREV_X_FAV.store((pad_buttons & PAD_X) != 0, Ordering::Relaxed);
         PREV_Y_PAD.store((pad_buttons & PAD_Y) != 0, Ordering::Relaxed);
-        PREV_VIEW.store((pad_buttons & (PAD_BACK | PAD_L3)) != 0, Ordering::Relaxed);
+        PREV_VIEW.store((pad_buttons & PAD_L3) != 0, Ordering::Relaxed);
         PREV_RT.store(rt_down_now, Ordering::Relaxed);
     }
 
@@ -2478,13 +2477,14 @@ pub fn tick_input(
         return;
     }
 
-    // L or Controller View/Back or L3 opens Emotes Locker Browser directly.
+    // L or the left stick's click (L3) opens the Emotes Locker Browser
+    // directly. View/Select is the wheel's own key (held), never this one.
     let l_down = crate::poll::down(b'L');
     let l_pressed = l_down && !PREV_L.swap(true, Ordering::Relaxed);
     if !l_down {
         PREV_L.store(false, Ordering::Relaxed);
     }
-    let view_down = (pad_buttons & (PAD_BACK | PAD_L3)) != 0;
+    let view_down = (pad_buttons & PAD_L3) != 0;
     let view_pressed = view_down && !PREV_VIEW.swap(true, Ordering::Relaxed);
     if !view_down {
         PREV_VIEW.store(false, Ordering::Relaxed);
@@ -2542,8 +2542,8 @@ pub fn tick_input(
         step_page(-10);
     }
 
-    let dl_allowed = (pad_buttons & PAD_LEFT) != 0 && !chord_down;
-    let dr_allowed = (pad_buttons & PAD_RIGHT) != 0 && !chord_down;
+    let dl_allowed = (pad_buttons & PAD_LEFT) != 0;
+    let dr_allowed = (pad_buttons & PAD_RIGHT) != 0;
     let dl_pressed = dl_allowed && !PREV_PAD_DL.swap(true, Ordering::Relaxed);
     if !dl_allowed {
         PREV_PAD_DL.store(false, Ordering::Relaxed);
@@ -2553,8 +2553,8 @@ pub fn tick_input(
         PREV_PAD_DR.store(false, Ordering::Relaxed);
     }
 
-    let lb_allowed = (pad_buttons & PAD_LB) != 0 && !chord_down;
-    let rb_allowed = (pad_buttons & PAD_RB) != 0 && !chord_down;
+    let lb_allowed = (pad_buttons & PAD_LB) != 0;
+    let rb_allowed = (pad_buttons & PAD_RB) != 0;
     let prev_k = crate::poll::down(0x51)
         || crate::poll::down(0xBC) // ','
         || crate::poll::down(0x21) // PageUp
@@ -2607,7 +2607,7 @@ pub fn tick_input(
     let scale = size / 512.0;
     let wcx = vw * 0.5;
     let wcy = vh * 0.5;
-    let hub_r = 92.0 * scale;
+    let hub_r = wheelgfx::HUB * scale;
     let mut slice = SELECTED_SLICE.load(Ordering::Relaxed);
     let mut over_center_stop = false;
     let mut hover_pill: i32 = -1;
@@ -2627,11 +2627,8 @@ pub fn tick_input(
     if let Some((sx, sy)) = stick_vec {
         INPUT_IS_PAD.store(true, Ordering::Relaxed);
         let ang = sx.atan2(sy);
-        let norm = (ang + std::f32::consts::TAU) % std::f32::consts::TAU;
-        slice = (((norm + std::f32::consts::FRAC_PI_8) / std::f32::consts::FRAC_PI_4).floor()
-            as i32)
-            % 8;
-        let stick_r = 178.0 * scale;
+        slice = wheelgfx::slice_of(ang) as i32;
+        let stick_r = wheelgfx::MID * scale;
         CROSSHAIR_VX_X10.store(
             ((wcx + stick_r * ang.sin()) * 10.0).round() as i32,
             Ordering::Relaxed,
@@ -2665,11 +2662,7 @@ pub fn tick_input(
                 let dy = -(vy - wcy);
                 let dist = dx.hypot(dy);
                 if dist > hub_r {
-                    let ang = dx.atan2(dy);
-                    let norm = (ang + std::f32::consts::TAU) % std::f32::consts::TAU;
-                    slice = (((norm + std::f32::consts::FRAC_PI_8) / std::f32::consts::FRAC_PI_4)
-                        .floor() as i32)
-                        % 8;
+                    slice = wheelgfx::slice_of(dx.atan2(dy)) as i32;
                 } else {
                     slice = -1;
                     if ACTIVE_EMOTE.load(Ordering::Relaxed) >= 0 {
@@ -2679,7 +2672,7 @@ pub fn tick_input(
             } else {
                 slice = -1;
             }
-        } else if slice < 0 {
+        } else if slice < 0 && !WHEEL_HOLD.load(Ordering::Relaxed) {
             slice = 0;
         }
     }
@@ -2738,6 +2731,21 @@ pub fn tick_input(
             }
             return;
         }
+    }
+
+    // Opened by a long View: it shows while View is held. Letting go plays
+    // what is aimed at (or stops the emote on the hub) and closes the wheel.
+    if WHEEL_HOLD.load(Ordering::Relaxed) && !view_now {
+        if slice >= 0 {
+            if let Some(idx) = wheel_item_index(fav_mode, &fav_order, page, slice as usize) {
+                trigger_emote(idx);
+            }
+        } else if over_center_stop {
+            stop_emote();
+        }
+        close_wheel();
+        crate::input::pad_closed(pad_buttons);
+        return;
     }
 
     if z_released && !WHEEL_PINNED.load(Ordering::Relaxed) {
@@ -3607,13 +3615,13 @@ fn build_wheel_cmds_ex(
     let x0 = cx - size * 0.5;
     let y0 = cy - size * 0.5;
 
-    // 1. Subtle screen dim
+    // 1. The screen dims, the way the weapon wheel dims the world.
     cmds.push(Cmd::Rect {
         x: 0.0,
         y: 0.0,
         w: vw,
         h: vh,
-        colour: [0, 0, 0, 72],
+        colour: [0, 0, 0, 118],
     });
 
     // Top mode pills: clearly labeled for both controller and keyboard
@@ -3625,7 +3633,7 @@ fn build_wheel_cmds_ex(
             !fav_mode,
             hover_pill == 1,
         ),
-        ("LOCKER  [View / L]".to_owned(), false, hover_pill == 2),
+        ("LOCKER  [L3 / L]".to_owned(), false, hover_pill == 2),
     ];
     for (pi, (lbl, active, hot)) in pill_defs.into_iter().enumerate() {
         let r = pills[pi];
@@ -3634,13 +3642,13 @@ fn build_wheel_cmds_ex(
             y: r.y,
             w: r.w,
             h: r.h,
-            radius: 8.0,
+            radius: 4.0,
             colour: if active {
-                [26, 35, 52, 240]
+                [0, 0, 0, 178]
             } else if hot {
-                [30, 38, 56, 235]
+                [0, 0, 0, 156]
             } else {
-                [15, 19, 29, 220]
+                [0, 0, 0, 122]
             },
         });
         if active {
@@ -3648,12 +3656,8 @@ fn build_wheel_cmds_ex(
                 x: r.x + 12.0,
                 y: r.y + r.h - 3.0,
                 w: r.w - 24.0,
-                h: 2.5,
-                colour: if pi == 0 {
-                    [246, 200, 82, 255]
-                } else {
-                    [82, 186, 252, 255]
-                },
+                h: 2.0,
+                colour: [255, 255, 255, 235],
             });
         }
         let tw = lbl.chars().count() as f32 * 6.8;
@@ -3670,63 +3674,45 @@ fn build_wheel_cmds_ex(
         });
     }
 
-    // 2. Original wheel_bg.png
-    if let Some(bg) = wheel_bg_sprite() {
-        let fit = (size / bg.w as f32).min(size / bg.h as f32);
-        let dw = bg.w as f32 * fit;
-        let dh = bg.h as f32 * fit;
-        cmds.push(Cmd::Sprite {
-            x: cx - dw * 0.5,
-            y: cy - dh * 0.5,
-            w: dw,
-            h: dh,
-            src_w: bg.w,
-            src_h: bg.h,
-            alpha: 245,
-            pixels: bg.data,
-        });
-    } else {
-        cmds.push(Cmd::RoundRect {
-            x: x0,
-            y: y0,
-            w: size,
-            h: size,
-            radius: size * 0.5,
-            colour: [38, 41, 61, 235],
-        });
-    }
-
-    // 3. Original wheel_sel{0..7}.png for the selected wedge
+    // 2. The wheel: dark wedges around the hub, and the aimed one lit in
+    // white, a little larger, with a bright outline.
+    let art = wheelgfx::art();
+    cmds.push(Cmd::Sprite {
+        x: x0,
+        y: y0,
+        w: size,
+        h: size,
+        src_w: art.px,
+        src_h: art.px,
+        alpha: 255,
+        pixels: SpriteData(art.back.clone()),
+    });
     if let Some(slot) = selected_slot
         && slot < PER_PAGE
-        && let Some(sel_sp) = wheel_sel_sprite(slot)
     {
-        let fit = (size / sel_sp.w as f32).min(size / sel_sp.h as f32);
-        let dw = sel_sp.w as f32 * fit;
-        let dh = sel_sp.h as f32 * fit;
+        let grown = size * 1.045;
         cmds.push(Cmd::Sprite {
-            x: cx - dw * 0.5,
-            y: cy - dh * 0.5,
-            w: dw,
-            h: dh,
-            src_w: sel_sp.w,
-            src_h: sel_sp.h,
+            x: cx - grown * 0.5,
+            y: cy - grown * 0.5,
+            w: grown,
+            h: grown,
+            src_w: art.px,
+            src_h: art.px,
             alpha: 255,
-            pixels: sel_sp.data,
+            pixels: SpriteData(art.lit[slot].clone()),
         });
     }
 
-    // 4. 8 radial icons around ring = 178 * scale
+    // 4. The items, each at the middle of its wedge.
     let icon = 104.0 * scale;
-    let ring = 178.0 * scale;
     for i in 0..PER_PAGE {
         let Some(idx) = wheel_item_index(fav_mode, fav_order, page, i) else {
             continue;
         };
         let entry = &catalog::EMOTES[idx];
-        let a = (i as f32) * (std::f32::consts::TAU / PER_PAGE as f32);
-        let x = cx + a.sin() * ring;
-        let y = cy - a.cos() * ring;
+        let (ox, oy) = wheelgfx::item_offset(i, scale);
+        let x = cx + ox;
+        let y = cy + oy;
         let sel = selected_slot == Some(i);
         let s = if sel { icon * 1.12 } else { icon };
         let alpha: u8 = if sel { 255 } else { 184 };
@@ -3857,9 +3843,9 @@ fn build_wheel_cmds_ex(
 
     // 6. High-contrast obsidian control bar under the wheel (readable over any lighting)
     let sync = if party { "PARTY ON" } else { "PARTY" };
-    let line1 = "LS / RS: Aim   ·   A / R3 / RT / Click: Play   ·   X / F: ★ Favorite   ·   B / Esc: Close";
+    let line1 = "LS / RS: Aim   ·   Release View / A / R3 / RT / Click: Play   ·   X / F: ★ Favorite   ·   B / Esc: Close";
     let line2 = format!(
-        "LB / RB / Scroll: Page   ·   Y / Tab: Favorites <-> All   ·   View / L3 / L: Locker   ·   {sync} (Y Key)"
+        "LB / RB / Scroll: Page   ·   Y / Tab: Favorites <-> All   ·   L3 / L: Locker   ·   {sync} (Y Key)"
     );
     let hsz = (12.5 * scale).max(11.5);
     let bar_w = (line2.chars().count().max(line1.chars().count()) as f32 * hsz * 0.50 + 44.0)
@@ -3874,7 +3860,7 @@ fn build_wheel_cmds_ex(
         w: bar_w + 2.0,
         h: bar_h + 2.0,
         radius: 10.0,
-        colour: [58, 70, 98, 220],
+        colour: [255, 255, 255, 56],
     });
     cmds.push(Cmd::RoundRect {
         x: bar_x,
@@ -3882,7 +3868,7 @@ fn build_wheel_cmds_ex(
         w: bar_w,
         h: bar_h,
         radius: 9.0,
-        colour: [10, 14, 22, 228],
+        colour: [0, 0, 0, 168],
     });
     let w1 = line1.chars().count() as f32 * hsz * 0.49;
     cmds.push(Cmd::Text {
@@ -3911,15 +3897,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_icons_and_wheel_sprites_decode_and_match_emote_ids() {
+    fn all_icons_decode_and_match_emote_ids() {
         assert!(catalog::EMOTES.len() >= 115, "expected at least 115 bundled emotes");
-        let bg = wheel_bg_sprite().expect("wheel_bg sprite must exist and decode");
-        assert_eq!((bg.w, bg.h), (512, 512));
-        for slot in 0..8 {
-            let sel = wheel_sel_sprite(slot).expect("wheel_sel sprite must exist");
-            assert_eq!((sel.w, sel.h), (512, 512));
-        }
-
         for entry in catalog::EMOTES.iter().take(115) {
             let sp = get_packed_sprite(entry.slug)
                 .unwrap_or_else(|| panic!("missing or corrupt icon for emote_id '{}'", entry.slug));
@@ -4038,10 +4017,8 @@ mod tests {
                 -1,
                 false,
                 sel.map(|s| {
-                    let size = 1080.0 * 0.62;
-                    let ring = 178.0 * (size / 512.0);
-                    let a = (s as f32) * (std::f32::consts::TAU / 8.0);
-                    (960.0 + a.sin() * ring, 540.0 - a.cos() * ring)
+                    let (ox, oy) = wheelgfx::item_offset(s, 1080.0 * 0.62 / wheelgfx::UNITS);
+                    (960.0 + ox, 540.0 + oy)
                 }),
             );
             assert!(cmds.len() < crate::overlay::MAX_COMMANDS);

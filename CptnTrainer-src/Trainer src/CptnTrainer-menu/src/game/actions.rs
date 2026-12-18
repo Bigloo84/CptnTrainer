@@ -23379,7 +23379,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("fun.emote_wheel", Value::Bool(on)) => {
             crate::emotewheel::set_wheel_enabled(on);
             Ok(Some(if on {
-                "Emote Wheel ON — Controller: RB + D-Pad Down | Keyboard: Z".into()
+                "Emote Wheel ON — Controller: hold View/Select | Keyboard: Z".into()
             } else {
                 "Emote Wheel disabled.".into()
             }))

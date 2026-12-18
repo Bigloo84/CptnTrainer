@@ -3169,7 +3169,7 @@ pub fn pages() -> Vec<Page> {
             toggle(
                 "fun.emote_wheel",
                 "Emote Wheel",
-                "Turn on/off the Emote Wheel. Open with RB + D-Pad Down (controller) or Z (keyboard).",
+                "Turn on/off the Emote Wheel. Hold View/Select (controller) or press Z (keyboard) to show it; a short press of View stays the game's.",
             ),
             action(
                 "fun.emote_locker",

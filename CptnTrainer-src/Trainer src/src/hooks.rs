@@ -982,11 +982,6 @@ fn emote_owns_pad() -> bool {
     cptn_trainer_menu::emotewheel::wheel_open() || cptn_trainer_menu::emotewheel::locker_open()
 }
 
-fn emote_chord_held(down: u16) -> bool {
-    const CHORD: u16 = 0x0200 | 0x0002; // RB + D-Pad Down
-    cptn_trainer_menu::emotewheel::wheel_enabled() && (down & CHORD) == CHORD
-}
-
 fn menu_key_blocked(vk: i32) -> bool {
     if cptn_trainer_menu::emotewheel::locker_open()
         && (typing_key(vk) || matches!(vk, 0x08 | 0x09 | 0x0D | 0x21..=0x28 | 0xBC | 0xBE))
@@ -1126,10 +1121,6 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
             (*state).Gamepad.sThumbLY = 0;
             (*state).Gamepad.sThumbRX = 0;
             (*state).Gamepad.sThumbRY = 0;
-        } else if emote_chord_held(buttons) {
-            const CHORD: u16 = 0x0200 | 0x0002;
-            PAD_HOLD.fetch_or(CHORD, Ordering::Relaxed);
-            (*state).Gamepad.wButtons = buttons & !CHORD;
         } else if cptn_trainer_menu::is_open() {
             (*state).Gamepad.wButtons = buttons & !PAD_MASK;
             // Which menu buttons are down right now: at the close
@@ -1218,10 +1209,6 @@ fn pad_visible(buttons: u32) -> u32 {
     let hidden = if editor_owns_pad() || emote_owns_pad() {
         GI_HOLD.store(down, Ordering::Relaxed);
         return 0;
-    } else if emote_chord_held(down) {
-        const CHORD: u16 = 0x0200 | 0x0002;
-        GI_HOLD.fetch_or(CHORD, Ordering::Relaxed);
-        CHORD
     } else if cptn_trainer_menu::is_open() {
         // Which menu buttons are down right now: at the close these
         // are the ones that must stay hidden.

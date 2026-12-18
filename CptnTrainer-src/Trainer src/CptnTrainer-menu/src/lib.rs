@@ -34,6 +34,7 @@
 
 pub mod actions;
 pub mod emotewheel;
+mod holdkey;
 mod app;
 pub mod dones;
 pub mod font;
@@ -61,6 +62,7 @@ pub mod discord;
 pub mod poll;
 pub mod previews;
 pub mod vstats;
+mod wheelgfx;
 pub mod probe;
 pub mod settings;
 pub mod spots;
