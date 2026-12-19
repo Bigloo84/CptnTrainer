@@ -44,9 +44,9 @@ pub const WALK_SPEED_DEFAULT: f32 = 1.4;
 /// zlib-compressed RGBA pack format.
 static ASSET_PACK: &[u8] = include_bytes!("emote_assets.bin");
 
-/// Bundled core 115 VI-Emotes animations (`.vian`) and `.mp3` music tracks,
-/// compressed with zlib (`CEPK` container) so all 115 core emotes work out of
-/// the box with zero external downloads.
+/// The three emotes (`.vian` poses + `.mp3` music) the trainer carries in
+/// itself, compressed with zlib (`CEPK` container): they play at once. Every
+/// other emote comes with the full pack (a zip, "Get Full Pack").
 static CORE_EMOTES_PACK: &[u8] = include_bytes!("core_emotes.bin");
 
 pub const FULL_PACK_URL: &str =
@@ -665,6 +665,7 @@ pub fn clear_active_from_game() {
 pub fn any_overlay_active() -> bool {
     LOCKER_OPEN.load(Ordering::Relaxed)
         || pack_overlay_active()
+        || MISSING_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < MISSING_SHOWN)
         || (WHEEL_ENABLED.load(Ordering::Relaxed)
             && (WHEEL_OPEN.load(Ordering::Relaxed)
                 || ACTIVE_EMOTE.load(Ordering::Relaxed) >= 0
@@ -909,8 +910,8 @@ pub fn spawn_core_pack_extract() {
     });
 }
 
-/// Ensures the bundled 115 core VI-Emotes (`.vian` poses + `.mp3` music) are
-/// extracted to the runtime `emotes` directory, returning that directory path.
+/// Ensures the few emotes carried in the trainer (`.vian` poses + `.mp3`
+/// music) are extracted to the runtime `emotes` directory, returning that directory path.
 pub fn ensure_core_emotes_extracted() -> Option<PathBuf> {
     let lock = CORE_EXTRACT_LOCK.get_or_init(|| Mutex::new(false));
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -978,13 +979,20 @@ const PACK_FAILED: u32 = 4;
 static FULL_PACK_STATE: AtomicU32 = AtomicU32::new(PACK_IDLE);
 /// Bytes of the pack's archive received so far, and its size when the
 /// server says it (else [`PACK_SIZE_GUESS`]).
+/// Set once the full pack has been unpacked in this session (the file
+/// `emote_icons_fn.bin` says it for the next ones).
+static FULL_PACK_DONE: AtomicBool = AtomicBool::new(false);
+/// When a pick had no files behind it: the hint shows a few seconds.
+static MISSING_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long that hint stays on screen.
+const MISSING_SHOWN: Duration = Duration::from_secs(5);
 static PACK_BYTES: AtomicU64 = AtomicU64::new(0);
 static PACK_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// When the last download ended (done or failed): its bar stays up a few
 /// seconds so the result is read.
 static PACK_ENDED_AT: Mutex<Option<Instant>> = Mutex::new(None);
-/// The pack's size when the server does not announce it (~569 MiB).
-const PACK_SIZE_GUESS: u64 = 569 * 1024 * 1024;
+/// The pack's size when the server does not announce it (~630 MB).
+const PACK_SIZE_GUESS: u64 = 630 * 1000 * 1000;
 /// How long the finished bar stays on screen.
 const PACK_RESULT_SHOWN: Duration = Duration::from_secs(5);
 
@@ -1001,8 +1009,19 @@ pub fn pack_overlay_active() -> bool {
     }
 }
 
+/// Whether this emote's pose file is in the emotes folder: the three the
+/// trainer carries always (once unpacked), the others once the pack is in.
+fn emote_ready(index: usize) -> bool {
+    let Some(entry) = catalog::EMOTES.get(index) else {
+        return false;
+    };
+    // The extended emotes keep the way they always had.
+    index >= 115
+        || emotes_root().is_some_and(|r| r.join("poses").join(format!("{}.vian", entry.slug)).is_file())
+}
+
 pub fn full_pack_installed() -> bool {
-    if FULL_PACK_STATE.load(Ordering::Relaxed) == PACK_INSTALLED {
+    if FULL_PACK_DONE.load(Ordering::Relaxed) {
         return true;
     }
     emotes_root().is_some_and(|r| r.join("emote_icons_fn.bin").is_file())
@@ -1015,7 +1034,6 @@ pub fn full_pack_button_label() -> &'static str {
     match FULL_PACK_STATE.load(Ordering::Relaxed) {
         PACK_DOWNLOADING => "Downloading Pack...",
         PACK_EXTRACTING => "Extracting Pack...",
-        PACK_INSTALLED => "Full Pack Installed",
         PACK_FAILED => "Retry Full Pack",
         _ => "Get Full Pack (+1,276)",
     }
@@ -1023,30 +1041,42 @@ pub fn full_pack_button_label() -> &'static str {
 
 pub fn start_full_pack_download() -> &'static str {
     if full_pack_installed() {
-        FULL_PACK_STATE.store(PACK_INSTALLED, Ordering::Relaxed);
+        FULL_PACK_DONE.store(true, Ordering::Relaxed);
         return "Full Emotes Pack (1,391 emotes) is already installed.";
     }
+    if !start_pack_job() {
+        return "Full Emotes Pack download is already in progress...";
+    }
+    "Downloading Full Emotes Pack (~569 MiB) in the background..."
+}
+
+/// Runs the pack's download and unpacking in a background job, the bar
+/// following it. Returns `false` when a download is already going.
+fn start_pack_job() -> bool {
     let cur = FULL_PACK_STATE.load(Ordering::Relaxed);
     if cur == PACK_DOWNLOADING || cur == PACK_EXTRACTING {
-        return "Full Emotes Pack download is already in progress...";
+        return false;
     }
     PACK_BYTES.store(0, Ordering::Relaxed);
     PACK_TOTAL.store(0, Ordering::Relaxed);
     *PACK_ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FULL_PACK_STATE.store(PACK_DOWNLOADING, Ordering::Relaxed);
     std::thread::spawn(|| {
-        let ok = run_full_pack_download();
+        let ok = run_pack_download(FULL_PACK_URL, "cptntrainer_vi_emotes_full.zip", PACK_SIZE_GUESS);
+        if ok {
+            FULL_PACK_DONE.store(true, Ordering::Relaxed);
+        }
         *PACK_ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         FULL_PACK_STATE.store(
             if ok { PACK_INSTALLED } else { PACK_FAILED },
             Ordering::Relaxed,
         );
     });
-    "Downloading Full Emotes Pack (~569 MiB) in the background..."
+    true
 }
 
 #[cfg(windows)]
-fn run_full_pack_download() -> bool {
+fn run_pack_download(url: &str, temp_name: &str, size_guess: u64) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1054,12 +1084,14 @@ fn run_full_pack_download() -> bool {
         return false;
     };
     let _ = std::fs::create_dir_all(&target);
-    let temp_zip = std::env::temp_dir().join("cptntrainer_vi_emotes_full.zip");
+    let temp_zip = std::env::temp_dir().join(temp_name);
     let _ = std::fs::remove_file(&temp_zip);
 
+    FULL_PACK_STATE.store(PACK_DOWNLOADING, Ordering::Relaxed);
+    PACK_BYTES.store(0, Ordering::Relaxed);
     // The size first (a HEAD through the redirects), for the percentage.
     let head = std::process::Command::new("curl.exe")
-        .args(["-sIL", FULL_PACK_URL])
+        .args(["-sIL", url])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()
@@ -1067,7 +1099,7 @@ fn run_full_pack_download() -> bool {
     PACK_TOTAL.store(
         head.as_deref()
             .and_then(content_length)
-            .unwrap_or(PACK_SIZE_GUESS),
+            .unwrap_or(size_guess),
         Ordering::Relaxed,
     );
 
@@ -1075,7 +1107,7 @@ fn run_full_pack_download() -> bool {
     let child = std::process::Command::new("curl.exe")
         .args(["-L", "-f", "-sS", "-o"])
         .arg(&temp_zip)
-        .arg(FULL_PACK_URL)
+        .arg(url)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     let dl_ok = match child {
@@ -1120,7 +1152,7 @@ fn run_full_pack_download() -> bool {
 }
 
 #[cfg(not(windows))]
-fn run_full_pack_download() -> bool {
+fn run_pack_download(_url: &str, _temp_name: &str, _size_guess: u64) -> bool {
     false
 }
 
@@ -1137,6 +1169,41 @@ fn content_length(head: &str) -> Option<u64> {
         })
         .filter(|&n| n > 1_000_000)
         .next_back()
+}
+
+/// The hint of an emote that is not installed, bottom centre: where the
+/// pack is. Shown a few seconds after the pick.
+fn draw_missing_hint(cmds: &mut Vec<Cmd>, vw: f32, vh: f32) {
+    let s = wheelgfx::scale(vh);
+    let msg = crate::lang::tr("Emote not installed - trainer menu: Fun > Emote Wheel > Get Full Pack");
+    let sz = (13.0 * s).max(11.0);
+    let tw = msg.chars().count() as f32 * sz * 0.56;
+    let w = tw + 36.0 * s;
+    let h = 32.0 * s;
+    let x = vw * 0.5 - w * 0.5;
+    let y = vh - 90.0 * s - h;
+    cmds.push(Cmd::RoundRect {
+        x,
+        y,
+        w,
+        h,
+        radius: 4.0 * s,
+        colour: [16, 18, 24, 220],
+    });
+    cmds.push(Cmd::Rect {
+        x,
+        y: y + 6.0 * s,
+        w: 3.0 * s,
+        h: h - 12.0 * s,
+        colour: [246, 200, 82, 255],
+    });
+    cmds.push(Cmd::Text {
+        x: x + 18.0 * s,
+        y: y + (h - sz) * 0.5 - 1.0,
+        text: msg.to_owned(),
+        size: sz,
+        colour: [255, 255, 255, 255],
+    });
 }
 
 /// The download's bar, bottom right: the pack's name and the share done
@@ -1337,6 +1404,12 @@ pub fn start_emote_music(index: usize) {
 
 pub fn trigger_emote(index: usize) {
     if index >= catalog::EMOTES.len() {
+        return;
+    }
+    // An emote whose files are not here (the pack is not in yet) plays
+    // nothing; a hint says where the pack is.
+    if !emote_ready(index) {
+        *MISSING_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         return;
     }
     ACTIVE_EMOTE.store(index as i32, Ordering::Relaxed);
@@ -2825,6 +2898,14 @@ pub fn draw_hud(cmds: &mut Vec<Cmd>) {
     if pack_overlay_active() {
         let (vw, vh) = virtual_size();
         draw_pack_progress(cmds, vw, vh);
+    }
+    if MISSING_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| t.elapsed() < MISSING_SHOWN)
+    {
+        let (vw, vh) = virtual_size();
+        draw_missing_hint(cmds, vw, vh);
     }
     if LOCKER_OPEN.load(Ordering::Relaxed) {
         let (vw, vh) = virtual_size();
