@@ -322,7 +322,7 @@ The toys do not start by themselves after a restart (only the chosen fun-gun mod
 
 Found in `Fun → Emote Wheel` — a full emote suite ported from [VI-Emotes](https://github.com/skicarver522/VI-Emotes), driven by a native skeletal pose engine:
 
-- **Emote Wheel** — your favorites on eight tiles, GTA-style (RB + B on a controller, Z on keyboard; RB or Tab switches to all emotes): 115 core emotes bundled in, ready out of the box.
+- **Emote Wheel** — your favorites on eight tiles, GTA-style (RB + B on a controller, Z on keyboard; Y or Tab switches to all emotes): 115 core emotes bundled in, ready out of the box.
 - **Emotes Locker** — the browser: every emote with its preview, favorites a click away.
 - **Party Mode** — nearby NPCs dance in sync with you; radius and headcount your choice.
 - **Emote music** — every emote's own track, intro and loop.

@@ -50,7 +50,8 @@ static ASSET_PACK: &[u8] = include_bytes!("emote_assets.bin");
 static CORE_EMOTES_PACK: &[u8] = include_bytes!("core_emotes.bin");
 
 pub const FULL_PACK_URL: &str =
-    "https://github.com/SPIN0ZAi/VEmotesPack/releases/latest/download/vi-emotes-full-pack.zip";
+    "https://github.com/CptnMathh/CptnTrainer/releases/download/Release-v3.4.3/DONT-DOWNLOAD-ME.zip";
+    // "https://github.com/SPIN0ZAi/VEmotesPack/releases/latest/download/vi-emotes-full-pack.zip";
 
 struct PackEntry {
     key: &'static str,
@@ -506,7 +507,6 @@ static LAST_EMOTE: AtomicI32 = AtomicI32::new(-1);
 static CURRENT_WALKING: AtomicBool = AtomicBool::new(false);
 static SELECTED_SLICE: AtomicI32 = AtomicI32::new(-1);
 static CURRENT_PAGE: AtomicU32 = AtomicU32::new(0);
-static PREV_RB_MODE: AtomicBool = AtomicBool::new(false);
 static INPUT_IS_PAD: AtomicBool = AtomicBool::new(false);
 static PARTY_GUEST_COUNT: AtomicU32 = AtomicU32::new(0);
 static CROSSHAIR_VX_X10: AtomicI32 = AtomicI32::new(9600);
@@ -2573,29 +2573,21 @@ pub fn tick_input(
         return;
     }
 
-    // RB (a press that never became RB + B) or Tab switches Favorites <-> All
-    // Emotes. RB acts on release: RB + B, which closes the wheel, must not
-    // flip the mode on its way.
-    static RB_ARMED: AtomicBool = AtomicBool::new(false);
+    // Controller Y or Tab switches Favorites <-> All Emotes.
     static PREV_TAB: AtomicBool = AtomicBool::new(false);
-    let rb_down = (pad_buttons & PAD_RB) != 0;
-    if rb_down {
-        if (pad_buttons & PAD_B) != 0 {
-            RB_ARMED.store(false, Ordering::Relaxed);
-        } else if !PREV_RB_MODE.swap(true, Ordering::Relaxed) {
-            RB_ARMED.store(true, Ordering::Relaxed);
-        }
-    } else {
-        PREV_RB_MODE.store(false, Ordering::Relaxed);
-    }
-    let rb_released = !rb_down && RB_ARMED.swap(false, Ordering::Relaxed);
+    static PREV_Y_PAD: AtomicBool = AtomicBool::new(false);
     let tab_down = crate::poll::down(0x09);
     let tab_pressed = tab_down && !PREV_TAB.swap(true, Ordering::Relaxed);
     if !tab_down {
         PREV_TAB.store(false, Ordering::Relaxed);
     }
-    if rb_released || tab_pressed {
-        if rb_released {
+    let pad_y_down = (pad_buttons & crate::input::PAD_Y) != 0;
+    let pad_y_pressed = pad_y_down && !PREV_Y_PAD.swap(true, Ordering::Relaxed);
+    if !pad_y_down {
+        PREV_Y_PAD.store(false, Ordering::Relaxed);
+    }
+    if tab_pressed || pad_y_pressed {
+        if pad_y_pressed {
             INPUT_IS_PAD.store(true, Ordering::Relaxed);
         }
         toggle_wheel_mode();
@@ -2614,8 +2606,7 @@ pub fn tick_input(
         step_page(1);
     }
 
-    // Mouse Wheel / Q / E / , / . / PgUp / PgDn / LB (next) / D-Pad L-R (and LT jumps -10 pages).
-    // RB is the mode key (below), Tab its keyboard twin.
+    // Mouse Wheel / Q / E / , / . / PgUp / PgDn / LB / RB / D-Pad L-R (and LT jumps -10 pages).
     let step_mult: i32 = if crate::poll::down(0x10) { 10 } else { 1 };
     let notches = crate::knobs::take_wheel();
     if notches != 0 {
@@ -2641,15 +2632,17 @@ pub fn tick_input(
     }
 
     let lb_allowed = (pad_buttons & PAD_LB) != 0;
+    let rb_allowed = (pad_buttons & PAD_RB) != 0;
     let prev_k = crate::poll::down(0x51)
         || crate::poll::down(0xBC) // ','
-        || crate::poll::down(0x21); // PageUp
+        || crate::poll::down(0x21) // PageUp
+        || lb_allowed;
     let next_k = crate::poll::down(0x45)
         || crate::poll::down(0xBE) // '.'
         || crate::poll::down(0x22) // PageDown
-        || lb_allowed;
+        || rb_allowed;
     if (prev_k && !PREV_Q.swap(true, Ordering::Relaxed)) || dl_pressed {
-        if dl_pressed {
+        if lb_allowed || dl_pressed {
             INPUT_IS_PAD.store(true, Ordering::Relaxed);
         }
         step_page(-step_mult);
@@ -2657,7 +2650,7 @@ pub fn tick_input(
         PREV_Q.store(false, Ordering::Relaxed);
     }
     if (next_k && !PREV_E.swap(true, Ordering::Relaxed)) || dr_pressed {
-        if lb_allowed || dr_pressed {
+        if rb_allowed || dr_pressed {
             INPUT_IS_PAD.store(true, Ordering::Relaxed);
         }
         step_page(step_mult);
@@ -3522,7 +3515,7 @@ fn build_wheel_cmds_ex(
         size: tab_sz,
         colour: [22, 24, 30, 255],
     });
-    let chip = if INPUT_IS_PAD.load(Ordering::Relaxed) { "RB" } else { "Tab" };
+    let chip = if INPUT_IS_PAD.load(Ordering::Relaxed) { "Y" } else { "Tab" };
     let csz = (11.0 * s).max(10.0);
     let cw = chip.chars().count() as f32 * csz * 0.6 + 12.0 * s;
     cmds.push(Cmd::Rect {
@@ -3693,7 +3686,7 @@ fn build_wheel_cmds_ex(
     } else if fav_mode && fav_order.is_empty() {
         (
             Some(crate::lang::tr("NO FAVORITES YET").to_owned()),
-            Some((crate::lang::tr("RB / TAB: ALL EMOTES  -  STAR THEM IN THE LOCKER"), [246, 200, 82, 240])),
+            Some((crate::lang::tr("Y / TAB: ALL EMOTES  -  STAR THEM IN THE LOCKER"), [246, 200, 82, 240])),
         )
     } else if let Some((_, e)) = hovered_entry {
         let (rl, rc, _) = rarity_meta(e.rarity);
@@ -3783,15 +3776,41 @@ fn build_wheel_cmds_ex(
         });
     }
 
-    // 5. The controls, a dark band under the wheel (readable over anything).
-    let sync = if party { "PARTY ON" } else { "PARTY" };
-    let line1 = "LS / RS: Aim   ·   A / R3 / RT / Click: Play   ·   X / F: ★ Unfavorite   ·   RB+B / B / Esc: Close";
-    let line2 = format!("RB / Tab: Favorites <-> All   ·   LB / D-Pad / Scroll: Page   ·   {sync} (Y Key)");
-    let hsz = (12.5 * s).max(11.5);
-    let bar_w = (line2.chars().count().max(line1.chars().count()) as f32 * hsz * 0.50 + 44.0)
-        .min(vw - 64.0)
-        .max(660.0);
-    let bar_h = 54.0_f32;
+    // 5. The controls: one row of key chips and their words under the wheel,
+    // for the device in use (pad or keyboard + mouse).
+    let pad = crosshair.is_none();
+    let keys: Vec<(&str, String)> = if pad {
+        vec![
+            ("LS", crate::lang::tr("Aim").to_owned()),
+            ("A", crate::lang::tr("Play").to_owned()),
+            ("X", crate::lang::tr("Favorite").to_owned()),
+            ("Y", crate::lang::tr(if fav_mode { "All emotes" } else { "Favorites" }).to_owned()),
+            ("LB RB", crate::lang::tr("Page").to_owned()),
+            ("RB+B", crate::lang::tr("Close").to_owned()),
+        ]
+    } else {
+        vec![
+            ("Mouse", crate::lang::tr("Aim").to_owned()),
+            ("Click", crate::lang::tr("Play").to_owned()),
+            ("F", crate::lang::tr("Favorite").to_owned()),
+            ("Tab", crate::lang::tr(if fav_mode { "All emotes" } else { "Favorites" }).to_owned()),
+            ("Q E", crate::lang::tr("Page").to_owned()),
+            ("Y", crate::lang::tr(if party { "Party on" } else { "Party" }).to_owned()),
+            ("Esc", crate::lang::tr("Close").to_owned()),
+        ]
+    };
+    let hsz = (12.0 * s).max(11.0);
+    let cw = hsz * 0.58; // one glyph's advance
+    let chip_pad = 7.0 * s;
+    let gap_in = 6.0 * s; // chip -> its word
+    let gap_out = 20.0 * s; // between two keys
+    let item_w = |k: &str, w: &str| {
+        (k.chars().count() as f32 * cw + chip_pad * 2.0) + gap_in + w.chars().count() as f32 * cw
+    };
+    let total: f32 = keys.iter().map(|(k, w)| item_w(k, w)).sum::<f32>()
+        + gap_out * (keys.len() as f32 - 1.0);
+    let bar_h = 30.0 * s;
+    let bar_w = total + 32.0 * s;
     let bar_x = cx - bar_w * 0.5;
     let bar_y = (cy + 163.0 * s + wheelgfx::TILE_H * s * 0.5 + 18.0 * s).min(vh - bar_h - 14.0);
     cmds.push(Cmd::RoundRect {
@@ -3799,25 +3818,38 @@ fn build_wheel_cmds_ex(
         y: bar_y,
         w: bar_w,
         h: bar_h,
-        radius: 4.0,
+        radius: 4.0 * s,
         colour: [16, 18, 24, 190],
     });
-    let w1 = line1.chars().count() as f32 * hsz * 0.49;
-    cmds.push(Cmd::Text {
-        x: cx - w1 * 0.5,
-        y: bar_y + 9.0,
-        text: line1.to_owned(),
-        size: hsz,
-        colour: [242, 246, 255, 255],
-    });
-    let w2 = line2.chars().count() as f32 * hsz * 0.49;
-    cmds.push(Cmd::Text {
-        x: cx - w2 * 0.5,
-        y: bar_y + 30.0,
-        text: line2,
-        size: hsz,
-        colour: [176, 190, 214, 250],
-    });
+    let mut x = bar_x + 16.0 * s;
+    let ty = bar_y + (bar_h - hsz) * 0.5 - 1.0;
+    for (k, w) in &keys {
+        let kw = k.chars().count() as f32 * cw + chip_pad * 2.0;
+        cmds.push(Cmd::RoundRect {
+            x,
+            y: bar_y + 5.0 * s,
+            w: kw,
+            h: bar_h - 10.0 * s,
+            radius: 3.0 * s,
+            colour: [255, 255, 255, 235],
+        });
+        cmds.push(Cmd::Text {
+            x: x + chip_pad,
+            y: ty,
+            text: (*k).to_owned(),
+            size: hsz,
+            colour: [22, 24, 30, 255],
+        });
+        x += kw + gap_in;
+        cmds.push(Cmd::Text {
+            x,
+            y: ty,
+            text: w.clone(),
+            size: hsz,
+            colour: [226, 232, 244, 255],
+        });
+        x += w.chars().count() as f32 * cw + gap_out;
+    }
 
     if let Some((vx, vy)) = crosshair {
         draw_crosshair(cmds, vx, vy);

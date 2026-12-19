@@ -265,6 +265,12 @@ enum Request {
     /// CptnMath's bring-nearest: the closest vehicle moved to the
     /// player, on its wheels.
     BringNearestVehicle,
+    /// Queues all catalog weapons that fit in inventory slots.
+    GiveAllWeapons,
+    /// Removes all carried weapons from the player ped.
+    RemoveAllWeapons,
+    /// Refills ammo on the current weapon and carried weapons.
+    RefillAllAmmo,
     /// Teleports the player's last driven vehicle in front of the player.
     SummonLastVehicle,
     /// Warps the player into the driver's seat of the closest vehicle within 100 m.
@@ -2691,6 +2697,8 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
+/// Queued weapon hashes for Give All Weapons (submitted gradually to respect title slots).
+static WEAPON_BULK_QUEUE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Last dirt level applied via the Vehicle Care slider (f32 bits).
 static DIRT_LEVEL: AtomicU32 = AtomicU32::new(0);
 /// Whether Vehicle Care -> Lock doors is enabled.
@@ -5930,6 +5938,70 @@ impl Game {
                 } else {
                     "Vehicle doors unlocked.".into()
                 })
+            }
+            Request::GiveAllWeapons => {
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                let list: Vec<u32> = WEAPONS.iter().map(|&(h, _, _)| h).collect();
+                let total = list.len();
+                *WEAPON_BULK_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                Ok(format!("Queued {total} catalog weapons to grant."))
+            }
+            Request::RemoveAllWeapons => {
+                WEAPON_BULK_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                let ped = [me[0], me[1]];
+                let mut removed = 0usize;
+                for class in [1u64, 2, 3] {
+                    for _ in 0..4 {
+                        if self.natives.find(REMOVE_PED_WEAPONS_OF_TYPE).is_some()
+                            && unsafe {
+                                self.native(REMOVE_PED_WEAPONS_OF_TYPE, &[ped[0], ped[1], class])
+                            }
+                            .is_ok_and(|r| r[0] != 0)
+                        {
+                            removed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                for &(w, _, _) in WEAPONS {
+                    if unsafe { self.owns_weapon(ped, w) } {
+                        let _ = unsafe {
+                            self.native(REMOVE_WEAPON_FROM_PED, &[ped[0], ped[1], u64::from(w), 1])
+                        };
+                        removed += 1;
+                    }
+                }
+                Ok(format!("Cleared weapons from inventory ({removed} removed)."))
+            }
+            Request::RefillAllAmmo => {
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                let ped = [me[0], me[1]];
+                let _ = unsafe {
+                    self.native(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[ped[0], ped[1]])
+                };
+                let mut refilled = 1usize;
+                for &(w, _, _) in WEAPONS {
+                    if unsafe { self.owns_weapon(ped, w) }
+                        && unsafe { self.submit_weapon_acquisition(ped, w, 0) }
+                    {
+                        refilled += 1;
+                    }
+                }
+                Ok(format!("Refilled ammo ({refilled} operations submitted)."))
             }
             Request::PlaySaved => {
                 let model = (*BODY_SAVED.lock().unwrap_or_else(|e| e.into_inner()))
@@ -19808,6 +19880,24 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // SAFETY: forwarded from work()'s game-thread contract.
         unsafe { self.tick_emote_wheel() };
+        if frame.is_multiple_of(4) {
+            let next_wpn = {
+                let mut q = WEAPON_BULK_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop()
+            };
+            if let Some(w) = next_wpn
+                && let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
+                && me[0] != 0
+            {
+                let ped = [me[0], me[1]];
+                if unsafe { self.native(IS_WEAPON_VALID, &[u64::from(w)]) }
+                    .is_ok_and(|out| out[0] != 0)
+                    && !unsafe { self.owns_weapon(ped, w) }
+                {
+                    let _ = unsafe { self.submit_weapon_acquisition(ped, w, 0) };
+                }
+            }
+        }
         // Nitro: the mod part goes on the vehicle the player is in —
         // again whenever the vehicle changes, so a freshly spawned or
         // entered one gets it — and the nitro is kept charged while the
@@ -21247,6 +21337,7 @@ fn work_waits(frame: u64) -> bool {
         || SPAWN_JOBS.try_lock().is_ok_and(|j| !j.is_empty())
         || NITRO.load(Ordering::Relaxed)
         || CLOCK_FREEZE.try_lock().is_ok_and(|c| c.is_some())
+        || WEAPON_BULK_QUEUE.try_lock().is_ok_and(|q| !q.is_empty())
         || crate::emotewheel::wheel_enabled()
         || crate::emotewheel::has_pending_or_active()
         || DOORS_LOCKED.load(Ordering::Relaxed)
@@ -21994,6 +22085,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
             })
         }),
         "vehicle.auto_repair" | "vehicle.always_clean" => game.ready(&[], true),
+        "weapons.give_all" | "weapons.remove_all" | "weapons.refill_all" => game.ready(&[], true),
         "fun.emote_wheel"
         | "fun.emote_locker"
         | "fun.emote_music"
@@ -23409,6 +23501,18 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 },
             )
         }
+        ("weapons.give_all", _) => asked(
+            Request::GiveAllWeapons,
+            "Queueing catalog weapons...".into(),
+        ),
+        ("weapons.remove_all", _) => asked(
+            Request::RemoveAllWeapons,
+            "Removing all carried weapons...".into(),
+        ),
+        ("weapons.refill_all", _) => asked(
+            Request::RefillAllAmmo,
+            "Refilling ammo...".into(),
+        ),
         ("teleport.slot1", _) => asked(Request::TeleportSlot(0), "Asked to jump to slot 1.".into()),
         ("teleport.slot2", _) => asked(Request::TeleportSlot(1), "Asked to jump to slot 2.".into()),
         ("teleport.slot3", _) => asked(Request::TeleportSlot(2), "Asked to jump to slot 3.".into()),

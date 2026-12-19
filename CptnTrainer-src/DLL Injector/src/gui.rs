@@ -815,11 +815,21 @@ fn click_install(hwnd: HWND, app: &mut App, x: i32, y: i32) {
         if app.install_rx.is_some() {
             return;
         }
-        match pick_folder(hwnd) {
+        // Over an existing install (its folder is known) the button just
+        // updates it in place; the picker only comes for a first install.
+        let known = app
+            .dir
+            .clone()
+            .filter(|dir| installed_in(dir));
+        let target = match known {
+            Some(dir) => Some(dir),
+            None => pick_folder(hwnd),
+        };
+        match target {
             // A cancelled picker says nothing — the user cancelled on purpose.
             None => return,
             Some(dir) => {
-                log_line(&format!("install: folder picked: {}", dir.display()));
+                log_line(&format!("install: folder: {}", dir.display()));
                 let (tx, rx) = std::sync::mpsc::channel();
                 app.install_rx = Some(rx);
                 std::thread::spawn(move || {

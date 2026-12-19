@@ -48,7 +48,7 @@ pub enum Found {
     Manual(String),
 }
 
-/// The numbers of a tag or version, `Release-v3.4.1` -> [3, 4, 1].
+/// The numbers of a tag or version, `Release-v3.4.3` -> [3, 4, 3].
 fn version(text: &str) -> [u32; 3] {
     let start = text.find(|c: char| c.is_ascii_digit()).unwrap_or(text.len());
     let mut out = [0; 3];
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn tags_compare_as_numbers() {
-        assert_eq!(version("Release-v3.4.1"), [3, 4, 1]);
+        assert_eq!(version("Release-v3.4.3"), [3, 4, 3]);
         assert!(version("v3.10.0") > version("3.9.9"));
     }
 
