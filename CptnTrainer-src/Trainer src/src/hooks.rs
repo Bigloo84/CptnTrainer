@@ -1134,10 +1134,13 @@ unsafe extern "system" fn xinput_detour(index: u32, state: *mut XINPUT_STATE) ->
             // press after it reaches the game. PAD_LINGER is the menu
             // thread's own snapshot: it covers the press that closed
             // the menu, which no open-state poll ever saw down.
-            let hold = (PAD_HOLD.load(Ordering::Relaxed) | cptn_trainer_menu::input::pad_linger())
+            let chord = wheel_chord(buttons);
+            let hold = (PAD_HOLD.load(Ordering::Relaxed)
+                | cptn_trainer_menu::input::pad_linger()
+                | chord)
                 & buttons;
             PAD_HOLD.store(
-                PAD_HOLD.load(Ordering::Relaxed) & buttons,
+                (PAD_HOLD.load(Ordering::Relaxed) | chord) & buttons,
                 Ordering::Relaxed,
             );
             (*state).Gamepad.wButtons = buttons & !hold;
@@ -1221,11 +1224,27 @@ fn pad_visible(buttons: u32) -> u32 {
         // The buttons still held from the close stay hidden; a press
         // after it reaches the game. PAD_LINGER is the menu thread's
         // snapshot of the press that closed the menu.
-        let hold = (GI_HOLD.load(Ordering::Relaxed) | cptn_trainer_menu::input::pad_linger()) & down;
-        GI_HOLD.store(GI_HOLD.load(Ordering::Relaxed) & down, Ordering::Relaxed);
+        let chord = wheel_chord(down);
+        let hold = (GI_HOLD.load(Ordering::Relaxed) | cptn_trainer_menu::input::pad_linger() | chord) & down;
+        GI_HOLD.store((GI_HOLD.load(Ordering::Relaxed) | chord) & down, Ordering::Relaxed);
         hold
     };
     buttons & !xinput_to_gi(hidden)
+}
+
+/// RB + B, the Emote Wheel's key: once both are down (wheel enabled) the
+/// pair is kept from the title until it is let go, so the press that opens
+/// the wheel does not also fire RB's and B's own actions. B never leaks
+/// when RB goes down first; RB itself reaches the title for the instant
+/// before B lands (and B pressed before RB leaks too) — a pad cannot be
+/// read ahead of its own buttons.
+fn wheel_chord(buttons: u16) -> u16 {
+    const RB_B: u16 = 0x0200 | 0x2000;
+    if cptn_trainer_menu::emotewheel::wheel_enabled() && buttons & RB_B == RB_B {
+        RB_B
+    } else {
+        0
+    }
 }
 
 /// The spooner editor flies with the pad while the menu is closed.

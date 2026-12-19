@@ -315,15 +315,14 @@ En `Diversión → Sandbox` — los juguetes de física, sobre un mismo núcleo:
 
 Los juguetes no arrancan solos tras reiniciar (solo se recuerda el modo de arma elegido) — como en los demás menús, los destructivos piden opt-in cada sesión.
 
-### Emotes y Fortnite HUD
+### Emotes
 
-En `Fun → Emote Wheel & Fortnite HUD` — una suite completa de emotes portada de [VI-Emotes](https://github.com/skicarver522/VI-Emotes), impulsada por un motor nativo de poses esqueléticas:
+En `Fun → Emote Wheel` — una suite completa de emotes portada de [VI-Emotes](https://github.com/skicarver522/VI-Emotes), impulsada por un motor nativo de poses esqueléticas:
 
 - **Emote Wheel** — una rueda radial (pulsa RB + B en mando, Z en teclado): 115 emotes integrados, listos desde el inicio.
 - **Emotes Locker** — el navegador: cada emote con su vista previa, favoritos a un clic.
 - **Party Mode** — los NPC cercanos bailan en sincronía contigo; radio y cantidad a elegir.
 - **Música de emote** — cada emote con su propia pista, intro y bucle.
-- **Fortnite HUD** — la barra superpuesta, activable en cualquier momento con F7.
 - **Full Emotes Pack** — una descarga opcional en el menú añade el pack comunitario (1.391 emotes) a los integrados.
 
 ### Paneles superpuestos

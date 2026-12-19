@@ -47,7 +47,7 @@ You can preview all the menu here, sorry it's doesnt give money in real life... 
   - [Mod Shop](#mod-shop)
   - [Spooner](#spooner)
   - [Sandbox](#sandbox)
-  - [Emotes & Fortnite HUD](#emotes--fortnite-hud)
+  - [Emotes](#emotes)
   - [Overlay Panels](#overlay-panels)
   - [Injector](#injector)
 - [Status](#status)
@@ -318,16 +318,15 @@ Found in `Fun → Sandbox` — the physics toys, built on one core: the peds and
 
 The toys do not start by themselves after a restart (only the chosen fun-gun mode is remembered) — like the other menus, the destructive ones are opt-in every session.
 
-### Emotes & Fortnite HUD
+### Emotes
 
-Found in `Fun → Emote Wheel & Fortnite HUD` — a full emote suite ported from [VI-Emotes](https://github.com/skicarver522/VI-Emotes), driven by a native skeletal pose engine:
+Found in `Fun → Emote Wheel` — a full emote suite ported from [VI-Emotes](https://github.com/skicarver522/VI-Emotes), driven by a native skeletal pose engine:
 
-- **Emote Wheel** — a radial wheel (press RB + B on a controller, Z on keyboard): 115 core emotes bundled in, ready out of the box.
+- **Emote Wheel** — your favorites on eight tiles, GTA-style (RB + B on a controller, Z on keyboard; RB or Tab switches to all emotes): 115 core emotes bundled in, ready out of the box.
 - **Emotes Locker** — the browser: every emote with its preview, favorites a click away.
 - **Party Mode** — nearby NPCs dance in sync with you; radius and headcount your choice.
 - **Emote music** — every emote's own track, intro and loop.
-- **Fortnite HUD** — the overlay bar, toggled anytime with F7.
-- **Full Emotes Pack** — an optional in-menu download adds the community pack (1,391 emotes) on top of the bundled ones.
+- **Full Emotes Pack** — an optional in-menu download (with a progress bar at the bottom right, even with the menu closed) adds the community pack (1,391 emotes) on top of the bundled ones.
 
 ### Overlay Panels
 

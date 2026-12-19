@@ -2725,8 +2725,8 @@ pub fn pages() -> Vec<Page> {
             ),
             page(
                 "go.emote_hud",
-                "Emote Wheel & Fortnite HUD",
-                "Toggle the radial Emote Wheel overlay/audio and Fortnite-style HUD.",
+                "Emote Wheel",
+                "Toggle the Emote Wheel overlay and its audio.",
                 EMOTE_HUD,
             ),
             action(
@@ -3167,7 +3167,7 @@ pub fn pages() -> Vec<Page> {
         items: special_root,
     };
     pages[EMOTE_HUD] = Page {
-        title: "Emote Wheel & Fortnite HUD",
+        title: "Emote Wheel",
         items: vec![
             toggle(
                 "fun.emote_wheel",
@@ -3222,11 +3222,6 @@ pub fn pages() -> Vec<Page> {
                 "fun.emote_stop",
                 "Stop emote",
                 "Stops active emote animation, Party Mode NPCs, and music.",
-            ),
-            toggle(
-                "fun.fortnite_hud",
-                "Fortnite HUD",
-                "Turn on/off the Fortnite-style compass, health/shield bars, and weapon quickbar (or press F7).",
             ),
         ],
     };

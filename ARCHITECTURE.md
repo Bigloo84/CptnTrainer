@@ -90,7 +90,7 @@ or by `Z`; `holdkey.rs` tells a short press (the game's) from a long one.
   functions that use them.
 * `menu/src/emotewheel.rs` is about 4,000 lines and holds six things: asset
   packs, audio, the favourites store, the Locker, the wheel (input and drawing)
-  and the Fortnite HUD. It should become `emotewheel/` with one file for each.
+  and the download bar. It should become `emotewheel/` with one file for each.
 * Line endings are mixed: the index holds LF while many working files are CRLF,
   so on some setups git shows whole files as changed. A `.gitattributes` with
   `* text=auto` and a one-time normalising commit would end it.

@@ -315,15 +315,14 @@ Onların spooner'ı serbest kamera uçurur ve fareyle sürükler; bu, menünün 
 
 Oyuncaklar yeniden başlatmada kendiliğinden açılmaz (yalnızca seçilen silah modu hatırlanır) — diğer menülerde olduğu gibi yıkıcı olanlar her oturumda isteğe bağlıdır.
 
-### Emotes & Fortnite HUD
+### Emotes
 
-`Fun → Emote Wheel & Fortnite HUD` altında — [VI-Emotes](https://github.com/skicarver522/VI-Emotes)'ten taşınmış, yerel bir iskelet poz motoruyla çalışan eksiksiz bir emote paketi:
+`Fun → Emote Wheel` altında — [VI-Emotes](https://github.com/skicarver522/VI-Emotes)'ten taşınmış, yerel bir iskelet poz motoruyla çalışan eksiksiz bir emote paketi:
 
 - **Emote Wheel** — radyal bir tekerlek (kumandada RB + B, klavyede Z): 115 temel emote gömülü, kutudan çıkar çıkmaz hazır.
 - **Emotes Locker** — tarayıcı: her emote önizlemesiyle, favoriler bir tık ötede.
 - **Party Mode** — yakındaki NPC'ler sizinle senkron dans eder; yarıçap ve kişi sayısı sizin seçiminiz.
 - **Emote müziği** — her emote'un kendi parçası, intro ve döngü.
-- **Fortnite HUD** — her zaman F7 ile açılıp kapatılabilen kaplama çubuğu.
 - **Full Emotes Pack** — menü içi isteğe bağlı bir indirme, gömülü olanlara topluluk paketini (1.391 emote) ekler.
 
 ### Overlay panelleri

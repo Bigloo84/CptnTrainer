@@ -2691,8 +2691,6 @@ static SAFE_SPAWN_SETTLE: Mutex<Vec<SafeSettle>> = Mutex::new(Vec::new());
 /// is still streaming the model in, is what took the game down on
 /// spawns in town.
 static SPAWN_WAKE: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
-/// Estimated armour for Fortnite HUD display (updated when heal/armour is applied).
-static HUD_ARMOUR_EST: AtomicU32 = AtomicU32::new(0);
 /// Last dirt level applied via the Vehicle Care slider (f32 bits).
 static DIRT_LEVEL: AtomicU32 = AtomicU32::new(0);
 /// Whether Vehicle Care -> Lock doors is enabled.
@@ -19810,47 +19808,6 @@ fn freecam_job(ctx: &scriptthread::Ctx) {
         }
         // SAFETY: forwarded from work()'s game-thread contract.
         unsafe { self.tick_emote_wheel() };
-        if crate::emotewheel::hud_enabled() && frame.is_multiple_of(4) {
-            let mut snap = crate::emotewheel::HudSnapshot::default();
-            if let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
-                && me[0] != 0
-            {
-                snap.in_world = true;
-                if let Ok(hp) = unsafe { self.native(GET_ENTITY_HEALTH, &[me[0], me[1]]) } {
-                    snap.health = (hp[0] as u32 as i32).max(0) as f32;
-                }
-                if let Ok(mhp) = unsafe { self.native(GET_ENTITY_MAX_HEALTH, &[me[0], me[1], 0]) } {
-                    snap.max_health = (mhp[0] as u32 as i32).max(100) as f32;
-                }
-                snap.armour = HUD_ARMOUR_EST.load(Ordering::Relaxed) as f32;
-                let (ahead, _) = unsafe { self.camera_level() };
-                snap.heading_deg = ahead[0].atan2(ahead[1]).to_degrees().rem_euclid(360.0);
-                let mut cur_w: u32 = 0;
-                if unsafe {
-                    self.native(
-                        GET_CURRENT_PED_WEAPON,
-                        &[me[0], me[1], std::ptr::from_mut(&mut cur_w) as u64, 0, 1],
-                    )
-                }
-                .is_ok()
-                {
-                    snap.weapon_name = WEAPONS
-                        .iter()
-                        .find(|&&(h, _, _)| h == cur_w)
-                        .map(|&(_, name, _)| name.to_owned())
-                        .unwrap_or_else(|| {
-                            if cur_w == 0 {
-                                "Unarmed".to_owned()
-                            } else {
-                                format!("Weapon {cur_w:#010x}")
-                            }
-                        });
-                }
-                snap.wanted = WANTED.load(Ordering::Relaxed).max(0);
-                snap.cash = CASH_BAL.load(Ordering::Relaxed).max(0);
-            }
-            crate::emotewheel::update_hud_snapshot(snap);
-        }
         // Nitro: the mod part goes on the vehicle the player is in —
         // again whenever the vehicle changes, so a freshly spawned or
         // entered one gets it — and the nitro is kept charged while the
@@ -21290,7 +21247,6 @@ fn work_waits(frame: u64) -> bool {
         || SPAWN_JOBS.try_lock().is_ok_and(|j| !j.is_empty())
         || NITRO.load(Ordering::Relaxed)
         || CLOCK_FREEZE.try_lock().is_ok_and(|c| c.is_some())
-        || crate::emotewheel::hud_enabled()
         || crate::emotewheel::wheel_enabled()
         || crate::emotewheel::has_pending_or_active()
         || DOORS_LOCKED.load(Ordering::Relaxed)
@@ -22045,8 +22001,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         | "fun.emote_party_radius"
         | "fun.emote_party_max"
         | "fun.emote_stop"
-        | "fun.emote_download_pack"
-        | "fun.fortnite_hud" => game.ready(&[], true),
+        | "fun.emote_download_pack" => game.ready(&[], true),
         "vehicle.summon_last" => game.ready(&[], true).and_then(|()| {
             [
                 PLAYER_PED_ID,
@@ -22621,7 +22576,6 @@ fn value(id: &str) -> Option<Value> {
         "fun.emote_party" => Value::Bool(crate::emotewheel::party_enabled()),
         "fun.emote_party_radius" => Value::Number(f64::from(crate::emotewheel::party_radius())),
         "fun.emote_party_max" => Value::Number(f64::from(crate::emotewheel::party_max())),
-        "fun.fortnite_hud" => Value::Bool(crate::emotewheel::hud_enabled()),
         "vehicle.dirt" => Value::Number(f64::from(f32::from_bits(
             DIRT_LEVEL.load(Ordering::Relaxed),
         ))),
@@ -23427,14 +23381,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
         ("fun.emote_stop", _) => {
             crate::emotewheel::stop_emote_all(true);
             Ok(Some("Stopped active emote and Party Mode NPCs.".into()))
-        }
-        ("fun.fortnite_hud", Value::Bool(on)) => {
-            crate::emotewheel::set_hud_enabled(on);
-            Ok(Some(if on {
-                "Fortnite HUD enabled (press F7 anytime to toggle).".into()
-            } else {
-                "Fortnite HUD hidden.".into()
-            }))
         }
         ("vehicle.summon_last", _) => asked(
             Request::SummonLastVehicle,
